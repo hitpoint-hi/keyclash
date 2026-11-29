@@ -1,0 +1,47 @@
+name: Missed shortcut
+description: Report a shortcut that Keyclash missed or showed incorrectly.
+body:
+  - type: input
+    id: macos-version
+    attributes:
+      label: macOS version
+      placeholder: "Example: macOS 27.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: mac-chip
+    attributes:
+      label: Mac chip
+      options:
+        - Apple Silicon
+        - Intel
+    validations:
+      required: true
+  - type: input
+    id: app-version
+    attributes:
+      label: App name and version
+      description: If the shortcut belongs to macOS itself, enter macOS.
+    validations:
+      required: true
+  - type: input
+    id: shortcut-keys
+    attributes:
+      label: Shortcut keys
+      placeholder: "Example: Control + Option + Space"
+    validations:
+      required: true
+  - type: input
+    id: configuration
+    attributes:
+      label: Where is the shortcut configured?
+      description: Give the settings page, app preferences, or tool such as Karabiner-Elements or AeroSpace.
+    validations:
+      required: true
+  - type: textarea
+    id: keyclash-result
+    attributes:
+      label: What did Keyclash show?
+      description: Include where you looked in Keyclash and what you saw, even if there was no result.
+    validations:
+      required: true

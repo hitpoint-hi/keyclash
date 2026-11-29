@@ -1,47 +1,41 @@
 # Keyclash
 
-Use the keyboard more and the mouse less. Keyclash shows every keyboard shortcut on your Mac, finds the shortcuts that clash, and shows which shortcuts you use.
+Keyclash finds keyboard shortcuts on your Mac, shows where system-wide shortcuts clash, and helps you find a free key combination.
 
-Site: [keyclash.app](https://keyclash.app). Its source is in [site/](site/).
+[Download the latest release](https://github.com/hitpoint-hi/keyclash/releases/latest) · [keyclash.app](https://keyclash.app)
 
-![Keyclash icon](assets/icon-512.png)
+<img src="assets/icon-512.png" alt="Keyclash app icon" width="96">
 
 ## What it does
 
-- **Settings.** Click **Settings…** in the header or press ⌘, to open a separate window. Appearance, Peek, use counting, and local data controls apply immediately. ⌘W or Escape closes Settings and preserves your selected tab.
-- **Conflicts.** Lists each clash between two system-wide hotkeys, and each system-wide hotkey that blocks a menu item of an app. Each row has a link to the place where you change the keys, and a list of free keys.
-- **Keyboard map.** Hold or click modifier keys. Each key shows if it is free, used, shared, blocked, or in a clash. The "Use" colors show how many times you press each key.
-- **Look up keys.** Type or record a key combination to see each app that uses it. A word that is not a key gives a warning, not a guess. The verdict line lists the same key with other modifier keys ("Also used") and free keys with the same modifier keys. Click a key to look it up.
-- **All shortcuts.** One table of every shortcut. Click a column heading to sort; click it again to reverse the order. "Works" filters system-wide, in-app, and mode keys. "Only my apps" keeps open apps and apps with presses in 30 days. Export saves the rows as Markdown or CSV in Downloads.
-- **By app.** Open apps come first. Sort by name, shortcut count, or use. The pane shows the app's shortcuts grouped like Peek, with mode keys in their own group, a filter, press counts, and "Open in Peek".
-- **Lists.** In Look up keys and All shortcuts, click a row to select it, use ↑ and ↓, and press Return to show its app in By app. Right-click a row, or use the line under the list, to star, hide in Peek, copy the keys, or look them up. Click an app name to open it in By app. ⌘F goes to the search field of the tab. ⌘ + and ⌘ − change the text size of the lists and Peek.
-- **Use.** Counts shortcut presses per foreground app and day. Shows unique shortcut matches, ambiguous presses, starred shortcuts without a unique match, and keys absent from the scan. A key observation does not prove an action ran. The counter is off until you turn it on.
-- **Agent tools.** Export a JSON inventory or connect an agent with `--mcp`. Propose shortcut changes with a diff, apply an approved plan with a backup, and undo it. See the [agent guide](docs/AGENT-GUIDE.md) for setup and supported writers.
-- **Peek.** Press Command two times in any app to see the shortcuts of that app, with its icon.
-  - A quick double press gives Peek the keyboard: type to filter, use the arrow keys, press Return to run the shortcut, and press Option-Return to star it. Esc clears the filter, then closes Peek.
-  - Hold the second press to see Peek only while you hold. Add Shift, Option, or Control to highlight the shortcuts that use those keys. The "Free with" line shows the letters that no shortcut uses with the held keys.
-  - Each row shows a "⚠ tool" mark when a system-wide hotkey of another tool takes its keys, and how many times you pressed it in 30 days (with the use counter on).
-  - Right-click a row to run, star, or hide it. "Also active here" lists the system-wide hotkeys of other open tools. "Keep open" keeps Peek on screen while you work; it then follows the app in front.
-  - Drag the top of Peek to move it, also to another screen. Drag the corner grip to resize it. Peek opens there next time. Double-click the top to put it back in the middle.
-  - If you disconnect a display, Peek fits its saved window onto a connected screen. It also fits windows that are larger than the current screen.
-  - ⌘ + and ⌘ − change the text size. Settings › Peek has the key, the highlight mode, and the text size.
+- **Conflicts.** Find system-wide shortcuts that share the same keys or block an app menu shortcut. See where to change the keys and which alternatives are free.
+- **Keyboard map and lookup.** Hold or select modifiers to see which combinations are free, used, or blocked. Type or record a shortcut to see what uses it.
+- **All shortcuts and By app.** Browse scanned shortcuts, filter by scope, or see what Keyclash found for a specific app. Export the filtered All shortcuts list as Markdown or CSV.
+- **Peek.** Press Command twice to see shortcuts for the app in front. Search the list, star a shortcut, or press Return to run the selected shortcut.
+- **Use.** Turn on counting to see shortcut presses by app and day. A press count alone cannot tell you whether the action ran.
+- **Agent tools.** Export a JSON inventory or connect through MCP. Preview, apply, and undo supported shortcut changes. See the [agent guide](docs/AGENT-GUIDE.md).
 
 ## Install
 
 Keyclash is signed with an Apple Developer ID and notarized by Apple.
 
-1. Download `Keyclash.zip` from the [latest release](https://github.com/hitpoint-hi/keyclash/releases/latest), unzip it, and move **Keyclash** to your Applications folder.
-2. Open Keyclash. Read the welcome page and click **Start**.
-3. Click **Ask macOS for permission** and turn on Keyclash in the Accessibility list. Without this permission, Keyclash still shows the shortcuts that it finds in files.
-4. Optional: macOS guards the settings of sandboxed apps (for example macshot and Maccy). To see their hotkeys, turn on Keyclash in System Settings › Privacy & Security › Full Disk Access, then click **Scan again**. The "Where we looked" tab tells you when macOS blocked these files.
+1. Download `Keyclash.zip` from the [latest release](https://github.com/hitpoint-hi/keyclash/releases/latest). Unzip it and move **Keyclash** to Applications.
+2. Open Keyclash and click **Start** on the welcome page.
+3. Click **Ask macOS for permission** and enable Keyclash in Accessibility. Keyclash uses this permission to read live menus and open Peek with the keyboard. Keyclash can still scan files without it.
+4. If **Where we looked** shows blocked app settings, you can enable Keyclash under **System Settings → Privacy & Security → Full Disk Access**. Then click **Scan again**.
 
-Keyclash runs on Apple Silicon and Intel Macs. It was tested on one Mac only (Apple Silicon, macOS 27), so tell me what looks wrong on yours.
+Keyclash runs on Apple Silicon and Intel Macs. Testing so far covers one Apple Silicon Mac on macOS 27.
 
 ## Updates
 
 Keyclash checks GitHub on startup and once a day while the app is open. When a new version is available, **View release** opens its download page. **Dismiss** hides the notice for that version. You can check manually or turn off automatic checks under **Settings → Updates**.
 
 To install an update, quit Keyclash and replace it in Applications with the copy from the new ZIP. If you upgrade from 0.1.0, macOS may ask for Accessibility permission again because the app signature changed.
+
+## Report a missed shortcut or bug
+
+- [Report a missed shortcut](https://github.com/hitpoint-hi/keyclash/issues/new?template=missed-shortcut.yml) if Keyclash missed a binding or showed it incorrectly.
+- [Report a bug](https://github.com/hitpoint-hi/keyclash/issues/new?template=bug-report.yml) with the steps that led to the problem.
 
 ## Where the shortcuts come from
 
@@ -55,7 +49,7 @@ The "Where we looked" tab shows the count from each source.
 
 ## Privacy
 
-- Shortcut scans, counts, and backups stay on this Mac. Update checks request public release information from GitHub without sending your shortcut data.
+- Shortcut scans, counts, and backups stay on this Mac. Update checks request public release information from GitHub without sending your shortcut data. Turn off automatic checks in **Settings → Updates**.
 - When you connect an external agent, that client receives the tool results. Its provider and privacy settings control further transmission.
 - The key listener reads each key press and gives it back unchanged.
 - It also sees that a mouse button went down, so a ⌘-click does not open Peek. It does not read where you click or which button. It does not count or store clicks.
@@ -107,6 +101,7 @@ Run `scripts/setup-design.sh` to link the shared skill and repair the Codex hook
 
 ## More
 
+- [Website source](site/)
 - [IDEAS.md](IDEAS.md): the backlog
 - [assets/make_icon.swift](assets/make_icon.swift): the script that draws the icon
 
