@@ -289,6 +289,11 @@ pub fn counting() -> bool {
     COUNTING.load(Ordering::Relaxed)
 }
 
+/// Whether this process should observe key presses for use counting.
+pub fn listener_enabled() -> bool {
+    counting() && !PAUSED.load(Ordering::Relaxed)
+}
+
 /// True when the person did not turn the counter on (the start value), or turned it off.
 pub fn paused() -> bool {
     !crate::settings::get().count_keys

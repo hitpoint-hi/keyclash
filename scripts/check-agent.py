@@ -98,6 +98,20 @@ def main():
                 assert 'alt + ctrl - f19' in config.read_text()
                 cli('--tool', 'undo_last')
                 assert config.read_text() == original
+
+                # A mode switch reserves its trigger, and a resize-only binding stays in-mode.
+                scoped = original + ': resize\nctrl + alt - f19 ; resize\nresize < ctrl + alt - f20 : echo resize-only\n'
+                config.write_text(scoped)
+                rows = cli('--tool', 'list_shortcuts', '{"app":"skhd"}')['shortcuts']
+                resize = next(row for row in rows if row['action'] == 'echo resize-only')
+                assert resize['works'] == 'in-mode', resize
+                assert 'skhd modes: resize' in resize['detail']
+                switch = next(row for row in rows if row['action'] == 'Switch to skhd mode resize')
+                assert 'keyclash_can_change' not in switch
+                error = cli('--tool', 'propose_change',
+                            json.dumps(dict(id=fixture['id'], new_keys='Ctrl+Option+F19')), success=False)
+                assert 'already uses these keys' in error['error'], error
+                assert config.read_text() == scoped
             finally:
                 proc.stdin.close()
                 try:
@@ -107,7 +121,7 @@ def main():
                     proc.wait()
                 selector.close()
             assert proc.returncode == 0, (root / 'stderr.log').read_text()
-        print('PASS: JSON report, CLI errors, MCP handshake, 10 tools, dry run, stale apply, backup, rescan, guarded undo, and restoration.')
+        print('PASS: JSON report, CLI errors, MCP handshake, 10 tools, dry run, stale apply, backup, rescan, guarded undo, mode scope, and collision rejection.')
         print('Writes used only the disposable skhd fixture and isolated Keyclash data.')
 
 

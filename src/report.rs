@@ -44,7 +44,7 @@ pub fn markdown(list: &[Shortcut], conflicts: &[Conflict]) -> String {
             members.sort_by_key(|s| (s.scope != Scope::Global, s.app.to_lowercase()));
             for s in members.iter().take(MAX_ROWS) {
                 let keys = if k == Kind::SameModifier { format!("{}: ", trigger_text(&s.trigger)) } else { String::new() };
-                let found = if s.estimated { format!("{} (guess)", s.origin.label()) } else { s.origin.label().to_string() };
+                let found = if s.estimated { format!("{} (guess)", s.source_label()) } else { s.source_label().to_string() };
                 out.push_str(&format!(
                     "| {} | {keys}{} | {} | {} | {} |\n",
                     cell(&s.app),

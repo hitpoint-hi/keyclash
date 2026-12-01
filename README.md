@@ -82,7 +82,7 @@ cargo run -- --mcp                          # local MCP server over stdin/stdout
 cargo run -- --install                      # make ~/Applications/Keyclash.app and open it
 cargo run -- --bundle dist                  # make dist/Keyclash.app, for a download
 cargo run -- --screenshot shots/now.png     # draw the window to a PNG and exit
-cargo run -- --screenshot x.png --tab lookup --lookup "cmd shfit t"   # a tab, with lookup text
+cargo run -- --screenshot x.png --tab lookup --lookup "cmd shift t"   # a tab, with lookup text
 cargo run -- --screenshot x.png --tab apps --app bobko.aerospace        # By app with one app selected
 ```
 

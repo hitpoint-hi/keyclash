@@ -473,12 +473,10 @@ impl AtlasApp {
                         a.running = a.bundle.as_ref().is_some_and(|b| open.contains(b));
                     }
                 }
-                crate::learn::LearnMsg::Learned { name, bundle, shortcuts } => {
-                    scan::remember_in(&mut self.quick, &bundle, &shortcuts, crate::sources::now_secs());
-                    if let Some(d) = self.deep.as_mut() {
-                        scan::add_live(d, &bundle, &shortcuts);
-                    }
-                    self.learned = Some((format!("Learned {} shortcuts from {name}", shortcuts.len()), std::time::Instant::now()));
+                crate::learn::LearnMsg::Learned { name, bundle, shortcuts, complete } => {
+                    let count = shortcuts.len();
+                    scan::learn_menu(&mut self.quick, self.deep.as_mut(), &bundle, shortcuts, crate::sources::now_secs(), complete);
+                    self.learned = Some((format!("Learned {count} shortcuts from {name}"), std::time::Instant::now()));
                 }
             }
         }
@@ -658,14 +656,13 @@ impl AtlasApp {
         }
         if self.screenshot.is_none() {
             ui.add_space(4.0);
-            let (word, color, tip) = if crate::hotkey::TAP_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
-                ("listening", t.good, "The key listener is running. It reads each key press and gives it back unchanged. It also sees mouse-downs, not where you click, so a ⌘-click does not open Peek.")
-            } else {
-                (
-                    "limited",
-                    t.warn,
-                    "macOS has not allowed the key listener yet, so quick taps can be missed. Allow Accessibility for Keyclash.",
-                )
+            use crate::hotkey::ListenerState;
+            let (word, color, tip) = match crate::hotkey::listener_state() {
+                ListenerState::Off => ("listener off", t.muted, "Peek hotkey and use counting are off."),
+                ListenerState::Listening => ("listening", t.good, "The global key listener is running for Peek or use counting."),
+                ListenerState::NeedsAccessibility => ("limited", t.warn, "Allow Keyclash in Accessibility to start the global key listener."),
+                ListenerState::InputMonitoringDenied => ("limited", t.warn, "macOS reports that Keyclash cannot read key events. Check Input Monitoring in Privacy & Security."),
+                ListenerState::Waiting => ("limited", t.warn, "Keyclash is waiting to start the global key listener."),
             };
             ui.label(RichText::new(word).size(12.0).color(color)).on_hover_text(tip);
             dot(ui, color);
@@ -1647,7 +1644,7 @@ fn member_row(ui: &mut egui::Ui, s: &Shortcut, show_keys: bool, idle: bool, acti
     });
     fixed(ui, 100.0, |ui| scope_tag(ui, s));
     fixed(ui, 140.0, |ui| {
-        ui.add(egui::Label::new(RichText::new(s.origin.label()).color(t.muted).size(12.0)).truncate()).on_hover_text(&s.detail);
+        ui.add(egui::Label::new(RichText::new(s.source_label()).color(t.muted).size(12.0)).truncate()).on_hover_text(&s.detail);
     });
     fixed(ui, 92.0, |ui| {
         if s.estimated {
@@ -1751,7 +1748,7 @@ fn sort_rows(rows: &mut Vec<&Shortcut>, col: SortCol, desc: bool) {
                 SortCol::App => s.app.to_lowercase(),
                 SortCol::Action => s.action.to_lowercase(),
                 SortCol::Works => works(s).to_string(),
-                SortCol::Found => s.origin.label().to_string(),
+                SortCol::Found => s.source_label().to_string(),
             };
             (primary, key_rank(s), s.app.to_lowercase(), *s)
         })
@@ -1778,7 +1775,7 @@ fn list_markdown(rows: &[&Shortcut]) -> String {
     let mut out = format!("# Keyclash shortcuts\n\n{} shortcuts.\n\n| Keys | App | Action | Works | Found in |\n|---|---|---|---|---|\n", rows.len());
     for s in rows {
         let works = if s.enabled { works_word(s) } else { "Off" };
-        let found = if s.estimated { format!("{} (guess)", s.origin.label()) } else { s.origin.label().to_string() };
+        let found = if s.estimated { format!("{} (guess)", s.source_label()) } else { s.source_label().to_string() };
         out.push_str(&format!("| {} | {} | {} | {} | {} |\n", cell(&trigger_text(&s.trigger)), cell(&s.app), cell(&s.action), works, cell(&found)));
     }
     out
@@ -1796,7 +1793,7 @@ fn list_csv(rows: &[&Shortcut]) -> String {
             q(&s.app),
             q(&s.action),
             works_word(s),
-            q(s.origin.label()),
+            q(s.source_label()),
             if s.estimated { "yes" } else { "no" },
             if s.enabled { "yes" } else { "no" },
         ));
@@ -2059,7 +2056,7 @@ fn row_actions(ui: &mut egui::Ui, s: &Shortcut, in_menu: bool, reversed: bool) -
 fn row_words(s: &Shortcut, idle: bool) -> String {
     let mut w = format!("{}, {}, {}", trigger_words(&s.trigger), s.app, s.action);
     w.push_str(&format!(", {}", if s.enabled { works_word(s).to_lowercase() } else { "off".into() }));
-    w.push_str(&format!(", {}", s.origin.label()));
+    w.push_str(&format!(", {}", s.source_label()));
     if s.estimated {
         w.push_str(", guess");
     }
@@ -2146,7 +2143,7 @@ fn list_row(ui: &mut egui::Ui, v: &ListView, i: usize, row_h: f32, sel: &mut Opt
         // The tags follow the text; a long source is cut so the tags keep their room.
         ui.scope(|ui| {
             ui.set_max_width((c.found - tags).max(40.0));
-            ui.add(egui::Label::new(RichText::new(s.origin.label()).color(t.muted).size(small)).truncate().selectable(false)).on_hover_text(&s.detail);
+            ui.add(egui::Label::new(RichText::new(s.source_label()).color(t.muted).size(small)).truncate().selectable(false)).on_hover_text(&s.detail);
         });
         if s.estimated {
             guess_tag(ui);

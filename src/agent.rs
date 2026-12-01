@@ -68,6 +68,9 @@ pub fn shortcut_json(s: &Shortcut, presses: Option<u32>) -> Value {
     if s.estimated {
         o.insert("guess".into(), json!(true));
     }
+    if s.retained_menu {
+        o.insert("retained_menu".into(), json!(true));
+    }
     match remap::writer_for(s) {
         Ok(w) => {
             o.insert("keyclash_can_change".into(), json!(w.label()));

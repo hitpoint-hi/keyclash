@@ -21,6 +21,8 @@ struct CFArrayCallBacks {
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
+    fn AXValueGetTypeID() -> usize;
+    fn AXValueGetValue(value: CFTypeRef, kind: u32, out: *mut c_void) -> bool;
     fn AXUIElementCopyAttributeValue(e: CFTypeRef, attr: CFStringRef, out: *mut CFTypeRef) -> i32;
     fn AXUIElementCopyMultipleAttributeValues(e: CFTypeRef, attrs: CFArrayRef, options: u32, out: *mut CFArrayRef) -> i32;
     fn AXUIElementSetMessagingTimeout(e: CFTypeRef, seconds: f32) -> i32;
@@ -123,19 +125,22 @@ unsafe fn to_i64(v: CFTypeRef) -> Option<i64> {
     }
 }
 
-/// Children array of an element, retained by the caller-owned `Cf`.
-unsafe fn children(e: CFTypeRef, attr: &Cf) -> Option<Cf> {
+/// Missing children are normal for leaves. A failed request can hide part of the menu.
+unsafe fn read_children(e: CFTypeRef, attr: &Cf) -> Result<Option<Cf>, ()> {
     unsafe {
         let mut out: CFTypeRef = ptr::null();
-        if AXUIElementCopyAttributeValue(e, attr.0, &mut out) != 0 || out.is_null() {
-            return None;
+        let status = AXUIElementCopyAttributeValue(e, attr.0, &mut out);
+        let value = Cf(out);
+        match status {
+            AX_ATTRIBUTE_UNSUPPORTED | AX_NO_VALUE => Ok(None),
+            0 if !out.is_null() && CFGetTypeID(out) == CFArrayGetTypeID() => Ok(Some(value)),
+            _ => Err(()),
         }
-        let v = Cf(out);
-        if CFGetTypeID(v.0) != CFArrayGetTypeID() {
-            return None;
-        }
-        Some(v)
     }
+}
+
+unsafe fn children(e: CFTypeRef, attr: &Cf) -> Option<Cf> {
+    unsafe { read_children(e, attr).ok().flatten() }
 }
 
 #[derive(Debug, Clone)]
@@ -148,11 +153,34 @@ pub struct LiveItem {
     pub glyph: Option<i64>,
 }
 
+pub struct MenuRead {
+    pub items: Vec<LiveItem>,
+    /// False if a subtree or item failed or a safety limit prevented a full read.
+    pub complete: bool,
+}
+
+const AX_ATTRIBUTE_UNSUPPORTED: i32 = -25205;
+const AX_NO_VALUE: i32 = -25212;
+const AX_VALUE_ERROR: u32 = 5;
+
+/// Missing shortcut attributes and leaf children are normal. Transport errors are not.
+unsafe fn attribute_failed(value: CFTypeRef) -> bool {
+    unsafe {
+        if value.is_null() || CFGetTypeID(value) != AXValueGetTypeID() {
+            return false;
+        }
+        let mut error: i32 = 0;
+        AXValueGetValue(value, AX_VALUE_ERROR, (&mut error as *mut i32).cast())
+            && !matches!(error, AX_ATTRIBUTE_UNSUPPORTED | AX_NO_VALUE)
+    }
+}
+
 struct Walker {
     a_children: Cf,
     multi: Cf,
     items: Vec<LiveItem>,
     budget: usize,
+    complete: bool,
 }
 
 const ATTRS: [&str; 6] = [
@@ -167,23 +195,37 @@ const ATTRS: [&str; 6] = [
 impl Walker {
     unsafe fn walk_menu(&mut self, menu: CFTypeRef, path: &str, depth: usize) {
         unsafe {
-            if depth > 5 || self.budget == 0 {
+            if depth > 5 {
+                self.complete = false;
                 return;
             }
-            let Some(kids) = children(menu, &self.a_children) else { return };
+            let kids = match read_children(menu, &self.a_children) {
+                Ok(Some(kids)) => kids,
+                Ok(None) => return,
+                Err(()) => {
+                    self.complete = false;
+                    return;
+                }
+            };
             let n = CFArrayGetCount(kids.0);
             for i in 0..n {
                 if self.budget == 0 {
+                    self.complete = false;
                     return;
                 }
                 self.budget -= 1;
                 let item = CFArrayGetValueAtIndex(kids.0, i);
                 let mut vals: CFArrayRef = ptr::null();
-                if AXUIElementCopyMultipleAttributeValues(item, self.multi.0, 0, &mut vals) != 0 || vals.is_null() {
+                let result = AXUIElementCopyMultipleAttributeValues(item, self.multi.0, 0, &mut vals);
+                let vals = Cf(vals);
+                if result != 0 || vals.0.is_null() || CFGetTypeID(vals.0) != CFArrayGetTypeID() || CFArrayGetCount(vals.0) != ATTRS.len() as CFIndex {
+                    self.complete = false;
                     continue;
                 }
-                let vals = Cf(vals);
                 let g = |k: isize| CFArrayGetValueAtIndex(vals.0, k);
+                if (0..ATTRS.len() as CFIndex).any(|index| attribute_failed(g(index))) {
+                    self.complete = false;
+                }
                 let title = to_string(g(0)).unwrap_or_default();
                 let cmd_char = to_string(g(1)).filter(|s| !s.is_empty());
                 let modifiers = to_i64(g(2));
@@ -216,7 +258,7 @@ impl Walker {
 }
 
 /// Read every menu item with a shortcut in a running app.
-pub fn read_app_menus(pid: i32, max_items: usize, per_menu_limit: Option<usize>) -> Option<Vec<LiveItem>> {
+pub fn read_app_menus(pid: i32, max_items: usize, per_menu_limit: Option<usize>) -> Option<MenuRead> {
     unsafe {
         let app = Cf(AXUIElementCreateApplication(pid));
         if app.0.is_null() {
@@ -232,7 +274,7 @@ pub fn read_app_menus(pid: i32, max_items: usize, per_menu_limit: Option<usize>)
         let attr_strings: Vec<Cf> = ATTRS.iter().map(|a| cfstr(a)).collect();
         let raw: Vec<CFTypeRef> = attr_strings.iter().map(|c| c.0).collect();
         let multi = Cf(CFArrayCreate(ptr::null(), raw.as_ptr(), raw.len() as CFIndex, &kCFTypeArrayCallBacks));
-        let mut w = Walker { a_children: cfstr("AXChildren"), multi, items: Vec::new(), budget: max_items };
+        let mut w = Walker { a_children: cfstr("AXChildren"), multi, items: Vec::new(), budget: max_items, complete: true };
         let title_attr = cfstr("AXTitle");
         let top = children(bar.0, &w.a_children)?;
         let n = CFArrayGetCount(top.0);
@@ -244,9 +286,17 @@ pub fn read_app_menus(pid: i32, max_items: usize, per_menu_limit: Option<usize>)
                 let t = Cf(t);
                 to_string(t.0).unwrap_or_default()
             } else {
+                w.complete = false;
                 String::new()
             };
-            let Some(menus) = children(top_item, &w.a_children) else { continue };
+            let menus = match read_children(top_item, &w.a_children) {
+                Ok(Some(menus)) => menus,
+                Ok(None) => continue,
+                Err(()) => {
+                    w.complete = false;
+                    continue;
+                }
+            };
             // Browsers: at most `per_menu_limit` items per top-level menu.
             let total_left = w.budget;
             if let Some(limit) = per_menu_limit {
@@ -259,7 +309,7 @@ pub fn read_app_menus(pid: i32, max_items: usize, per_menu_limit: Option<usize>)
             }
             w.budget = total_left.saturating_sub(before - w.budget);
         }
-        Some(w.items)
+        Some(MenuRead { complete: w.complete && !w.items.is_empty(), items: w.items })
     }
 }
 

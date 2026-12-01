@@ -923,21 +923,67 @@ pub fn skhd(extra_paths: &[String]) -> Vec<Shortcut> {
     paths.extend([xdg.join("skhd/skhdrc"), h.join(".config/skhd/skhdrc"), h.join(".skhdrc")]);
     let Some(p) = first_existing(&paths) else { return vec![] };
     let Ok(text) = std::fs::read_to_string(&p) else { return vec![] };
+    skhd_config(&text, &p)
+}
+
+fn skhd_config(text: &str, p: &Path) -> Vec<Shortcut> {
     let mut out = Vec::new();
     for line in text.lines() {
         let l = line.trim();
         if l.is_empty() || l.starts_with('#') || l.starts_with(':') || l.starts_with('.') {
             continue;
         }
-        let Some((lhs, cmd)) = l.split_once(':') else { continue };
+        let Some(delimiter) = l.find([':', ';']) else { continue };
+        let (lhs, rhs) = (&l[..delimiter], l[delimiter + 1..].trim());
+        let mode_switch = l.as_bytes()[delimiter] == b';';
+        let action = if mode_switch {
+            format!("Switch to skhd mode {rhs}")
+        } else {
+            rhs.to_owned()
+        };
+        let explicit_modes = lhs.split_once('<');
+        let (modes, lhs) = explicit_modes.map_or(("default", lhs), |(modes, lhs)| (modes.trim(), lhs));
+        let scope = if modes.split(',').any(|mode| mode.trim() == "default") { Scope::Global } else { Scope::Mode };
         let lhs = lhs.trim();
-        // Optional "mode <" prefix.
-        let lhs = lhs.rsplit('<').next().unwrap_or(lhs).trim();
+        let pass_through = lhs.ends_with("->");
+        let lhs = lhs.strip_suffix("->").unwrap_or(lhs);
         let compact: String = lhs.chars().filter(|c| !c.is_whitespace()).collect();
-        let Some(t) = parse_dash_binding(&compact) else { continue };
-        out.push(Shortcut::new("skhd", cmd.trim(), t, Scope::Global, Origin::ConfigFile).bundle(Some("skhd")).detail(p.display().to_string()));
+        let Some(trigger) = parse_dash_binding(&compact) else { continue };
+        let mut detail = if explicit_modes.is_some() {
+            format!("{} · skhd modes: {modes}", p.display())
+        } else {
+            p.display().to_string()
+        };
+        if mode_switch {
+            detail.push_str(" · skhd mode switch");
+        }
+        if pass_through {
+            detail.push_str(" · skhd pass-through");
+        }
+        out.push(Shortcut::new("skhd", &action, trigger, scope, Origin::ConfigFile).bundle(Some("skhd")).detail(detail));
     }
     out
+}
+
+#[cfg(test)]
+#[test]
+fn skhd_names_the_modes_that_enable_a_binding() {
+    let rows = skhd_config(
+        "cmd - a : one\ndefault < cmd - b : two\nresize < cmd - c : three\nresize, move < cmd - d : four\nmove, default < cmd - e : five",
+        Path::new("skhdrc"),
+    );
+    assert_eq!(rows.iter().map(|row| row.scope).collect::<Vec<_>>(),
+        [Scope::Global, Scope::Global, Scope::Mode, Scope::Mode, Scope::Global]);
+    assert!(rows[3].detail.contains("resize, move"));
+}
+
+#[cfg(test)]
+#[test]
+fn skhd_special_bindings_require_a_manual_edit() {
+    let rows = skhd_config("cmd - a ; resize\ncmd - b -> : open\ncmd - c : open", Path::new("/tmp/skhdrc"));
+    assert_eq!(rows.len(), 3);
+    assert!(rows[..2].iter().all(|row| crate::remap::writer_for(row).is_err()));
+    assert!(crate::remap::writer_for(&rows[2]).is_ok());
 }
 
 pub fn karabiner() -> Vec<Shortcut> {
@@ -1541,9 +1587,9 @@ pub fn live_items_to_shortcuts(app: &str, bundle: &str, items: Vec<ax::LiveItem>
     out
 }
 
-pub fn live_menu_shortcuts(apps: &[AppInfo]) -> (Vec<Shortcut>, Vec<String>, SourceNote) {
+pub fn live_menu_shortcuts(apps: &[AppInfo]) -> (Vec<Shortcut>, Vec<String>, HashSet<String>, SourceNote) {
     if !ax::is_trusted() {
-        return (vec![], vec![], SourceNote {
+        return (vec![], vec![], HashSet::new(), SourceNote {
             name: "Live menus of running apps".into(),
             count: 0,
             status: "Accessibility permission not granted — running apps' live menus skipped".into(),
@@ -1552,6 +1598,7 @@ pub fn live_menu_shortcuts(apps: &[AppInfo]) -> (Vec<Shortcut>, Vec<String>, Sou
     }
     let mut out = Vec::new();
     let mut read_bundles = Vec::new();
+    let mut incomplete = HashSet::new();
     let mut done = HashSet::new();
     for (pid, path) in running_apps() {
         let canon = std::fs::canonicalize(&path).map(|p| p.to_string_lossy().to_string()).unwrap_or(path.clone());
@@ -1561,18 +1608,26 @@ pub fn live_menu_shortcuts(apps: &[AppInfo]) -> (Vec<Shortcut>, Vec<String>, Sou
             continue;
         }
         let limit = BROWSERS.contains(&bundle.as_str()).then_some(BROWSER_MENU_LIMIT);
-        let Some(items) = ax::read_app_menus(pid, MAX_LIVE_ITEMS, limit) else { continue };
-        read_bundles.push(bundle.clone());
-        out.extend(live_items_to_shortcuts(&app.name, &bundle, items));
+        let Some(read) = ax::read_app_menus(pid, MAX_LIVE_ITEMS, limit) else {
+            incomplete.insert(bundle);
+            continue;
+        };
+        let shortcuts = live_items_to_shortcuts(&app.name, &bundle, read.items);
+        if read.complete && !shortcuts.is_empty() {
+            read_bundles.push(bundle);
+        } else {
+            incomplete.insert(bundle);
+        }
+        out.extend(shortcuts);
     }
     let n = out.len();
     let note = SourceNote {
         name: "Live menus of running apps".into(),
         count: n,
-        status: format!("{} running apps read", read_bundles.len()),
-        ok: true,
+        status: format!("{} complete, {} incomplete or unavailable", read_bundles.len(), incomplete.len()),
+        ok: incomplete.is_empty(),
     };
-    (out, read_bundles, note)
+    (out, read_bundles, incomplete, note)
 }
 
 // ---------------------------------------------------------------- memory of menus
@@ -1583,7 +1638,7 @@ pub fn cache_path() -> PathBuf {
 
 /// Version of the remembered menus. Version 1 (no number in the file) stored a false Shift
 /// on every letter key, so those files are not used.
-pub const CACHE_VERSION: u32 = 2;
+pub const CACHE_VERSION: u32 = 3;
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 pub struct MenuCache {
@@ -1592,6 +1647,8 @@ pub struct MenuCache {
     pub apps: HashMap<String, (u64, Vec<Shortcut>)>,
     #[serde(default)]
     identities: HashMap<String, MenuIdentity>,
+    #[serde(default)]
+    verified: HashSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1615,6 +1672,10 @@ impl MenuIdentity {
 }
 
 impl MenuCache {
+    pub fn is_verified(&self, bundle: &str) -> bool {
+        self.verified.contains(bundle)
+    }
+
     pub fn menus_for(&self, app: &AppInfo) -> Option<(u64, &[Shortcut])> {
         let bundle = app.bundle.as_ref()?;
         if self.identities.get(bundle)? != &MenuIdentity::at(Path::new(&app.path))? {
@@ -1623,9 +1684,33 @@ impl MenuCache {
         self.apps.get(bundle).map(|(when, list)| (*when, list.as_slice()))
     }
 
+    /// Keep all observations from an incomplete read without making it authoritative.
+    pub fn remember_partial(&mut self, app: &AppInfo, when: u64, list: Vec<Shortcut>) {
+        if list.is_empty() {
+            return;
+        }
+        let Some(bundle) = &app.bundle else { return };
+        let Some(identity) = MenuIdentity::at(Path::new(&app.path)) else { return };
+        let same_version = self.identities.get(bundle) == Some(&identity);
+        if same_version {
+            let (_, rows) = self.apps.entry(bundle.clone()).or_insert_with(|| (when, Vec::new()));
+            let observations = crate::scan::MenuObservations::new(list.iter());
+            crate::scan::reconcile_menus(rows, &observations, false, |_| true);
+            rows.extend(list);
+        } else {
+            self.apps.insert(bundle.clone(), (when, list));
+            self.identities.insert(bundle.clone(), identity);
+            self.verified.remove(bundle);
+        }
+    }
+
     pub fn remember(&mut self, app: &AppInfo, when: u64, list: Vec<Shortcut>) {
         let Some(bundle) = &app.bundle else { return };
+        if list.is_empty() {
+            return;
+        }
         self.apps.insert(bundle.clone(), (when, list));
+        self.verified.insert(bundle.clone());
         if let Some(identity) = MenuIdentity::at(Path::new(&app.path)) {
             self.identities.insert(bundle.clone(), identity);
         } else {
@@ -1641,7 +1726,15 @@ pub fn load_cache() -> MenuCache {
 fn load_cache_at(path: &Path) -> std::io::Result<MenuCache> {
     match std::fs::read(path) {
         Ok(b) => {
-            let cache: MenuCache = serde_json::from_slice(&b).map_err(std::io::Error::other)?;
+            let mut cache: MenuCache = serde_json::from_slice(&b).map_err(std::io::Error::other)?;
+            if cache.version == 2 {
+                // Version 2 did not record whether a read was partial. Keep those rows as fallback evidence.
+                cache.verified.clear();
+                for row in cache.apps.values_mut().flat_map(|(_, rows)| rows) {
+                    row.retained_menu = true;
+                }
+                cache.version = CACHE_VERSION;
+            }
             Ok(if cache.version == CACHE_VERSION { cache } else { MenuCache::default() })
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(MenuCache::default()),
@@ -1650,11 +1743,15 @@ fn load_cache_at(path: &Path) -> std::io::Result<MenuCache> {
 }
 
 /// Keep one app's live menus so the app stays listed after it quits.
-pub fn remember_menus(bundle: &str, list: Vec<Shortcut>) {
+pub fn remember_menus(bundle: &str, list: Vec<Shortcut>, complete: bool) {
     let apps = installed_apps();
     let Some(app) = apps.iter().find(|a| a.bundle.as_deref() == Some(bundle)) else { return };
     update_menu_cache(|cache| {
-        cache.remember(app, now_secs(), list);
+        if complete {
+            cache.remember(app, now_secs(), list);
+        } else {
+            cache.remember_partial(app, now_secs(), list);
+        }
     });
 }
 
@@ -1765,10 +1862,36 @@ mod menu_cache_tests {
     fn legacy_menus_need_validation_before_reuse() {
         let temp = TempCache::new();
         let app = temp.app("1");
-        let cache: MenuCache = serde_json::from_str(r#"{"version":2,"apps":{"test.app":[7,[]]}}"#).unwrap();
-        assert!(cache.menus_for(&app).is_none());
-        assert_eq!(cache.apps.len(), 1);
+        let mut cache = MenuCache::default();
+        let row = Shortcut::new("Test", "Save", Trigger::combo(CMD, "S"), Scope::App, Origin::LiveMenu)
+            .bundle(app.bundle.as_deref());
+        cache.remember(&app, 7, vec![row]);
+        cache.version = 2;
+        std::fs::write(temp.path(), serde_json::to_vec(&cache).unwrap()).unwrap();
+
+        let migrated = load_cache_at(&temp.path()).unwrap();
+        assert_eq!(migrated.version, CACHE_VERSION);
+        assert!(!migrated.is_verified(app.bundle.as_deref().unwrap()));
+        assert!(migrated.menus_for(&app).unwrap().1[0].retained_menu);
     }
+    #[test]
+    fn incomplete_reads_add_observations_without_erasing_known_menus() {
+        let temp = TempCache::new();
+        let app = temp.app("1");
+        let item = |action| Shortcut::new("Test", action, Trigger::combo(CMD, "K"), Scope::App, Origin::LiveMenu)
+            .bundle(app.bundle.as_deref());
+        let mut cache = MenuCache::default();
+        cache.remember(&app, 7, vec![item("Save"), item("Find")]);
+        cache.remember_partial(&app, 8, vec![]);
+        cache.remember_partial(&app, 9, vec![item("Save"), item("Print")]);
+        let (when, rows) = cache.menus_for(&app).unwrap();
+        assert_eq!(when, 7);
+        assert_eq!(rows.iter().map(|row| row.action.as_str()).collect::<Vec<_>>(), ["Find", "Save", "Print"]);
+        assert!(rows[0].retained_menu);
+        assert!(rows[1..].iter().all(|row| !row.retained_menu && !row.estimated));
+        assert!(cache.is_verified(app.bundle.as_deref().unwrap()));
+    }
+
 }
 
 #[cfg(test)]

@@ -476,18 +476,15 @@ button {
 .privacy {
   padding-block: clamp(54px, 6.6vw, 95px);
 }
-.launch {
+.launch,
+.setup {
   max-width: 1040px;
 }
-.tour-grid,
 .peek-grid,
 .split {
   display: grid;
   align-items: start;
   gap: 7%;
-}
-.tour-grid {
-  grid-template-columns: 1.8fr 1fr;
 }
 video {
   width: 100%;
@@ -506,11 +503,11 @@ details p {
 video + details {
   margin-top: 12px;
 }
-.tour-grid ol {
+.setup ol {
   padding-left: 1.35em;
   color: var(--secondary);
 }
-.tour-grid li {
+.setup li {
   margin-bottom: 14px;
   padding-left: 0.3em;
 }
@@ -746,7 +743,6 @@ footer .brand {
     font-size: 13px;
   }
   .section-intro,
-  .tour-grid,
   .peek-grid,
   .split {
     display: grid;
@@ -774,7 +770,7 @@ footer .brand {
   }
 }
 @media (max-width: 400px) {
-  .mast nav a[href="#tour"] {
+  .mast nav a[href="#setup"] {
     display: none;
   }
   .actions {
