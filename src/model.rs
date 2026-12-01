@@ -90,6 +90,9 @@ pub struct Shortcut {
     pub detail: String,
     pub enabled: bool,
     pub estimated: bool,
+    /// Seen before, but the latest incomplete menu read did not reach this item.
+    #[serde(default)]
+    pub retained_menu: bool,
 }
 
 impl Shortcut {
@@ -104,6 +107,7 @@ impl Shortcut {
             detail: String::new(),
             enabled: true,
             estimated: false,
+            retained_menu: false,
         }
     }
     pub fn bundle(mut self, b: Option<&str>) -> Self {
@@ -126,6 +130,10 @@ impl Shortcut {
     /// One owner per app (bundle id when known, else name).
     pub fn owner(&self) -> String {
         self.bundle.clone().unwrap_or_else(|| self.app.clone())
+    }
+
+    pub fn source_label(&self) -> &'static str {
+        if self.retained_menu { "Menu (unverified)" } else { self.origin.label() }
     }
 }
 

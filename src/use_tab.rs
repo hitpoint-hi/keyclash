@@ -83,15 +83,18 @@ impl UseView {
 
         // What the counter does now.
         ui.horizontal_wrapped(|ui| {
-            let tap = crate::hotkey::TAP_ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
+            use crate::hotkey::ListenerState;
             let (color, text) = if !usage::counting() {
                 (t.warn, "This copy does not count. Open Keyclash from your Applications folder.")
             } else if usage::paused() {
                 (t.warn, "The use counter is off.")
-            } else if !tap {
-                (t.warn, "The key listener is off. Allow Accessibility for Keyclash.")
             } else {
-                (t.good, "Counting your shortcut presses.")
+                match crate::hotkey::listener_state() {
+                    ListenerState::Listening => (t.good, "Counting your shortcut presses."),
+                    ListenerState::NeedsAccessibility => (t.warn, "Allow Accessibility for Keyclash to count shortcuts."),
+                    ListenerState::InputMonitoringDenied => (t.warn, "macOS restricts key events. Check Input Monitoring."),
+                    _ => (t.warn, "Waiting for the key listener."),
+                }
             };
             dot(ui, color);
             ui.label(medium(text).color(t.text));

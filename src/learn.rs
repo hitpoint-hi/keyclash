@@ -12,7 +12,7 @@ pub enum LearnMsg {
     /// Bundle ids of the apps that are open now. Sent when the set changes.
     Running(HashSet<String>),
     /// Menus read from an app that started a moment ago.
-    Learned { name: String, bundle: String, shortcuts: Vec<Shortcut> },
+    Learned { name: String, bundle: String, shortcuts: Vec<Shortcut>, complete: bool },
 }
 
 /// How often the list of running apps is read.
@@ -33,8 +33,6 @@ struct Fresh {
     name: String,
     seen: Instant,
     tries: usize,
-    /// The largest number of shortcuts a read returned.
-    best: usize,
 }
 
 // The process list, straight from the system. The watcher runs for as long as the app does,
@@ -136,7 +134,7 @@ pub fn start(tx: mpsc::Sender<LearnMsg>, ctx: eframe::egui::Context) {
                 if let (Some(a), Some(b), false) = (app, &bundle, first_pass) {
                     if readable(a) {
                         crate::hotkey::log(&format!("learn: {} started", a.name));
-                        fresh.insert(pid, Fresh { bundle: b.clone(), name: a.name.clone(), seen: Instant::now(), tries: 0, best: 0 });
+                        fresh.insert(pid, Fresh { bundle: b.clone(), name: a.name.clone(), seen: Instant::now(), tries: 0 });
                     }
                 }
                 if bundle.is_none() && !first_pass {
@@ -176,16 +174,15 @@ pub fn start(tx: mpsc::Sender<LearnMsg>, ctx: eframe::egui::Context) {
                     continue;
                 }
                 let limit = sources::BROWSERS.contains(&f.bundle.as_str()).then_some(sources::BROWSER_MENU_LIMIT);
-                let Some(items) = crate::ax::read_app_menus(*pid, sources::MAX_LIVE_ITEMS, limit) else { continue };
-                let list = sources::live_items_to_shortcuts(&f.name, &f.bundle, items);
-                // Keep the largest read: an early read can catch a menu bar that is not complete.
-                if list.len() <= f.best {
+                let Some(read) = crate::ax::read_app_menus(*pid, sources::MAX_LIVE_ITEMS, limit) else { continue };
+                let complete = read.complete && f.tries == READ_AT.len();
+                let list = sources::live_items_to_shortcuts(&f.name, &f.bundle, read.items);
+                if list.is_empty() {
                     continue;
                 }
-                f.best = list.len();
                 crate::hotkey::log(&format!("learn: read {} shortcuts from {} (read {})", list.len(), f.name, f.tries));
-                sources::remember_menus(&f.bundle, list.clone());
-                changed |= tx.send(LearnMsg::Learned { name: f.name.clone(), bundle: f.bundle.clone(), shortcuts: list }).is_ok();
+                sources::remember_menus(&f.bundle, list.clone(), complete);
+                changed |= tx.send(LearnMsg::Learned { name: f.name.clone(), bundle: f.bundle.clone(), shortcuts: list, complete }).is_ok();
             }
             if changed {
                 ctx.request_repaint();

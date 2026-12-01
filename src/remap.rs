@@ -44,6 +44,9 @@ impl Writer {
 
 /// The writer for a shortcut, or the reason that Keyclash cannot change it.
 pub fn writer_for(s: &Shortcut) -> Result<Writer, String> {
+    if s.retained_menu {
+        return Err("Verify this menu binding in the app and scan again before changing it.".into());
+    }
     if !s.enabled || s.estimated {
         return Err("Check the actual binding before changing a disabled or estimated shortcut.".into());
     }
@@ -63,7 +66,12 @@ pub fn writer_for(s: &Shortcut) -> Result<Writer, String> {
             Some((id, _)) if file.starts_with('/') => Ok(Writer::Omniwm { path: file.into(), id: id.to_string() }),
             _ => Err("Keyclash cannot find this hotkey in the OmniWM file.".into()),
         },
-        (Origin::ConfigFile, SKHD) if s.detail.starts_with('/') => Ok(Writer::Skhd { path: s.detail.clone().into() }),
+        (Origin::ConfigFile, SKHD) if file.starts_with('/') => {
+            if rest.split(" · ").any(|part| matches!(part, "skhd mode switch" | "skhd pass-through")) {
+                return Err(format!("Edit this mode switch or pass-through binding in {file}, then scan again."));
+            }
+            Ok(Writer::Skhd { path: file.into() })
+        }
         (Origin::LiveMenu | Origin::RememberedMenu | Origin::MenuFile, b) if s.scope == Scope::App && b.contains('.') => {
             Ok(Writer::MenuKeys { domain: b.to_string(), title: s.action.clone() })
         }
@@ -337,18 +345,20 @@ pub fn check_omniwm(before: &str, after: &str, id: &str, new: &str) -> Result<()
 }
 
 /// The left side of an skhd line ("ctrl + alt - h"), without a mode prefix, and where it sits.
-fn skhd_lhs(line: &str) -> Option<(usize, usize)> {
+fn skhd_lhs(line: &str) -> Option<(usize, usize, usize)> {
     let t = line.trim_start();
     if t.is_empty() || t.starts_with('#') || t.starts_with(':') || t.starts_with('.') {
         return None;
     }
-    let colon = line.find(':')?;
-    let start = line[..colon].rfind('<').map(|p| p + 1).unwrap_or(0);
-    let seg = &line[start..colon];
+    let delimiter = line.find([':', ';'])?;
+    let start = line[..delimiter].rfind('<').map(|p| p + 1).unwrap_or(0);
+    let seg = &line[start..delimiter];
     let lead = seg.len() - seg.trim_start().len();
+    let trimmed = seg.trim_end();
+    let binding = trimmed.strip_suffix("->").unwrap_or(trimmed).trim_end();
     let s = start + lead;
-    let e = start + seg.trim_end().len();
-    (e > s).then_some((s, e))
+    let e = start + binding.len();
+    (e > s).then_some((s, e, delimiter))
 }
 
 fn skhd_trigger(lhs: &str) -> Option<Trigger> {
@@ -365,12 +375,16 @@ pub fn edit_skhd(text: &str, old: &Trigger, command: &str, new_lhs: &str) -> Res
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let mut hits = Vec::new();
     for (i, line) in lines.iter().enumerate() {
-        let Some((s, e)) = skhd_lhs(line) else { continue };
-        if skhd_trigger(&line[s..e]).as_ref() == Some(&new_trigger) && &new_trigger != old {
+        let Some((s, e, delimiter)) = skhd_lhs(line) else { continue };
+        let trigger = skhd_trigger(&line[s..e]);
+        if trigger.as_ref() == Some(&new_trigger) && &new_trigger != old {
             return Err("skhd already uses these keys. Change that binding first.".into());
         }
-        let colon = line.find(':').unwrap_or(line.len());
-        if skhd_trigger(&line[s..e]).as_ref() == Some(old) && line[colon + 1..].trim() == command.trim() {
+        if trigger.as_ref() == Some(old)
+            && line.as_bytes()[delimiter] == b':'
+            && line[e..delimiter].trim().is_empty()
+            && line[delimiter + 1..].trim() == command.trim()
+        {
             hits.push((i, s, e));
         }
     }
@@ -1054,6 +1068,8 @@ mod tests {
     fn skhd_refuses_duplicate_keys_and_multiline_commands() {
         let old = Trigger::combo(OPT, "H");
         assert!(edit_skhd("alt - h : left\nalt - j : down\n", &old, "left", "alt - j").unwrap_err().contains("already uses"));
+        assert!(edit_skhd("alt - h : left\nalt - j ; resize\n", &old, "left", "alt - j").unwrap_err().contains("already uses"));
+        assert!(edit_skhd("alt - h : left\nalt - j -> : down\n", &old, "left", "alt - j").unwrap_err().contains("already uses"));
         assert!(edit_skhd("alt - h : left \\\n next\n", &old, "left", "alt - j").unwrap_err().contains("continuations"));
     }
 }

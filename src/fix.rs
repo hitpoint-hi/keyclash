@@ -31,6 +31,13 @@ pub fn fix_for(s: &Shortcut) -> Fix {
         Some(b) if b != "*" && b != crate::sources::MACOS && b.contains('.') => FixAction::OpenApp(b.clone()),
         _ => FixAction::Nothing,
     };
+    if s.retained_menu {
+        return Fix {
+            label: "Verify in app",
+            how: format!("Open {} to verify this menu shortcut. Scan again after opening it.", s.app),
+            action: app_action(),
+        };
+    }
     match s.origin {
         Origin::ConfigFile | Origin::KeyRemap => {
             // The detail starts with the file path, then " · " and the line.

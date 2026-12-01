@@ -11,8 +11,12 @@ pub struct ScanResult {
     pub notes: Vec<SourceNote>,
     /// Bundle ids whose menus were read live in this scan.
     pub live_bundles: Vec<String>,
+    /// Bundle ids with a partial or unavailable live read.
+    pub incomplete_live_bundles: HashSet<String>,
     /// Bundle ids with remembered menus, and when (seconds since 1970).
     pub remembered: Vec<(String, u64)>,
+    /// Legacy remembered rows may come from partial scans. Only verified menus replace static rows.
+    pub verified_remembered: HashSet<String>,
     pub ax_trusted: bool,
 }
 
@@ -108,6 +112,9 @@ pub fn quick_scan() -> ScanResult {
         let Some((when, list)) = cache.menus_for(app) else { continue };
         let Some(b) = &app.bundle else { continue };
         r.remembered.push((b.clone(), when));
+        if cache.is_verified(b) {
+            r.verified_remembered.insert(b.clone());
+        }
         for s in list {
             let mut s = s.clone();
             s.origin = Origin::RememberedMenu;
@@ -136,63 +143,201 @@ pub fn deep_scan(base: &ScanResult) -> ScanResult {
     r.shortcuts.extend(cs);
     r.notes.push(n);
 
-    let (live, bundles, n) = live_menu_shortcuts(&r.apps);
+    let (live, bundles, incomplete, n) = live_menu_shortcuts(&r.apps);
     r.notes.push(n);
-    if !bundles.is_empty() {
+    if !bundles.is_empty() || !live.is_empty() {
         let now = now_secs();
+        let mut by_bundle: HashMap<&str, Vec<Shortcut>> = HashMap::new();
+        for shortcut in &live {
+            if let Some(bundle) = shortcut.bundle.as_deref() {
+                by_bundle.entry(bundle).or_default().push(shortcut.clone());
+            }
+        }
         update_menu_cache(|cache| {
-            for b in &bundles {
-                let list: Vec<Shortcut> = live.iter().filter(|s| s.bundle.as_deref() == Some(b)).cloned().collect();
-                if let Some(app) = r.apps.iter().find(|a| a.bundle.as_ref() == Some(b)) {
-                    cache.remember(app, now, list);
+            for (bundle, rows) in by_bundle {
+                let Some(app) = r.apps.iter().find(|a| a.bundle.as_deref() == Some(bundle)) else { continue };
+                if bundles.iter().any(|b| b == bundle) {
+                    cache.remember(app, now, rows);
+                } else {
+                    cache.remember_partial(app, now, rows);
                 }
             }
         });
     }
     r.live_bundles = bundles;
+    r.incomplete_live_bundles = incomplete;
     r.shortcuts.extend(live);
     r
 }
 
-/// Keep menus that were read live a moment ago as the remembered menus of a files-only result.
-pub fn remember_in(quick: &mut ScanResult, bundle: &str, list: &[Shortcut], now: u64) {
-    quick.shortcuts.retain(|s| !(s.origin == Origin::RememberedMenu && s.bundle.as_deref() == Some(bundle)));
-    quick.shortcuts.extend(list.iter().cloned().map(|mut s| {
-        s.origin = Origin::RememberedMenu;
-        s
-    }));
-    quick.remembered.retain(|(b, _)| b != bundle);
-    quick.remembered.push((bundle.to_string(), now));
-}
-
-/// Put menus that were read live a moment ago into a deep result, in place of an older live read.
-pub fn add_live(deep: &mut ScanResult, bundle: &str, list: &[Shortcut]) {
-    deep.shortcuts.retain(|s| !(s.origin == Origin::LiveMenu && s.bundle.as_deref() == Some(bundle)));
-    deep.shortcuts.extend(list.iter().cloned());
-    if !deep.live_bundles.iter().any(|b| b == bundle) {
-        deep.live_bundles.push(bundle.to_string());
+/// Keep recently observed menus available during and after a deep scan.
+pub fn remember_in(quick: &mut ScanResult, bundle: &str, list: &[Shortcut], now: u64, complete: bool) {
+    let mut remember = list.to_vec();
+    for item in &mut remember {
+        item.origin = Origin::RememberedMenu;
+    }
+    let observations = MenuObservations::new(remember.iter());
+    reconcile_menus(&mut quick.shortcuts, &observations, complete, |s| {
+        s.origin == Origin::RememberedMenu && s.bundle.as_deref() == Some(bundle)
+    });
+    quick.shortcuts.extend(remember);
+    if complete {
+        quick.remembered.retain(|(b, _)| b != bundle);
+        quick.verified_remembered.insert(bundle.to_owned());
+    }
+    if !quick.remembered.iter().any(|(b, _)| b == bundle) {
+        quick.remembered.push((bundle.to_owned(), now));
     }
 }
 
-/// Combine quick and deep results. Live menus replace remembered ones, and a menu
-/// read from the running app replaces what was read from its files.
+/// Merge observations from the background watcher into an already visible scan.
+pub fn add_live(deep: &mut ScanResult, bundle: &str, list: Vec<Shortcut>, complete: bool) {
+    let observations = MenuObservations::new(list.iter());
+    reconcile_menus(&mut deep.shortcuts, &observations, complete, |s| {
+        s.origin == Origin::LiveMenu && s.bundle.as_deref() == Some(bundle)
+    });
+    deep.shortcuts.extend(list);
+    if complete {
+        deep.incomplete_live_bundles.remove(bundle);
+        if !deep.live_bundles.iter().any(|b| b == bundle) {
+            deep.live_bundles.push(bundle.to_owned());
+        }
+    } else {
+        deep.live_bundles.retain(|b| b != bundle);
+        deep.incomplete_live_bundles.insert(bundle.to_owned());
+    }
+}
+
+/// Apply a background read to both inventories. A complete live read superseded
+/// the remembered rows while it was visible. Keep that replacement when a later
+/// partial read makes the remembered rows eligible to appear again.
+pub fn learn_menu(
+    quick: &mut ScanResult,
+    deep: Option<&mut ScanResult>,
+    bundle: &str,
+    rows: Vec<Shortcut>,
+    now: u64,
+    complete: bool,
+) {
+    if let Some(deep) = deep.as_ref()
+        && deep.live_bundles.iter().any(|id| id == bundle)
+    {
+        let known: Vec<_> = deep.shortcuts.iter().filter(|s| {
+            s.origin == Origin::LiveMenu && s.bundle.as_deref() == Some(bundle)
+        }).cloned().collect();
+        remember_in(quick, bundle, &known, now, true);
+    }
+    remember_in(quick, bundle, &rows, now, complete);
+    if let Some(deep) = deep {
+        add_live(deep, bundle, rows, complete);
+    }
+}
+
+pub fn is_app_menu(s: &Shortcut) -> bool {
+    s.scope == Scope::App
+        && matches!(s.origin, Origin::LiveMenu | Origin::RememberedMenu | Origin::MenuFile | Origin::ElectronBundle)
+}
+
+type MenuKey<'a> = (Option<&'a str>, &'a str, &'a Trigger);
+type MenuLocation<'a> = (Option<&'a str>, &'a str, &'a str);
+
+fn menu_key(s: &Shortcut) -> MenuKey<'_> {
+    (s.bundle.as_deref(), s.action.trim(), &s.trigger)
+}
+
+fn menu_location(s: &Shortcut) -> Option<MenuLocation<'_>> {
+    let path = s.detail.split(" · ").next()?;
+    let (parent, title) = path.rsplit_once(" › ")?;
+    if parent.trim().is_empty() || title != s.action.trim() {
+        return None;
+    }
+    Some((s.bundle.as_deref(), parent, title))
+}
+
+pub struct MenuObservations<'a> {
+    keys: HashSet<MenuKey<'a>>,
+    locations: HashSet<MenuLocation<'a>>,
+    leaf_locations: HashSet<MenuLocation<'a>>,
+}
+
+impl<'a> MenuObservations<'a> {
+    pub fn new(items: impl Iterator<Item = &'a Shortcut>) -> Self {
+        Self::from_rows(items.filter(|item| !item.retained_menu))
+    }
+
+    fn from_rows(items: impl Iterator<Item = &'a Shortcut>) -> Self {
+        let mut result = Self { keys: HashSet::new(), locations: HashSet::new(), leaf_locations: HashSet::new() };
+        for item in items {
+            result.keys.insert(menu_key(item));
+            if let Some((bundle, parent, title)) = menu_location(item) {
+                result.locations.insert((bundle, parent, title));
+                let leaf = parent.rsplit(" › ").next().unwrap_or(parent);
+                result.leaf_locations.insert((bundle, leaf, title));
+            }
+        }
+        result
+    }
+
+    fn contains(&self, item: &Shortcut) -> bool {
+        self.keys.contains(&menu_key(item))
+            || menu_location(item).is_some_and(|location| {
+                self.locations.contains(&location)
+                    || (item.origin == Origin::MenuFile && self.leaf_locations.contains(&location))
+            })
+    }
+}
+
+/// Keep unobserved items from partial reads. Replace a known item when the same
+/// menu path and title were observed, even if the item's keys have changed.
+pub fn reconcile_menus(
+    known: &mut Vec<Shortcut>,
+    observations: &MenuObservations<'_>,
+    complete: bool,
+    is_target_menu: impl Fn(&Shortcut) -> bool,
+) {
+    known.retain_mut(|item| {
+        if !is_target_menu(item) {
+            return true;
+        }
+        if complete || observations.contains(item) {
+            return false;
+        }
+        item.retained_menu = true;
+        true
+    });
+}
+
+/// Complete live reads replace older menu evidence. A partial read may only
+/// replace a binding it has seen at the same menu location or with the same keys.
 pub fn merge(quick: &ScanResult, deep: Option<&ScanResult>) -> ScanResult {
     let mut r = quick.clone();
     if let Some(d) = deep {
         r.shortcuts.extend(d.shortcuts.iter().cloned());
         r.notes.extend(d.notes.iter().cloned());
         r.live_bundles = d.live_bundles.clone();
+        r.incomplete_live_bundles = d.incomplete_live_bundles.clone();
         r.ax_trusted = d.ax_trusted;
     }
-    let live: HashSet<String> = r.live_bundles.iter().cloned().collect();
-    let remembered: HashSet<String> = r.remembered.iter().map(|(b, _)| b.clone()).collect();
-    r.shortcuts.retain(|s| {
-        let b = s.bundle.clone().unwrap_or_default();
-        match s.origin {
-            Origin::RememberedMenu => !live.contains(&b),
-            Origin::MenuFile | Origin::ElectronBundle if s.scope == Scope::App => !live.contains(&b) && !remembered.contains(&b),
-            _ => true,
+    let live: HashSet<_> = r.live_bundles.iter().map(String::as_str).collect();
+    let live_rows = || deep.into_iter().flat_map(|d| &d.shortcuts).filter(|s| s.origin == Origin::LiveMenu);
+    let observed = MenuObservations::new(live_rows());
+    let live_keys: HashSet<_> = live_rows().map(menu_key).collect();
+    let recent = MenuObservations::from_rows(
+        quick.shortcuts.iter().filter(|s| s.origin == Origin::RememberedMenu).chain(live_rows()),
+    );
+    r.shortcuts.retain_mut(|s| {
+        if !is_app_menu(s) || s.origin == Origin::LiveMenu {
+            return true;
         }
+        let bundle = s.bundle.as_deref().unwrap_or("");
+        if live.contains(bundle) || observed.contains(s) || live_keys.contains(&menu_key(s)) {
+            return false;
+        }
+        if r.incomplete_live_bundles.contains(bundle) {
+            s.retained_menu = true;
+        }
+        s.origin == Origin::RememberedMenu
+            || (!r.verified_remembered.contains(bundle) && !recent.contains(s))
     });
     // One name per app: every source uses the name of the installed app with the same id.
     // A remembered or live menu can carry the name the app gives itself, which two apps can share.
@@ -222,10 +367,136 @@ mod learn_tests {
     #[test]
     fn a_learned_menu_replaces_the_menu_file_before_the_deep_scan_ends() {
         let mut quick = ScanResult { shortcuts: vec![item("From file", Origin::MenuFile), item("Old memory", Origin::RememberedMenu)], ..Default::default() };
-        remember_in(&mut quick, "com.microsoft.Word", &[item("Insert Link", Origin::LiveMenu)], 7);
+        remember_in(&mut quick, "com.microsoft.Word", &[item("Insert Link", Origin::LiveMenu)], 7, true);
         let merged = merge(&quick, None);
         assert_eq!(actions(&merged), [("Insert Link".to_string(), Origin::RememberedMenu)]);
         assert_eq!(quick.remembered, [("com.microsoft.Word".to_string(), 7)]);
+    }
+
+    #[test]
+    fn partial_menu_keeps_known_rows_without_duplicating_observed_items() {
+        let quick = ScanResult {
+            shortcuts: vec![
+                item("Find", Origin::RememberedMenu),
+                item("Save", Origin::RememberedMenu),
+                item("Print", Origin::MenuFile),
+            ],
+            remembered: vec![("com.microsoft.Word".into(), 7)],
+            ..Default::default()
+        };
+        let deep = ScanResult {
+            shortcuts: vec![item("Find", Origin::LiveMenu)],
+            ..Default::default()
+        };
+        let result = merge(&quick, Some(&deep));
+        assert_eq!(actions(&result), [
+            ("Save".into(), Origin::RememberedMenu),
+            ("Print".into(), Origin::MenuFile),
+            ("Find".into(), Origin::LiveMenu),
+        ]);
+        assert_eq!(actions(&merge(&quick, Some(&ScanResult::default()))), actions(&quick));
+    }
+
+    #[test]
+    fn a_partial_read_does_not_invent_a_same_app_conflict_when_an_item_is_retitled() {
+        let quick = ScanResult { shortcuts: vec![item("Show Sidebar", Origin::RememberedMenu)], ..Default::default() };
+        let mut deep = ScanResult::default();
+        add_live(&mut deep, "com.microsoft.Word", vec![item("Hide Sidebar", Origin::LiveMenu)], false);
+        let merged = merge(&quick, Some(&deep));
+        assert_eq!(merged.shortcuts.len(), 2);
+        assert!(crate::conflicts::find(&merged.shortcuts).is_empty());
+    }
+
+    #[test]
+    fn a_partial_read_keeps_one_copy_of_each_previously_observed_entry() {
+        let bundle = "com.microsoft.Word";
+        let find = item("Find", Origin::LiveMenu).detail("Edit › Find");
+        let print = item("Print", Origin::LiveMenu).detail("File › Print");
+        let mut quick = ScanResult::default();
+        let mut deep = ScanResult::default();
+        remember_in(&mut quick, bundle, &[find.clone(), print.clone()], 7, true);
+        add_live(&mut deep, bundle, vec![find.clone(), print], true);
+        remember_in(&mut quick, bundle, &[find.clone()], 8, false);
+        add_live(&mut deep, bundle, vec![find], false);
+        let merged = merge(&quick, Some(&deep));
+        assert_eq!(actions(&merged), [("Print".into(), Origin::LiveMenu), ("Find".into(), Origin::LiveMenu)]);
+        assert!(merged.shortcuts[0].retained_menu);
+        assert!(crate::remap::writer_for(&merged.shortcuts[0]).is_err());
+    }
+
+    #[test]
+    fn a_retained_rebinding_supersedes_the_archive_key_in_a_submenu() {
+        let mut cached = item("Find Next", Origin::RememberedMenu).detail("Edit › Find › Find Next");
+        cached.trigger = Trigger::combo(CMD, "J");
+        cached.retained_menu = true;
+        let archive = item("Find Next", Origin::MenuFile).detail("Find › Find Next · MainMenu.nib");
+        let quick = ScanResult { shortcuts: vec![archive, cached], ..Default::default() };
+        let merged = merge(&quick, None);
+        assert_eq!(actions(&merged), [("Find Next".into(), Origin::RememberedMenu)]);
+        assert_eq!(merged.shortcuts[0].trigger, Trigger::combo(CMD, "J"));
+    }
+
+    #[test]
+    fn a_retained_live_row_supersedes_the_archive_key_without_a_remembered_copy() {
+        let bundle = "com.microsoft.Word";
+        let live = item("Print", Origin::LiveMenu).detail("File › Print");
+        let find = item("Find", Origin::LiveMenu).detail("Edit › Find");
+        let mut deep = ScanResult::default();
+        add_live(&mut deep, bundle, vec![find.clone(), live], true);
+        add_live(&mut deep, bundle, vec![find], false);
+
+        for key in ["J", "K"] {
+            let mut archive = item("Print", Origin::MenuFile).detail("File › Print · MainMenu.nib");
+            archive.trigger = Trigger::combo(CMD, key);
+            let quick = ScanResult { shortcuts: vec![archive], ..Default::default() };
+            let merged = merge(&quick, Some(&deep));
+            assert_eq!(actions(&merged), [("Print".into(), Origin::LiveMenu), ("Find".into(), Origin::LiveMenu)]);
+            assert!(merged.shortcuts[0].retained_menu);
+            assert_eq!(merged.shortcuts[0].trigger, Trigger::combo(CMD, "K"));
+        }
+    }
+
+    #[test]
+    fn a_later_partial_read_does_not_restore_a_binding_superseded_by_the_deep_scan() {
+        let bundle = "com.microsoft.Word";
+        let print = item("Print", Origin::LiveMenu).detail("File › Print");
+        let find = item("Find", Origin::LiveMenu).detail("Edit › Find");
+        let mut cached = item("Print", Origin::RememberedMenu).detail("File › Print");
+        cached.trigger = Trigger::combo(CMD, "J");
+        let mut quick = ScanResult { shortcuts: vec![cached], ..Default::default() };
+        let mut deep = ScanResult::default();
+        add_live(&mut deep, bundle, vec![print, find.clone()], true);
+        assert_eq!(merge(&quick, Some(&deep)).shortcuts[0].trigger, Trigger::combo(CMD, "K"));
+
+        learn_menu(&mut quick, Some(&mut deep), bundle, vec![find.clone()], 8, false);
+        learn_menu(&mut quick, Some(&mut deep), bundle, vec![find], 9, false);
+        let merged = merge(&quick, Some(&deep));
+        assert_eq!(actions(&merged), [("Print".into(), Origin::LiveMenu), ("Find".into(), Origin::LiveMenu)]);
+        assert_eq!(merged.shortcuts[0].trigger, Trigger::combo(CMD, "K"));
+        assert!(merged.shortcuts[0].retained_menu);
+    }
+
+    #[test]
+    fn partial_observations_still_support_remapping_and_confirmed_duplicates() {
+        let bundle = "com.microsoft.Word";
+        let old = item("Find", Origin::RememberedMenu).detail("Edit › Find");
+        let untouched = item("Print", Origin::RememberedMenu).detail("File › Print");
+        let quick = ScanResult { shortcuts: vec![old, untouched], ..Default::default() };
+        let item_at_j = |action, path| Shortcut::new("Word", action, Trigger::combo(CMD, "J"), Scope::App, Origin::LiveMenu)
+            .bundle(Some(bundle)).detail(path);
+        let mut partial = ScanResult::default();
+        add_live(&mut partial, bundle, vec![item_at_j("Find", "Edit › Find"), item_at_j("Jump", "Edit › Jump")], false);
+        let merged = merge(&quick, Some(&partial));
+        assert_eq!(actions(&merged), [
+            ("Print".into(), Origin::RememberedMenu), ("Find".into(), Origin::LiveMenu), ("Jump".into(), Origin::LiveMenu),
+        ]);
+        assert!(merged.shortcuts[0].retained_menu);
+        let fresh = &merged.shortcuts[1..];
+        assert!(fresh.iter().all(|s| !s.retained_menu && !s.estimated && crate::remap::writer_for(s).is_ok()));
+        let conflicts = crate::conflicts::find(&merged.shortcuts);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].kind, crate::conflicts::Kind::InsideApp);
+        assert_eq!(conflicts[0].trigger, Trigger::combo(CMD, "J"));
     }
 
     #[test]
@@ -233,8 +504,8 @@ mod learn_tests {
         let mut quick = ScanResult { shortcuts: vec![item("From file", Origin::MenuFile)], ..Default::default() };
         let mut deep = ScanResult { shortcuts: vec![item("Early read", Origin::LiveMenu)], live_bundles: vec!["com.microsoft.Word".into()], ..Default::default() };
         let new = [item("Insert Link", Origin::LiveMenu), item("Find", Origin::LiveMenu)];
-        remember_in(&mut quick, "com.microsoft.Word", &new, 7);
-        add_live(&mut deep, "com.microsoft.Word", &new);
+        remember_in(&mut quick, "com.microsoft.Word", &new, 7, true);
+        add_live(&mut deep, "com.microsoft.Word", new.to_vec(), true);
         let merged = merge(&quick, Some(&deep));
         assert_eq!(actions(&merged), [("Insert Link".to_string(), Origin::LiveMenu), ("Find".to_string(), Origin::LiveMenu)]);
         assert_eq!(deep.live_bundles.len(), 1);

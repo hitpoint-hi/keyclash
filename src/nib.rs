@@ -25,191 +25,352 @@ enum Val {
     Obj(usize),
 }
 
-struct NibObj {
-    class: String,
-    values: Vec<(String, Val)>,
+struct Archive {
+    objects: Vec<NibObj>,
+    classes: Vec<String>,
+    keys: Vec<String>,
+    values: Vec<(usize, Val)>,
 }
 
-fn varint(b: &[u8], p: &mut usize) -> Option<u64> {
-    let mut r: u64 = 0;
-    let mut shift = 0;
-    loop {
-        let byte = *b.get(*p)?;
-        *p += 1;
-        r |= ((byte & 0x7f) as u64) << shift;
-        shift += 7;
-        if byte & 0x80 != 0 || shift > 56 {
-            break;
+struct NibObj {
+    class: usize,
+    values: std::ops::Range<usize>,
+}
+
+const MAX_ARCHIVE_BYTES: u64 = 20_000_000;
+const MAX_TABLE_ROWS: usize = 200_000;
+
+fn take<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> Option<&'a [u8]> {
+    let end = pos.checked_add(len)?;
+    let slice = bytes.get(*pos..end)?;
+    *pos = end;
+    Some(slice)
+}
+
+fn varint(bytes: &[u8], pos: &mut usize) -> Option<usize> {
+    let mut value = 0u64;
+    for shift in (0..=56).step_by(7) {
+        let byte = take(bytes, pos, 1)?[0];
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 != 0 {
+            return usize::try_from(value).ok();
         }
     }
-    Some(r)
+    None
 }
 
-fn u32le(b: &[u8], p: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(p..p + 4)?.try_into().ok()?))
+fn u32le(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+    Some(u32::from_le_bytes(take(bytes, pos, 4)?.try_into().ok()?))
 }
 
-fn parse_nib_archive(b: &[u8]) -> Option<Vec<NibObj>> {
-    if !b.starts_with(b"NIBArchive") {
+fn parse_nib_archive(bytes: &[u8]) -> Option<Archive> {
+    if !bytes.starts_with(b"NIBArchive") {
         return None;
     }
-    let h = 18;
-    let obj_count = u32le(b, h)? as usize;
-    let obj_off = u32le(b, h + 4)? as usize;
-    let key_count = u32le(b, h + 8)? as usize;
-    let key_off = u32le(b, h + 12)? as usize;
-    let val_count = u32le(b, h + 16)? as usize;
-    let val_off = u32le(b, h + 20)? as usize;
-    let class_count = u32le(b, h + 24)? as usize;
-    let class_off = u32le(b, h + 28)? as usize;
+    let mut header = 18;
+    let mut tables = [(0usize, 0usize); 4];
+    for (count, start) in &mut tables {
+        *count = u32le(bytes, &mut header)? as usize;
+        *start = u32le(bytes, &mut header)? as usize;
+        if *count > MAX_TABLE_ROWS || (*count != 0 && (*start < 50 || *start > bytes.len())) {
+            return None;
+        }
+    }
+    // Bound each table by the next nonempty table, regardless of how the file orders them.
+    let table = |index: usize, minimum_row_size: usize| {
+        let (count, start) = tables[index];
+        if count == 0 {
+            return Some((0, &bytes[..0]));
+        }
+        let end = tables.iter().enumerate()
+            .filter(|&(i, &(rows, offset))| i != index && rows != 0 && offset >= start)
+            .map(|(_, &(_, offset))| offset).min().unwrap_or(bytes.len());
+        let data = bytes.get(start..end)?;
+        (count <= data.len() / minimum_row_size).then_some((count, data))
+    };
 
-    let mut keys = Vec::with_capacity(key_count);
-    let mut p = key_off;
-    for _ in 0..key_count {
-        let len = varint(b, &mut p)? as usize;
-        keys.push(String::from_utf8_lossy(b.get(p..p + len)?).into_owned());
-        p += len;
+    let (count, keys_data) = table(1, 1)?;
+    let mut keys = Vec::with_capacity(count);
+    let mut pos = 0;
+    for _ in 0..count {
+        let len = varint(keys_data, &mut pos)?;
+        keys.push(String::from_utf8_lossy(take(keys_data, &mut pos, len)?).into_owned());
     }
 
-    let mut classes = Vec::with_capacity(class_count);
-    let mut p = class_off;
-    for _ in 0..class_count {
-        let len = varint(b, &mut p)? as usize;
-        let extra = varint(b, &mut p)? as usize;
-        p += extra * 4;
-        let raw = b.get(p..p + len)?;
+    let (count, classes_data) = table(3, 2)?;
+    let mut classes = Vec::with_capacity(count);
+    let mut pos = 0;
+    for _ in 0..count {
+        let len = varint(classes_data, &mut pos)?;
+        let extras = varint(classes_data, &mut pos)?.checked_mul(4)?;
+        take(classes_data, &mut pos, extras)?;
+        let raw = take(classes_data, &mut pos, len)?;
         classes.push(String::from_utf8_lossy(raw).trim_end_matches('\0').to_string());
-        p += len;
     }
 
-    let mut vals = Vec::with_capacity(val_count);
-    let mut p = val_off;
-    for _ in 0..val_count {
-        let k = varint(b, &mut p)? as usize;
-        let t = *b.get(p)?;
-        p += 1;
-        let v = match t {
-            0 => { let v = *b.get(p)? as i8 as i64; p += 1; Val::Int(v) }
-            1 => { let v = i16::from_le_bytes(b.get(p..p + 2)?.try_into().ok()?) as i64; p += 2; Val::Int(v) }
-            2 => { let v = i32::from_le_bytes(b.get(p..p + 4)?.try_into().ok()?) as i64; p += 4; Val::Int(v) }
-            3 => { let v = i64::from_le_bytes(b.get(p..p + 8)?.try_into().ok()?); p += 8; Val::Int(v) }
+    let (count, values_data) = table(2, 2)?;
+    let mut values = Vec::with_capacity(count);
+    let mut pos = 0;
+    for _ in 0..count {
+        let key = varint(values_data, &mut pos)?;
+        keys.get(key)?;
+        let tag = take(values_data, &mut pos, 1)?[0];
+        let value = match tag {
+            0 => Val::Int(take(values_data, &mut pos, 1)?[0] as i8 as i64),
+            1 => Val::Int(i16::from_le_bytes(take(values_data, &mut pos, 2)?.try_into().ok()?) as i64),
+            2 => Val::Int(i32::from_le_bytes(take(values_data, &mut pos, 4)?.try_into().ok()?) as i64),
+            3 => Val::Int(i64::from_le_bytes(take(values_data, &mut pos, 8)?.try_into().ok()?)),
             4 => Val::Bool(false),
             5 => Val::Bool(true),
-            6 => { let v = f32::from_le_bytes(b.get(p..p + 4)?.try_into().ok()?) as f64; p += 4; Val::Float(v) }
-            7 => { let v = f64::from_le_bytes(b.get(p..p + 8)?.try_into().ok()?); p += 8; Val::Float(v) }
-            8 => { let len = varint(b, &mut p)? as usize; let d = b.get(p..p + len)?.to_vec(); p += len; Val::Data(d) }
+            6 => Val::Float(f32::from_le_bytes(take(values_data, &mut pos, 4)?.try_into().ok()?) as f64),
+            7 => Val::Float(f64::from_le_bytes(take(values_data, &mut pos, 8)?.try_into().ok()?)),
+            8 => {
+                let len = varint(values_data, &mut pos)?;
+                Val::Data(take(values_data, &mut pos, len)?.to_vec())
+            }
             9 => Val::Nil,
-            10 => { let v = u32le(b, p)? as usize; p += 4; Val::Obj(v) }
+            10 => Val::Obj(u32le(values_data, &mut pos)? as usize),
             _ => return None,
         };
-        vals.push((keys.get(k).cloned().unwrap_or_default(), v));
+        values.push((key, value));
     }
 
-    let mut objs = Vec::with_capacity(obj_count);
-    let mut p = obj_off;
-    for _ in 0..obj_count {
-        let c = varint(b, &mut p)? as usize;
-        let start = varint(b, &mut p)? as usize;
-        let n = varint(b, &mut p)? as usize;
-        let values = vals.get(start..start + n).map(|s| s.to_vec()).unwrap_or_default();
-        objs.push(NibObj { class: classes.get(c).cloned().unwrap_or_default(), values });
-    }
-    Some(objs)
-}
-
-fn get<'a>(o: &'a NibObj, key: &str) -> Option<&'a Val> {
-    o.values.iter().find(|(k, _)| k == key).map(|(_, v)| v)
-}
-
-fn string_of(objs: &[NibObj], v: Option<&Val>) -> Option<String> {
-    match v? {
-        Val::Obj(i) => {
-            let o = objs.get(*i)?;
-            match get(o, "NS.bytes")? {
-                Val::Data(d) => Some(String::from_utf8_lossy(d).into_owned()),
-                _ => None,
-            }
+    let (count, objects_data) = table(0, 3)?;
+    let mut objects = Vec::with_capacity(count);
+    let mut pos = 0;
+    let mut referenced_values: usize = 0;
+    for _ in 0..count {
+        let class = varint(objects_data, &mut pos)?;
+        classes.get(class)?;
+        let start = varint(objects_data, &mut pos)?;
+        let count = varint(objects_data, &mut pos)?;
+        let range = start..start.checked_add(count)?;
+        values.get(range.clone())?;
+        referenced_values = referenced_values.checked_add(count)?;
+        if referenced_values > MAX_TABLE_ROWS {
+            return None;
         }
-        Val::Data(d) => Some(String::from_utf8_lossy(d).into_owned()),
-        _ => None,
+        objects.push(NibObj { class, values: range });
+    }
+    Some(Archive { objects, classes, keys, values })
+}
+
+impl Archive {
+    fn value(&self, object: &NibObj, key: &str) -> Option<&Val> {
+        self.values[object.values.clone()].iter()
+            .find(|(index, _)| self.keys[*index] == key)
+            .map(|(_, value)| value)
+    }
+
+    fn text<'a>(&'a self, value: Option<&'a Val>) -> Option<&'a [u8]> {
+        let value = match value? {
+            Val::Obj(index) => self.value(self.objects.get(*index)?, "NS.bytes")?,
+            value => value,
+        };
+        match value {
+            Val::Data(data) => Some(data),
+            _ => None,
+        }
     }
 }
 
 fn items_from_nib_archive(b: &[u8]) -> Option<Vec<NibMenuItem>> {
-    let objs = parse_nib_archive(b)?;
+    let archive = parse_nib_archive(b)?;
     let mut out = Vec::new();
-    for o in &objs {
-        if o.class != "NSMenuItem" {
+    let mut output_bytes = 0;
+    for object in &archive.objects {
+        if archive.classes[object.class] != "NSMenuItem" {
             continue;
         }
-        let key = string_of(&objs, get(o, "NSKeyEquiv")).unwrap_or_default();
+        let key = archive.text(archive.value(object, "NSKeyEquiv")).unwrap_or_default();
         if key.is_empty() {
             continue;
         }
-        let title = string_of(&objs, get(o, "NSTitle")).unwrap_or_default();
-        let mask = match get(o, "NSKeyEquivModMask") {
-            Some(Val::Int(i)) => Some(*i),
+        let title = archive.text(archive.value(object, "NSTitle")).unwrap_or_default();
+        let mask = match archive.value(object, "NSKeyEquivModMask") {
+            Some(Val::Int(mask)) => Some(*mask),
             _ => None,
         };
-        let menu = match get(o, "NSMenu") {
-            Some(Val::Obj(i)) => objs.get(*i).and_then(|m| string_of(&objs, get(m, "NSTitle"))).unwrap_or_default(),
-            _ => String::new(),
+        let menu = match archive.value(object, "NSMenu") {
+            Some(Val::Obj(index)) => archive.objects.get(*index)
+                .and_then(|menu| archive.text(archive.value(menu, "NSTitle"))).unwrap_or_default(),
+            _ => &[],
         };
-        out.push(NibMenuItem { menu, title, key_equiv: key, mod_mask: mask });
+        output_bytes += key.len() + title.len() + menu.len();
+        if output_bytes > MAX_ARCHIVE_BYTES as usize {
+            return None;
+        }
+        out.push(NibMenuItem {
+            menu: String::from_utf8_lossy(menu).into_owned(),
+            title: String::from_utf8_lossy(title).into_owned(),
+            key_equiv: String::from_utf8_lossy(key).into_owned(),
+            mod_mask: mask,
+        });
     }
     Some(out)
 }
 
+/// Bound both the binary object table and the decoded tree. Shared object references can
+/// expand into many more values than the number of objects in the archive.
+fn bounded_keyed_archive(bytes: &[u8]) -> Option<plist::Value> {
+    use plist::stream::{BinaryReader, Event};
+
+    let trailer = bytes.get(bytes.len().checked_sub(32)?..)?;
+    let object_count = u64::from_be_bytes(trailer[8..16].try_into().ok()?);
+    if object_count > MAX_TABLE_ROWS as u64 {
+        return None;
+    }
+
+    let mut events = 0;
+    let mut depth = 0usize;
+    let mut reserved = 0usize;
+    let mut text_bytes = 0usize;
+    let mut over_limit = false;
+    let reader = BinaryReader::new(std::io::Cursor::new(bytes));
+    let mut bounded = reader.map_while(|event| {
+        events += 1;
+        match &event {
+            Ok(Event::StartArray(len) | Event::StartDictionary(len)) => {
+                depth += 1;
+                reserved = reserved.saturating_add(len.unwrap_or(0).try_into().unwrap_or(usize::MAX));
+            }
+            Ok(Event::EndCollection) => depth = depth.saturating_sub(1),
+            Ok(Event::Data(data)) => text_bytes += data.len(),
+            Ok(Event::String(text)) => text_bytes += text.len(),
+            _ => {}
+        }
+        over_limit = events > MAX_TABLE_ROWS || reserved > MAX_TABLE_ROWS
+            || depth > 64 || text_bytes > MAX_ARCHIVE_BYTES as usize;
+        (!over_limit).then_some(event)
+    });
+    let root = plist::Value::from_events(&mut bounded).ok()?;
+    (!over_limit).then_some(root)
+}
+
+fn resolve_value<'a>(objects: &'a [plist::Value], value: &'a plist::Value) -> Option<&'a plist::Value> {
+    match value {
+        plist::Value::Uid(uid) => objects.get(usize::try_from(uid.get()).ok()?),
+        value => Some(value),
+    }
+}
+
+fn archived_text<'a>(objects: &'a [plist::Value], value: Option<&'a plist::Value>) -> Option<std::borrow::Cow<'a, str>> {
+    use std::borrow::Cow;
+    match resolve_value(objects, value?)? {
+        plist::Value::String(s) => Some(Cow::Borrowed(s.as_str())),
+        plist::Value::Dictionary(d) => {
+            if let Some(plist::Value::String(s)) = d.get("NS.string") {
+                return Some(Cow::Borrowed(s.as_str()));
+            }
+            if let Some(plist::Value::Data(bytes)) = d.get("NS.bytes") {
+                return Some(String::from_utf8_lossy(bytes));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Keyed-archive nib (binary plist with `$objects`).
 fn items_from_keyed_archive(b: &[u8]) -> Option<Vec<NibMenuItem>> {
-    let root: plist::Value = plist::from_bytes(b).ok()?;
+    let root = bounded_keyed_archive(b)?;
     let objects = root.as_dictionary()?.get("$objects")?.as_array()?;
-    let resolve = |v: &plist::Value| -> Option<plist::Value> {
-        match v {
-            plist::Value::Uid(u) => objects.get(u.get() as usize).cloned(),
-            other => Some(other.clone()),
-        }
-    };
-    let as_text = |v: Option<&plist::Value>| -> Option<String> {
-        let r = resolve(v?)?;
-        match r {
-            plist::Value::String(s) => Some(s),
-            plist::Value::Dictionary(d) => {
-                if let Some(plist::Value::String(s)) = d.get("NS.string") {
-                    return Some(s.clone());
-                }
-                if let Some(plist::Value::Data(x)) = d.get("NS.bytes") {
-                    return Some(String::from_utf8_lossy(x).into_owned());
-                }
-                None
-            }
-            _ => None,
-        }
-    };
-    let class_name = |d: &plist::Dictionary| -> Option<String> {
-        let c = resolve(d.get("$class")?)?;
-        c.as_dictionary()?.get("$classname")?.as_string().map(String::from)
-    };
     let mut out = Vec::new();
+    let mut output_bytes = 0;
     for o in objects {
         let Some(d) = o.as_dictionary() else { continue };
-        if class_name(d).as_deref() != Some("NSMenuItem") {
+        let class = d.get("$class").and_then(|c| resolve_value(objects, c))
+            .and_then(|c| c.as_dictionary()?.get("$classname")?.as_string());
+        if class != Some("NSMenuItem") {
             continue;
         }
-        let key = as_text(d.get("NSKeyEquiv")).unwrap_or_default();
+        let key = archived_text(objects, d.get("NSKeyEquiv")).unwrap_or_default();
         if key.is_empty() {
             continue;
         }
-        let title = as_text(d.get("NSTitle")).unwrap_or_default();
+        let title = archived_text(objects, d.get("NSTitle")).unwrap_or_default();
         let mask = d.get("NSKeyEquivModMask").and_then(|v| v.as_signed_integer());
-        let menu = d
-            .get("NSMenu")
-            .and_then(|m| resolve(m))
-            .and_then(|m| m.as_dictionary().and_then(|md| as_text(md.get("NSTitle"))))
-            .unwrap_or_default();
-        out.push(NibMenuItem { menu, title, key_equiv: key, mod_mask: mask });
+        let menu = d.get("NSMenu").and_then(|m| resolve_value(objects, m))
+            .and_then(|m| m.as_dictionary().and_then(|d| archived_text(objects, d.get("NSTitle")))).unwrap_or_default();
+        output_bytes += key.len() + title.len() + menu.len();
+        if output_bytes > MAX_ARCHIVE_BYTES as usize {
+            return None;
+        }
+        out.push(NibMenuItem { menu: menu.into_owned(), title: title.into_owned(), key_equiv: key.into_owned(), mod_mask: mask });
     }
     Some(out)
+}
+
+fn read_archive(reader: impl std::io::Read, file_len: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read};
+    let too_big = || Error::new(ErrorKind::InvalidData, "menu archive exceeds the size limit");
+    if file_len > MAX_ARCHIVE_BYTES {
+        return Err(too_big());
+    }
+    let mut bytes = Vec::new();
+    reader.take(MAX_ARCHIVE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_ARCHIVE_BYTES {
+        return Err(too_big());
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn oversized_archive_is_rejected_before_reading() {
+    struct NoRead;
+    impl std::io::Read for NoRead {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            panic!("oversized archive reached the reader");
+        }
+    }
+    assert!(read_archive(NoRead, 20_000_001).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_keyed_archive_reads_a_valid_menu_item() {
+    use plist::{Dictionary, Uid, Value};
+
+    let mut class = Dictionary::new();
+    class.insert("$classname".into(), Value::String("NSMenuItem".into()));
+    let mut item = Dictionary::new();
+    item.insert("$class".into(), Value::Uid(Uid::new(0)));
+    item.insert("NSTitle".into(), Value::String("Open".into()));
+    item.insert("NSKeyEquiv".into(), Value::String("o".into()));
+    let mut root = Dictionary::new();
+    root.insert("$objects".into(), Value::Array(vec![Value::Dictionary(class), Value::Dictionary(item)]));
+    let mut bytes = Vec::new();
+    Value::Dictionary(root).to_writer_binary(&mut bytes).unwrap();
+    let rows = items_from_keyed_archive(&bytes).unwrap();
+    assert_eq!(rows[0].title, "Open");
+    bytes.truncate(bytes.len() - 1);
+    assert!(items_from_keyed_archive(&bytes).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn oversized_table_count_is_rejected_before_allocating() {
+    let mut bytes = b"NIBArchive".to_vec();
+    bytes.extend([0; 8]);
+    for field in [u32::MAX, 50, 0, 0, 0, 0, 0, 0] {
+        bytes.extend(field.to_le_bytes());
+    }
+    bytes.extend([0x80; 3]);
+    assert!(parse_nib_archive(&bytes).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn incomplete_object_range_is_rejected() {
+    let mut bytes = b"NIBArchive".to_vec();
+    bytes.extend([0; 8]);
+    for field in [1u32, 50, 0, 53, 0, 53, 1, 53] {
+        bytes.extend(field.to_le_bytes());
+    }
+    // One object refers to a missing value. The class table contains one class.
+    bytes.extend([0x80, 0x80, 0x81, 0x81, 0x80, b'C']);
+    assert!(parse_nib_archive(&bytes).is_none());
 }
 
 pub fn read_menu_items(path: &Path) -> Vec<NibMenuItem> {
@@ -229,10 +390,12 @@ pub fn read_menu_items(path: &Path) -> Vec<NibMenuItem> {
     };
     let mut out = Vec::new();
     for f in files {
-        let Ok(b) = std::fs::read(&f) else { continue };
-        if b.len() > 20_000_000 {
+        let Ok(metadata) = f.metadata() else { continue };
+        if !metadata.is_file() || metadata.len() > MAX_ARCHIVE_BYTES {
             continue;
         }
+        let Ok(file) = std::fs::File::open(&f) else { continue };
+        let Ok(b) = read_archive(file, metadata.len()) else { continue };
         let items = if b.starts_with(b"NIBArchive") {
             items_from_nib_archive(&b)
         } else if b.starts_with(b"bplist") {

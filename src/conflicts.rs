@@ -104,14 +104,16 @@ pub fn find(list: &[Shortcut]) -> Vec<Conflict> {
         } else {
             Kind::InsideApp
         };
+        let mut members = idx.clone();
         if kind == Kind::InsideApp {
-            // Same title twice is one item read from two places, not a clash.
-            let titles: HashSet<String> = idx.iter().map(|&i| list[i].action.to_lowercase()).collect();
+            // An incomplete read can retain an older title for the same item.
+            members.retain(|&i| !list[i].retained_menu);
+            let titles: HashSet<String> = members.iter().map(|&i| list[i].action.to_lowercase()).collect();
             if titles.len() < 2 {
                 continue;
             }
         }
-        out.push(Conflict { kind, trigger: t.clone(), label: trigger_text(t), members: idx.clone(), owners: all_owners.len() });
+        out.push(Conflict { kind, trigger: t.clone(), label: trigger_text(t), members, owners: all_owners.len() });
     }
 
     // Modifier keys used by themselves (tap, double-tap, hold) across tools.

@@ -16,12 +16,13 @@
     />
     <meta property="og:image" content="https://keyclash.app/share.jpg?v=split-key-icon" />
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:image" content="https://keyclash.app/share.jpg?v=split-key-icon" />
     <link rel="icon" href="logo-192.png" type="image/png" />
     <link rel="apple-touch-icon" href="icon-512.png" />
     <meta name="theme-color" content="#f4f6fa" />
     <link rel="canonical" href="https://keyclash.app/" />
     <meta property="og:url" content="https://keyclash.app/" />
-    <link rel="stylesheet" href="homepage.css?v=product-hunt-badge" />
+    <link rel="stylesheet" href="homepage.css?v=0.1.4" />
     <link rel="preload" href="fonts/schibsted-grotesk.woff2" as="font" type="font/woff2" crossorigin />
   </head>
   <body id="top">
@@ -29,7 +30,7 @@
     <header class="mast wrap">
       <a class="brand" href="#top"><img src="logo-192.png" width="35" height="35" alt="" />Keyclash</a>
       <nav aria-label="Main">
-        <a href="#map">Keyboard map</a><a href="#tour">Tour</a><a href="#privacy">Privacy</a>
+        <a href="#map">Keyboard map</a><a href="#setup">Setup</a><a href="#privacy">Privacy</a>
       </nav>
       <a class="repo-link" href="https://github.com/hitpoint-hi/keyclash"
         >GitHub <span aria-hidden="true">↗</span></a
@@ -58,7 +59,7 @@
             >
           </div>
           <p class="release">
-            <span class="dot"></span>v0.1.3 <span>·</span> macOS 11+ <span>·</span> Free &amp; open source
+            <span class="dot"></span>v0.1.4 <span>·</span> macOS 11+ <span>·</span> Free &amp; open source
           </p>
           <a
             class="product-hunt-badge"
@@ -100,7 +101,6 @@
       <section class="launch wrap section" id="launch" aria-labelledby="launch-h">
         <div class="section-intro">
           <h2 id="launch-h">Launch video.</h2>
-          <p><a href="#tour">Watch the product walkthrough</a> (1:05)</p>
         </div>
         <video
           controls
@@ -166,68 +166,31 @@
 
           <noscript
             ><p>
-              Enable JavaScript to try the keyboard map, or <a href="#tour">watch the tour</a>.
+              Enable JavaScript to try the keyboard map, or <a href="#launch">watch the launch video</a>.
             </p></noscript
           >
         </div>
       </section>
-      <section class="tour wrap section" id="tour" aria-labelledby="tour-h">
+      <section class="setup wrap section" id="setup" aria-labelledby="setup-h">
         <div class="section-intro">
-          <h2 id="tour-h">Product walkthrough.</h2>
-          <p>Watch Keyclash find a clash, suggest a free shortcut, and open Peek in Safari.</p>
+          <h2 id="setup-h">Your first shortcut.</h2>
         </div>
-        <div class="tour-grid">
-          <div>
-            <video
-              controls
-              playsinline
-              preload="none"
-              width="1920"
-              height="1080"
-              poster="media/keyclash-tour.jpg"
-              aria-label="Keyclash feature tour, 65 seconds"
+        <ol>
+          <li>
+            <a href="https://github.com/hitpoint-hi/keyclash/releases/latest/download/Keyclash.zip"
+              >Download Keyclash</a
             >
-              <source src="media/keyclash-tour.mp4" type="video/mp4" />
-              <a href="media/keyclash-tour.mp4">Download the Keyclash tour</a>
-            </video>
-            <details>
-              <summary>Read the tour</summary>
-              <p>
-                Rectangle and Roma both claim Control–Option–N. Keyclash flags the clash and suggests
-                Control–Option–H as a free alternative on this Mac. You choose which app to change.
-              </p>
-              <p>
-                Hold Shift and Command to see the keyboard map. Look up Shift–Command–T and you’ll see that
-                Calendar goes to a date and Finder hides the tab bar. These shortcuts can share the keys
-                because only the app in front responds.
-              </p>
-              <p>
-                In Safari, press Command twice to open Peek. Type “new tab” to narrow 71 shortcuts to two.
-                Select one and press Return to run it. Optional usage counts show your most-used combinations
-                and stay on your Mac.
-              </p>
-            </details>
-          </div>
-          <div>
-            <h3>Your first shortcut</h3>
-            <ol>
-              <li>
-                <a href="https://github.com/hitpoint-hi/keyclash/releases/latest/download/Keyclash.zip"
-                  >Download Keyclash</a
-                >
-                and unzip it. Move the app to Applications and open it.
-              </li>
-              <li>
-                To use Peek, click <strong>Ask macOS for permission</strong>. Enable Keyclash in System
-                Settings under <strong>Privacy &amp; Security → Accessibility</strong>.
-              </li>
-              <li>
-                Open Safari and press Command twice. Type <strong>new tab</strong> in Peek and press Return to
-                run the selected shortcut.
-              </li>
-            </ol>
-          </div>
-        </div>
+            and unzip it. Move the app to Applications and open it.
+          </li>
+          <li>
+            To use Peek, click <strong>Ask macOS for permission</strong>. Enable Keyclash in System
+            Settings under <strong>Privacy &amp; Security → Accessibility</strong>.
+          </li>
+          <li>
+            Open Safari and press Command twice. Type <strong>new tab</strong> in Peek and press Return to
+            run the selected shortcut.
+          </li>
+        </ol>
       </section>
       <section class="peek-section" id="peek">
         <div class="peek-grid wrap">

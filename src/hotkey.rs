@@ -1,7 +1,8 @@
 //! Watch for a double press of the Command key anywhere on the Mac,
 //! then tell the window which app was in front so the shortcuts panel can show its keys.
 //!
-//! The modifier state is polled with `CGEventSourceFlagsState`, so no event tap is needed.
+//! The global event tap runs only for Peek or use counting. Peek can fall back to
+//! polling modifier state when the tap is unavailable.
 
 use crate::keys::{NS_COMMAND, NS_CONTROL, NS_FN, NS_OPTION, NS_SHIFT};
 use std::process::Command;
@@ -13,9 +14,6 @@ pub const KEY_BETWEEN_DELAY: f64 = 0.5;
 /// 0.5 s: how long the second press is held
 /// before the panel shows.
 pub const KEY_HOLDING_DELAY: f64 = 0.5;
-/// Default activation: press the key twice and hold.
-#[allow(dead_code)]
-pub const ACTIVATION_KEY_TYPE: i32 = 1;
 /// Poll interval of the modifier state.
 const POLL: Duration = Duration::from_millis(12);
 /// Wait between checks while the event tap runs and no double press is in progress.
@@ -39,6 +37,9 @@ fn modifier_flags() -> i64 {
 
 /// Modifier keys held right now, for highlighting in the panel.
 pub fn current_mods() -> u8 {
+    if desired_mask() == 0 {
+        return 0;
+    }
     crate::keys::mods_from_nsevent(modifier_flags())
 }
 
@@ -169,12 +170,48 @@ pub fn log(msg: &str) {
 /// Log every modifier change (set by the file `debug-keys` next to the log).
 static DEBUG_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// True while the key-event tap is running (needs Accessibility).
-pub static TAP_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ListenerState {
+    Off,
+    Waiting,
+    NeedsAccessibility,
+    InputMonitoringDenied,
+    Listening,
+}
+
+static LISTENER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(ListenerState::Off as u8);
+
+pub fn listener_state() -> ListenerState {
+    if desired_mask() == 0 {
+        return ListenerState::Off;
+    }
+    use std::sync::atomic::Ordering::Acquire;
+    match LISTENER.load(Acquire) {
+        n if n == ListenerState::Listening as u8 => ListenerState::Listening,
+        n if n == ListenerState::NeedsAccessibility as u8 => ListenerState::NeedsAccessibility,
+        n if n == ListenerState::InputMonitoringDenied as u8 => ListenerState::InputMonitoringDenied,
+        _ => ListenerState::Waiting,
+    }
+}
+
+fn set_listener_state(state: ListenerState, ctx: &eframe::egui::Context) {
+    use std::sync::atomic::Ordering::AcqRel;
+    if LISTENER.swap(state as u8, AcqRel) != state as u8 {
+        log(match state {
+            ListenerState::Off => "event tap off",
+            ListenerState::Waiting => "event tap waiting",
+            ListenerState::NeedsAccessibility => "event tap needs Accessibility",
+            ListenerState::InputMonitoringDenied => "event tap unavailable; check Input Monitoring",
+            ListenerState::Listening => "event tap running",
+        });
+        ctx.request_repaint();
+    }
+}
 
 /// What the tap (or the poll) saw.
 enum Obs {
-    Flags(i64),
+    Flags(i64, Instant),
     /// A key press, with the shortcut it makes (None for plain typing).
     KeyDown(Option<crate::model::Trigger>),
     /// A mouse button went down. Only the event type is read: not the place, not the button.
@@ -224,15 +261,17 @@ const OWN_EVENT: i64 = 0x6B63_6C73; // "kcls"
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
-    static kCFRunLoopCommonModes: *const std::ffi::c_void;
+    static kCFRunLoopDefaultMode: *const std::ffi::c_void;
     fn CFMachPortCreateRunLoopSource(alloc: *const std::ffi::c_void, port: *const std::ffi::c_void, order: isize) -> *const std::ffi::c_void;
     fn CFRunLoopGetCurrent() -> *const std::ffi::c_void;
     fn CFRunLoopAddSource(rl: *const std::ffi::c_void, source: *const std::ffi::c_void, mode: *const std::ffi::c_void);
-    fn CFRunLoopRun();
+    fn CFRunLoopRemoveSource(rl: *const std::ffi::c_void, source: *const std::ffi::c_void, mode: *const std::ffi::c_void);
+    fn CFRunLoopRunInMode(mode: *const std::ffi::c_void, seconds: f64, return_after_source: bool) -> i32;
+    fn CFMachPortInvalidate(port: *const std::ffi::c_void);
     fn CFRelease(cf: *const std::ffi::c_void);
 }
 
-/// CGEventTapCreate(…, mask 0xC00 key down/up) plus modifier changes (type 12).
+/// Modifier changes are relevant to Peek gestures.
 const EVENT_FLAGS_CHANGED: u32 = 12;
 /// Mouse-down events (left, right, other) tell a ⌘-click from a press of ⌘ alone.
 const EVENT_LEFT_MOUSE_DOWN: u32 = 1;
@@ -243,11 +282,22 @@ const TAP_MASK: u64 = (1 << EVENT_KEY_DOWN)
     | (1 << EVENT_LEFT_MOUSE_DOWN)
     | (1 << EVENT_RIGHT_MOUSE_DOWN)
     | (1 << EVENT_OTHER_MOUSE_DOWN);
+fn input_tap_mask(peek: bool, count: bool) -> u64 {
+    if peek { TAP_MASK } else if count { 1 << EVENT_KEY_DOWN } else { 0 }
+}
+
+fn desired_mask() -> u64 {
+    input_tap_mask(crate::settings::panel_flag() != 0, crate::usage::listener_enabled())
+}
+
 const SESSION_TAP: u32 = 1;
 const TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
 const TAP_DISABLED_BY_USER: u32 = 0xFFFF_FFFF;
 
-static TAP_PORT: std::sync::atomic::AtomicPtr<std::ffi::c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+struct TapContext {
+    tx: std::sync::mpsc::Sender<Obs>,
+    port: *const std::ffi::c_void,
+}
 /// Events that the tap got since the app started: key presses, modifier changes. For the log.
 static KEY_EVENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FLAG_EVENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -258,32 +308,37 @@ extern "C" fn tap_callback(
     event: *const std::ffi::c_void,
     user: *mut std::ffi::c_void,
 ) -> *const std::ffi::c_void {
-    let tx = unsafe { &*(user as *const std::sync::mpsc::Sender<Obs>) };
+    let tap = unsafe { &*(user as *const TapContext) };
+    let peek = crate::settings::panel_flag() != 0;
+    let count = crate::usage::listener_enabled();
+    if !peek && !count {
+        return event;
+    }
     match etype {
-        EVENT_FLAGS_CHANGED => {
+        EVENT_FLAGS_CHANGED if peek => {
             FLAG_EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let f = unsafe { CGEventGetFlags(event) } as i64;
-            let _ = tx.send(Obs::Flags(f & (NS_SHIFT | NS_CONTROL | NS_OPTION | NS_COMMAND | NS_FN)));
+            let _ = tap.tx.send(Obs::Flags(f & (NS_SHIFT | NS_CONTROL | NS_OPTION | NS_COMMAND | NS_FN), Instant::now()));
         }
         EVENT_KEY_DOWN => {
             KEY_EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let own = unsafe { CGEventGetIntegerValueField(event, FIELD_USER_DATA) } == OWN_EVENT;
             let (code, flags) = unsafe { (CGEventGetIntegerValueField(event, FIELD_KEYCODE), CGEventGetFlags(event) as i64) };
-            // The use counter: a held key counts one time. `usage::key_down` drops plain typing.
-            if !own && crate::usage::counting() && unsafe { CGEventGetIntegerValueField(event, FIELD_AUTOREPEAT) } == 0 {
-                let pid = unsafe { CGEventGetIntegerValueField(event, FIELD_TARGET_PID) };
-                crate::usage::key_down(code, flags, pid as i32);
+            if count {
+                let own = unsafe { CGEventGetIntegerValueField(event, FIELD_USER_DATA) } == OWN_EVENT;
+                if !own && unsafe { CGEventGetIntegerValueField(event, FIELD_AUTOREPEAT) } == 0 {
+                    let pid = unsafe { CGEventGetIntegerValueField(event, FIELD_TARGET_PID) };
+                    crate::usage::key_down(code, flags, pid as i32);
+                }
             }
-            let _ = tx.send(Obs::KeyDown(crate::usage::trigger_of(code, flags)));
+            if peek {
+                let _ = tap.tx.send(Obs::KeyDown(crate::usage::trigger_of(code, flags)));
+            }
         }
-        EVENT_LEFT_MOUSE_DOWN | EVENT_RIGHT_MOUSE_DOWN | EVENT_OTHER_MOUSE_DOWN => {
-            let _ = tx.send(Obs::Click);
+        EVENT_LEFT_MOUSE_DOWN | EVENT_RIGHT_MOUSE_DOWN | EVENT_OTHER_MOUSE_DOWN if peek => {
+            let _ = tap.tx.send(Obs::Click);
         }
         TAP_DISABLED_BY_TIMEOUT | TAP_DISABLED_BY_USER => {
-            let port = TAP_PORT.load(std::sync::atomic::Ordering::Relaxed);
-            if !port.is_null() {
-                unsafe { CGEventTapEnable(port, true) };
-            }
+            unsafe { CGEventTapEnable(tap.port, true) };
         }
         _ => {}
     }
@@ -291,39 +346,82 @@ extern "C" fn tap_callback(
     event
 }
 
-/// Run the event tap on its own thread; retry every 3 s until macOS allows it.
-fn start_tap(tx: std::sync::mpsc::Sender<Obs>) {
+/// Reconcile the event tap with the enabled features. Poll settings without observing input
+/// when no tap is needed. A finite run-loop slice lets this thread release the port on edits.
+fn start_tap(tx: std::sync::mpsc::Sender<Obs>, ctx: eframe::egui::Context) {
     std::thread::spawn(move || {
-        let user = Box::into_raw(Box::new(tx)) as *mut std::ffi::c_void;
-        let mut said_waiting = false;
+        let mut tap = TapContext { tx, port: std::ptr::null() };
+        let mut attempted_mask = 0;
+        let mut retry_at = Instant::now();
         loop {
-            let port = if may_listen() { unsafe { CGEventTapCreate(SESSION_TAP, 0, 0, TAP_MASK, tap_callback, user) } } else { std::ptr::null() };
-            if !port.is_null() && !unsafe { CGPreflightListenEventAccess() } {
-                // The tap exists but macOS will give it no keys: a "denied" Input Monitoring record.
-                log("event tap: macOS refuses key events for this app (Input Monitoring is set to off in Privacy & Security)");
+            let mask = desired_mask();
+            if mask == 0 {
+                attempted_mask = 0;
+                set_listener_state(ListenerState::Off, &ctx);
+                std::thread::sleep(IDLE_WAIT);
+                continue;
             }
-            // One line per change, not one every 3 s.
-            if !port.is_null() {
-                log("event tap: running");
-                said_waiting = false;
-            } else if !said_waiting {
-                log("event tap: not allowed yet (Accessibility off); trying again every 3 s");
-                said_waiting = true;
+            if mask == attempted_mask && Instant::now() < retry_at {
+                std::thread::sleep(IDLE_WAIT);
+                continue;
             }
-            if !port.is_null() {
-                TAP_PORT.store(port as *mut _, std::sync::atomic::Ordering::Relaxed);
-                TAP_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
-                unsafe {
-                    let src = CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0);
-                    CFRunLoopAddSource(CFRunLoopGetCurrent(), src, kCFRunLoopCommonModes);
-                    CGEventTapEnable(port, true);
-                    CFRunLoopRun();
+            attempted_mask = mask;
+            if !may_listen() {
+                set_listener_state(ListenerState::NeedsAccessibility, &ctx);
+            } else {
+                set_listener_state(ListenerState::Waiting, &ctx);
+                // A standard tap can work with Accessibility alone. Preflight only helps
+                // explain a failed attempt, because it checks the separate listen permission.
+                if unsafe { run_tap(&mut tap, mask, &ctx) } {
+                    attempted_mask = 0;
+                    continue;
                 }
-                TAP_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+                let state = if !may_listen() {
+                    ListenerState::NeedsAccessibility
+                } else if !unsafe { CGPreflightListenEventAccess() } {
+                    ListenerState::InputMonitoringDenied
+                } else {
+                    ListenerState::Waiting
+                };
+                set_listener_state(state, &ctx);
             }
-            std::thread::sleep(Duration::from_secs(3));
+            retry_at = Instant::now() + Duration::from_secs(3);
+            if desired_mask() != mask {
+                attempted_mask = 0;
+            }
         }
     });
+}
+
+/// True if the installed tap ran until the settings or Accessibility changed.
+unsafe fn run_tap(tap: &mut TapContext, mask: u64, ctx: &eframe::egui::Context) -> bool {
+    unsafe {
+        let user: *mut TapContext = tap;
+        let port = CGEventTapCreate(SESSION_TAP, 0, 0, mask, tap_callback, user.cast());
+        if port.is_null() {
+            return false;
+        }
+        let source = CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0);
+        if !source.is_null() {
+            (*user).port = port;
+            let run_loop = CFRunLoopGetCurrent();
+            CFRunLoopAddSource(run_loop, source, kCFRunLoopDefaultMode);
+            CGEventTapEnable(port, true);
+            set_listener_state(ListenerState::Listening, ctx);
+            while desired_mask() == mask && may_listen() {
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, IDLE_WAIT.as_secs_f64(), false);
+            }
+            CGEventTapEnable(port, false);
+            CFRunLoopRemoveSource(run_loop, source, kCFRunLoopDefaultMode);
+            CFRelease(source);
+            let state = if desired_mask() == 0 { ListenerState::Off } else { ListenerState::Waiting };
+            set_listener_state(state, ctx);
+        }
+        CFMachPortInvalidate(port);
+        CFRelease(port);
+        (*user).port = std::ptr::null();
+        !source.is_null()
+    }
 }
 
 fn last_other() -> &'static std::sync::Mutex<Option<FrontApp>> {
@@ -393,11 +491,11 @@ pub fn start(tx: Sender<HotkeyMsg>, ctx: eframe::egui::Context, panel_open: std:
     );
     crate::usage::start();
     let (otx, orx) = std::sync::mpsc::channel::<Obs>();
-    start_tap(otx);
+    start_tap(otx, ctx.clone());
     std::thread::spawn(move || {
         let mut det = Detector::default();
         let trigger_file = crate::sources::data_dir().join("open-panel");
-        let mut keydown_mark = seconds_since_key_down();
+        let mut keydown_mark = 0.0;
         // `pressed`: the keys were pressed (not the test hook), so the use counter gets ⌘ ⌘.
         let send = |a: Action, pressed: bool| {
             // Letting go of the keys needs no app; opening the panel reads the app in front right now.
@@ -424,61 +522,42 @@ pub fn start(tx: Sender<HotkeyMsg>, ctx: eframe::egui::Context, panel_open: std:
         let mut seen_events = (0u64, 0u64);
         loop {
             // The panel key from the settings (the person can change it while the app runs).
-            det.set_key(crate::settings::panel_flag());
-            // Events from the tap, or a poll when the tap is not running.
-            let mut key_pressed = false;
-            let mut pressed_keys: Option<crate::model::Trigger> = None;
-            // Modifier changes and clicks, in the order they came: a click ends a double press.
-            let mut steps: Vec<Option<i64>> = Vec::new();
-            if TAP_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+            let panel_key = crate::settings::panel_flag();
+            let key_changed = panel_key != det.key;
+            if key_changed {
+                while orx.try_recv().is_ok() {}
+                if std::mem::take(&mut det.held_open) {
+                    send(Action::ReleasedAll, false);
+                }
+                keydown_mark = 0.0;
+            }
+            det.set_key(panel_key);
+            let mut observations = Vec::new();
+            if panel_key == 0 {
+                std::thread::sleep(IDLE_WAIT);
+            } else if listener_state() == ListenerState::Listening {
                 // The tap wakes this thread on every key event. Without one, the only timed work is
                 // the hold delay after a second press; otherwise sleep longer.
                 let wait = if det.waiting_for_hold() { POLL } else { IDLE_WAIT };
-                if let Ok(o) = orx.recv_timeout(wait) {
-                    let mut push = |o: Obs| match o {
-                        Obs::Flags(f) => steps.push(Some(f)),
-                        Obs::Click => steps.push(None),
-                        Obs::KeyDown(t) => {
-                            key_pressed = true;
-                            pressed_keys = t;
-                        }
-                    };
-                    push(o);
-                    while let Ok(o) = orx.try_recv() {
-                        push(o);
-                    }
+                if let Ok(observation) = orx.recv_timeout(wait) {
+                    observations.push(observation);
+                    observations.extend(orx.try_iter());
                 }
             } else {
                 std::thread::sleep(POLL);
                 while orx.try_recv().is_ok() {}
-                let f = modifier_flags();
-                if f != det.flags {
-                    steps.push(Some(f));
-                }
+                let flags = modifier_flags();
                 let since_key = seconds_since_key_down();
-                key_pressed = since_key < keydown_mark - 0.001 || since_key < POLL.as_secs_f64();
+                let key_down = since_key < keydown_mark - 0.001 || since_key < POLL.as_secs_f64();
+                observations = det.poll_sample(flags, key_down, Instant::now());
                 keydown_mark = since_key;
             }
-            if key_pressed {
-                det.key_pressed();
+            det.replay(observations, |action| send(action, true), |keys| {
                 if panel_open.load(std::sync::atomic::Ordering::Relaxed) {
-                    let _ = tx.send(HotkeyMsg::KeyPressed(pressed_keys.take()));
+                    let _ = tx.send(HotkeyMsg::KeyPressed(keys));
                     ctx.request_repaint();
                 }
-            }
-            for step in steps {
-                let Some(f) = step else {
-                    det.key_pressed();
-                    continue;
-                };
-                if DEBUG_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
-                    log(&format!("flags {f:#x}"));
-                }
-                let now = Instant::now();
-                for a in det.flags(f, now) {
-                    send(a, true);
-                }
-            }
+            });
             if let Some(a) = det.tick(Instant::now()) {
                 send(a, true);
             }
@@ -526,6 +605,42 @@ impl Default for Detector {
 }
 
 impl Detector {
+    fn poll_sample(&mut self, flags: i64, key_down: bool, now: Instant) -> Vec<Obs> {
+        let mut observations = Vec::new();
+        if flags != self.flags {
+            observations.push(Obs::Flags(flags, now));
+        }
+        if key_down {
+            // A poll cannot order events in one sample. Cancel before replaying a release.
+            self.key_pressed();
+            observations.push(Obs::KeyDown(None));
+        }
+        observations
+    }
+
+    fn replay(
+        &mut self,
+        observations: Vec<Obs>,
+        mut send: impl FnMut(Action),
+        mut key: impl FnMut(Option<crate::model::Trigger>),
+    ) {
+        for observation in observations {
+            match observation {
+                Obs::Flags(flags, at) => {
+                    if DEBUG_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+                        log(&format!("flags {flags:#x}"));
+                    }
+                    self.flags(flags, at).into_iter().for_each(&mut send);
+                }
+                Obs::Click => self.key_pressed(),
+                Obs::KeyDown(trigger) => {
+                    self.key_pressed();
+                    key(trigger);
+                }
+            }
+        }
+    }
+
     /// Use another panel key. A press sequence that is in progress stops.
     pub fn set_key(&mut self, key: i64) {
         if key != self.key {
@@ -599,6 +714,42 @@ impl Detector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_and_release_in_the_same_poll_cancel_pending_peek() {
+        let mut detector = Detector::default();
+        let now = Instant::now();
+        detector.flags(NS_COMMAND, now);
+        detector.flags(0, now);
+        detector.flags(NS_COMMAND, now);
+        let observations = detector.poll_sample(0, true, now);
+        detector.replay(observations, |action| panic!("unexpected action: {action:?}"), |_| {});
+    }
+
+    #[test]
+    fn queued_shortcuts_do_not_toggle_peek() {
+        let mut detector = Detector::default();
+        let mut actions = Vec::new();
+        let flag = |flags| Obs::Flags(flags, Instant::now());
+        detector.replay(vec![
+            flag(NS_COMMAND), Obs::KeyDown(None), flag(0),
+            flag(NS_COMMAND), Obs::KeyDown(None), flag(0),
+        ], |action| actions.push(action), |_| {});
+        assert!(actions.is_empty(), "{actions:?}");
+
+        detector.replay(vec![flag(NS_COMMAND), flag(0), flag(NS_COMMAND), flag(0)],
+            |action| actions.push(action), |_| {});
+        assert_eq!(actions, [Action::Toggle]);
+    }
+
+
+    #[test]
+    fn listener_observes_only_events_for_enabled_features() {
+        assert_eq!(input_tap_mask(false, false), 0);
+        assert_eq!(input_tap_mask(false, true), 1 << EVENT_KEY_DOWN);
+        assert_eq!(input_tap_mask(true, false), TAP_MASK);
+        assert_eq!(input_tap_mask(true, true), TAP_MASK);
+    }
 
     #[test]
     fn closing_peek_opened_from_keyclash_keeps_keyclash_active() {

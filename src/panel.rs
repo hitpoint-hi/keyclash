@@ -587,6 +587,9 @@ fn row(ui: &mut egui::Ui, v: &RowsView, i: usize, row_h: f32, cap_size: f32) -> 
         }
     });
     let mut tip = format!("{} · {}", trigger_text(&s.trigger), if s.detail.is_empty() { s.origin.label() } else { &s.detail });
+    if s.retained_menu {
+        tip.push_str("\nThis scan did not verify the menu shortcut. Open the app to check it.");
+    }
     if let Some(k) = taker {
         tip.push_str(&format!("\nTaken first by {}. While it runs, this menu item works only from the menu.", k.text));
     }
@@ -766,7 +769,7 @@ pub struct Panel {
     pub extra: Vec<Shortcut>,
     pub source: String,
     pub taken_by: HashMap<Trigger, Taker>,
-    pub live_rx: Option<mpsc::Receiver<Vec<Shortcut>>>,
+    pub live_rx: Option<mpsc::Receiver<(Vec<Shortcut>, bool)>>,
     pub first_frame: bool,
     /// Opened by holding ⌘: closes when all modifier keys are released.
     pub held: bool,
@@ -829,9 +832,11 @@ impl Panel {
             let a = app.clone();
             std::thread::spawn(move || {
                 let limit = crate::sources::BROWSERS.contains(&a.bundle.as_str()).then_some(crate::sources::BROWSER_MENU_LIMIT);
-                if let Some(items) = crate::ax::read_app_menus(a.pid, crate::sources::MAX_LIVE_ITEMS, limit) {
-                    let name = if a.name.is_empty() { a.bundle.clone() } else { a.name.clone() };
-                    let _ = tx.send(crate::sources::live_items_to_shortcuts(&name, &a.bundle, items));
+                let read = crate::ax::read_app_menus(a.pid, crate::sources::MAX_LIVE_ITEMS, limit);
+                if let Some(read) = read {
+                    let name = if a.name.is_empty() { &a.bundle } else { &a.name };
+                    let rows = crate::sources::live_items_to_shortcuts(name, &a.bundle, read.items);
+                    let _ = tx.send((rows, read.complete));
                 }
             });
             rx
@@ -871,20 +876,25 @@ impl Panel {
     /// The live menu read finished: use it.
     pub fn poll_live(&mut self) {
         if let Some(rx) = &self.live_rx {
-            if let Ok(live) = rx.try_recv() {
-                if !live.is_empty() {
-                    // Keep the read, so the app is listed and its menus are known after it quits.
+            match rx.try_recv() {
+                Ok((live, complete)) => {
+                    self.live_rx = None;
+                    if live.is_empty() {
+                        return;
+                    }
                     let (bundle, copy) = (self.app.bundle.clone(), live.clone());
-                    std::thread::spawn(move || crate::sources::remember_menus(&bundle, copy));
-                    self.items.retain(|s| !matches!(s.origin, Origin::LiveMenu | Origin::RememberedMenu | Origin::MenuFile | Origin::ElectronBundle) || s.scope == Scope::Global);
+                    std::thread::spawn(move || crate::sources::remember_menus(&bundle, copy, complete));
+                    let observed = crate::scan::MenuObservations::new(live.iter());
+                    crate::scan::reconcile_menus(&mut self.items, &observed, complete, crate::scan::is_app_menu);
                     self.used.extend(live.iter().map(|s| s.trigger.clone()));
                     self.items.extend(live);
-                    self.source = Origin::LiveMenu.label().to_string();
+                    self.source = if complete { "Live menu" } else { "Partial live menu" }.into();
                     (self.size_hint, self.columns) = self.wanted_size();
                     self.selected = None;
                     self.selected_key = None;
                 }
-                self.live_rx = None;
+                Err(mpsc::TryRecvError::Disconnected) => self.live_rx = None,
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
     }

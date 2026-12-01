@@ -14,8 +14,22 @@ identity="${KEYCLASH_SIGN_ID:-Developer ID Application: Robert Hunnicutt Jr (6F3
 profile="${KEYCLASH_NOTARY_PROFILE:-keyclash}"
 
 cargo test --quiet
-cargo build --release --target aarch64-apple-darwin
-cargo build --release --target x86_64-apple-darwin
+
+# Cargo's encoded flags keep paths with spaces in a single rustc argument.
+separator=$'\x1f'
+release_flags="${CARGO_ENCODED_RUSTFLAGS-}"
+if [[ ! ${CARGO_ENCODED_RUSTFLAGS+x} && -n ${RUSTFLAGS-} ]]; then
+  read -r -a inherited_flags <<< "$RUSTFLAGS"
+  release_flags=$(IFS="$separator"; printf '%s' "${inherited_flags[*]:-}")
+fi
+# Put more specific prefixes last so they take precedence over the home directory.
+for mapping in "$HOME=/build/home" "${CARGO_HOME:-$HOME/.cargo}=/build/cargo" "$(pwd -P)=/build/keyclash"; do
+  release_flags+="${release_flags:+$separator}--remap-path-prefix=$mapping"
+done
+export CARGO_ENCODED_RUSTFLAGS="$release_flags"
+
+cargo build --release --locked --target aarch64-apple-darwin
+cargo build --release --locked --target x86_64-apple-darwin
 
 rm -rf dist
 mkdir -p dist/build
