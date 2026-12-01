@@ -1526,10 +1526,10 @@ pub const IGNORED: [&str; 7] = [
 ];
 
 /// Browsers whose history and bookmark menus get very long.
-pub const BROWSERS: [&str; 10] = [
+pub const BROWSERS: [&str; 11] = [
     "com.apple.Safari", "com.google.Chrome", "org.chromium.Chromium", "org.mozilla.firefox",
     "com.microsoft.edgemac", "com.operasoftware.Opera", "com.brave.Browser", "com.vivaldi.Vivaldi",
-    "org.torproject.torbrowser", "org.waterfoxproject.Waterfox",
+    "org.torproject.torbrowser", "org.waterfoxproject.Waterfox", "company.thebrowser.Browser",
 ];
 
 pub const MAX_LIVE_ITEMS: usize = 4000;

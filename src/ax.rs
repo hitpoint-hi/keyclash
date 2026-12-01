@@ -155,7 +155,8 @@ pub struct LiveItem {
 
 pub struct MenuRead {
     pub items: Vec<LiveItem>,
-    /// False if a subtree or item failed or a safety limit prevented a full read.
+    /// True when the read found shortcuts and no AX failure or unexpected truncation.
+    /// The expected browser menu limits do not make a read incomplete.
     pub complete: bool,
 }
 
@@ -179,7 +180,7 @@ struct Walker {
     a_children: Cf,
     multi: Cf,
     items: Vec<LiveItem>,
-    budget: usize,
+    app_budget: usize,
     complete: bool,
 }
 
@@ -192,28 +193,69 @@ const ATTRS: [&str; 6] = [
     "AXChildren",
 ];
 
+const MAX_MENU_DEPTH: usize = 5;
+
 impl Walker {
-    unsafe fn walk_menu(&mut self, menu: CFTypeRef, path: &str, depth: usize) {
-        unsafe {
-            if depth > 5 {
+    fn new(max_items: usize) -> Self {
+        let attr_strings: Vec<Cf> = ATTRS.iter().map(|a| cfstr(a)).collect();
+        let raw: Vec<CFTypeRef> = attr_strings.iter().map(|c| c.0).collect();
+        let multi = Cf(unsafe { CFArrayCreate(ptr::null(), raw.as_ptr(), raw.len() as CFIndex, &kCFTypeArrayCallBacks) });
+        Self { a_children: cfstr("AXChildren"), multi, items: Vec::new(), app_budget: max_items, complete: true }
+    }
+
+    fn finish(self) -> MenuRead {
+        MenuRead { complete: self.complete && !self.items.is_empty(), items: self.items }
+    }
+
+    fn record_children(&mut self, result: Result<Option<Cf>, ()>) -> Option<Cf> {
+        match result {
+            Ok(children) => children,
+            Err(()) => {
                 self.complete = false;
+                None
+            }
+        }
+    }
+
+    fn within_depth(&mut self, depth: usize, browser: bool) -> bool {
+        if depth <= MAX_MENU_DEPTH {
+            return true;
+        }
+        if !browser {
+            self.complete = false;
+        }
+        false
+    }
+
+    fn take_item(&mut self, menu_budget: &mut Option<usize>) -> bool {
+        // An item outside the browser's per-menu budget does not need an app-wide slot.
+        if *menu_budget == Some(0) {
+            return false;
+        }
+        if self.app_budget == 0 {
+            self.complete = false;
+            return false;
+        }
+        self.app_budget -= 1;
+        if let Some(remaining) = menu_budget {
+            *remaining -= 1;
+        }
+        true
+    }
+
+    unsafe fn walk_menu(&mut self, menu: CFTypeRef, path: &str, depth: usize, menu_budget: &mut Option<usize>) {
+        unsafe {
+            if !self.within_depth(depth, menu_budget.is_some()) {
                 return;
             }
-            let kids = match read_children(menu, &self.a_children) {
-                Ok(Some(kids)) => kids,
-                Ok(None) => return,
-                Err(()) => {
-                    self.complete = false;
-                    return;
-                }
+            let Some(kids) = self.record_children(read_children(menu, &self.a_children)) else {
+                return;
             };
             let n = CFArrayGetCount(kids.0);
             for i in 0..n {
-                if self.budget == 0 {
-                    self.complete = false;
+                if !self.take_item(menu_budget) {
                     return;
                 }
-                self.budget -= 1;
                 let item = CFArrayGetValueAtIndex(kids.0, i);
                 let mut vals: CFArrayRef = ptr::null();
                 let result = AXUIElementCopyMultipleAttributeValues(item, self.multi.0, 0, &mut vals);
@@ -249,7 +291,7 @@ impl Walker {
                     for j in 0..n2 {
                         let m = CFRetain(CFArrayGetValueAtIndex(sub, j));
                         let m = Cf(m);
-                        self.walk_menu(m.0, &child_path, depth + 1);
+                        self.walk_menu(m.0, &child_path, depth + 1, menu_budget);
                     }
                 }
             }
@@ -257,7 +299,7 @@ impl Walker {
     }
 }
 
-/// Read every menu item with a shortcut in a running app.
+/// Read shortcuts from a running app. A per-menu limit enables browser traversal limits.
 pub fn read_app_menus(pid: i32, max_items: usize, per_menu_limit: Option<usize>) -> Option<MenuRead> {
     unsafe {
         let app = Cf(AXUIElementCreateApplication(pid));
@@ -271,10 +313,7 @@ pub fn read_app_menus(pid: i32, max_items: usize, per_menu_limit: Option<usize>)
             return None;
         }
         let bar = Cf(bar);
-        let attr_strings: Vec<Cf> = ATTRS.iter().map(|a| cfstr(a)).collect();
-        let raw: Vec<CFTypeRef> = attr_strings.iter().map(|c| c.0).collect();
-        let multi = Cf(CFArrayCreate(ptr::null(), raw.as_ptr(), raw.len() as CFIndex, &kCFTypeArrayCallBacks));
-        let mut w = Walker { a_children: cfstr("AXChildren"), multi, items: Vec::new(), budget: max_items, complete: true };
+        let mut w = Walker::new(max_items);
         let title_attr = cfstr("AXTitle");
         let top = children(bar.0, &w.a_children)?;
         let n = CFArrayGetCount(top.0);
@@ -289,27 +328,107 @@ pub fn read_app_menus(pid: i32, max_items: usize, per_menu_limit: Option<usize>)
                 w.complete = false;
                 String::new()
             };
-            let menus = match read_children(top_item, &w.a_children) {
-                Ok(Some(menus)) => menus,
-                Ok(None) => continue,
-                Err(()) => {
-                    w.complete = false;
-                    continue;
-                }
+            let Some(menus) = w.record_children(read_children(top_item, &w.a_children)) else {
+                continue;
             };
             // Browsers: at most `per_menu_limit` items per top-level menu.
-            let total_left = w.budget;
-            if let Some(limit) = per_menu_limit {
-                w.budget = w.budget.min(limit);
-            }
-            let before = w.budget;
+            let mut menu_budget = per_menu_limit;
             for j in 0..CFArrayGetCount(menus.0) {
                 let m = CFArrayGetValueAtIndex(menus.0, j);
-                w.walk_menu(m, &title, 0);
+                w.walk_menu(m, &title, 0, &mut menu_budget);
             }
-            w.budget = total_left.saturating_sub(before - w.budget);
         }
-        Some(MenuRead { complete: w.complete && !w.items.is_empty(), items: w.items })
+        Some(w.finish())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{CMD, Origin, Scope, Shortcut, Trigger};
+    use crate::sources::{BROWSER_MENU_LIMIT, BROWSERS, MAX_LIVE_ITEMS};
+
+    fn walker_with_shortcut(max_items: usize) -> Walker {
+        let mut walker = Walker::new(max_items);
+        walker.items.push(LiveItem {
+            path: "Edit".into(),
+            title: "Copy".into(),
+            cmd_char: Some("C".into()),
+            modifiers: None,
+            virtual_key: None,
+            glyph: None,
+        });
+        walker
+    }
+
+    fn reconcile_cached_shortcut(read: MenuRead) -> Vec<Shortcut> {
+        let bundle = "com.apple.Safari";
+        let live = crate::sources::live_items_to_shortcuts("Safari", bundle, read.items);
+        let old = Shortcut::new("Safari", "Old shortcut", Trigger::combo(CMD, "K"), Scope::App, Origin::RememberedMenu)
+            .bundle(Some(bundle));
+        let mut cached = vec![old];
+        let observed = crate::scan::MenuObservations::new(live.iter());
+        crate::scan::reconcile_menus(&mut cached, &observed, read.complete, crate::scan::is_app_menu);
+        cached
+    }
+
+    #[test]
+    fn browser_item_cap_keeps_read_complete_and_leaves_budget_for_other_menus() {
+        let mut walker = walker_with_shortcut(201);
+        let mut bookmarks = BROWSERS.contains(&"company.thebrowser.Browser").then_some(BROWSER_MENU_LIMIT);
+        for _ in 0..200 {
+            assert!(walker.take_item(&mut bookmarks));
+        }
+        assert!(!walker.take_item(&mut bookmarks));
+        assert!(walker.take_item(&mut Some(BROWSER_MENU_LIMIT)));
+        let read = walker.finish();
+        assert!(read.complete, "the browser item cap is expected");
+        assert!(reconcile_cached_shortcut(read).is_empty());
+    }
+
+    #[test]
+    fn browser_depth_cap_keeps_read_complete() {
+        let mut walker = walker_with_shortcut(MAX_LIVE_ITEMS);
+        assert!(walker.within_depth(5, true));
+        assert!(!walker.within_depth(6, true));
+        assert!(walker.finish().complete, "the browser depth cap is expected");
+    }
+
+    #[test]
+    fn browser_subtree_error_keeps_cached_shortcuts_unverified() {
+        let mut walker = walker_with_shortcut(MAX_LIVE_ITEMS);
+        assert!(walker.record_children(Err(())).is_none());
+        assert!(!walker.within_depth(6, true));
+        let read = walker.finish();
+        assert!(!read.complete);
+
+        let cached = reconcile_cached_shortcut(read);
+        assert_eq!(cached.len(), 1);
+        assert!(cached[0].retained_menu);
+    }
+
+    #[test]
+    fn non_browser_subtree_error_is_incomplete() {
+        let mut walker = walker_with_shortcut(MAX_LIVE_ITEMS);
+        assert!(walker.record_children(Err(())).is_none());
+        assert!(!walker.finish().complete);
+    }
+
+    #[test]
+    fn non_browser_depth_cap_is_incomplete() {
+        let mut walker = walker_with_shortcut(MAX_LIVE_ITEMS);
+        assert!(!walker.within_depth(6, false));
+        assert!(!walker.finish().complete);
+    }
+
+    #[test]
+    fn app_wide_item_cap_is_incomplete_even_for_browsers() {
+        for mut menu_budget in [None, Some(BROWSER_MENU_LIMIT)] {
+            let mut walker = walker_with_shortcut(1);
+            assert!(walker.take_item(&mut menu_budget));
+            assert!(!walker.take_item(&mut menu_budget));
+            assert!(!walker.finish().complete);
+        }
     }
 }
 
