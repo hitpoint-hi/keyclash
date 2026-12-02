@@ -1,0 +1,109 @@
+name: Update Homebrew tap
+
+'on':
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (for example, v0.1.4). Defaults to the latest published release.
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-homebrew-tap
+  cancel-in-progress: false
+
+jobs:
+  update-tap:
+    if: ${{ github.event_name == 'workflow_dispatch' || (!github.event.release.draft && !github.event.release.prerelease) }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check tap credentials
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -z "$HOMEBREW_TAP_TOKEN" ]]; then
+            echo '::error::Add a fine-grained PAT as the HOMEBREW_TAP_TOKEN secret with Contents: Read and write access to hitpoint-hi/homebrew-tap.'
+            exit 1
+          fi
+
+      - name: Download and hash the release ZIP
+        id: release
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          LC_ALL: C
+        run: |
+          tag="$TAG"
+          if [[ -z "$tag" ]]; then
+            tag=$(gh api repos/hitpoint-hi/keyclash/releases/latest --jq .tag_name)
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo '::error::Invalid Keyclash release tag. Expected a tag such as v0.1.4.'
+            exit 1
+          fi
+
+          version="${tag#v}"
+          asset=$(mktemp)
+          trap 'rm -f -- "$asset"' EXIT
+          curl -fsSL --output "$asset" "https://github.com/hitpoint-hi/keyclash/releases/download/v${version}/Keyclash-${version}.zip"
+          if [[ ! -s "$asset" ]]; then
+            echo '::error::The Keyclash release ZIP is empty.'
+            exit 1
+          fi
+          checksum=$(sha256sum "$asset")
+          printf 'version=%s\nsha256=%s\n' "$version" "${checksum%% *}" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the tap
+        uses: actions/checkout@v4
+        with:
+          repository: hitpoint-hi/homebrew-tap
+          ref: main
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          persist-credentials: true
+
+      - name: Update and push the cask
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          SHA256: ${{ steps.release.outputs.sha256 }}
+        run: |
+          cask=Casks/keyclash.rb
+          python3 - "$cask" <<'PY'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          cask = Path(sys.argv[1])
+          original = cask.read_text(encoding="utf-8")
+          updated = original
+          for field in ("version", "sha256"):
+              value = os.environ[field.upper()]
+              pattern = rf'^([ \t]*{field}[ \t]+)"[^"\n]+"([ \t]*)$'
+              updated, count = re.subn(
+                  pattern,
+                  lambda match: f'{match[1]}"{value}"{match[2]}',
+                  updated,
+                  flags=re.MULTILINE,
+              )
+              if count != 1:
+                  sys.exit(f"Expected one {field} line in {cask}, found {count}.")
+
+          if updated != original:
+              cask.write_text(updated, encoding="utf-8")
+          PY
+
+          if git diff --quiet -- "$cask"; then
+            echo "The tap already matches Keyclash ${VERSION}."
+            exit 0
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- "$cask"
+          git commit -m "Update Keyclash to ${VERSION}"
+          git push origin HEAD:refs/heads/main

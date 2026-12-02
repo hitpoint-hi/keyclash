@@ -19,7 +19,9 @@ Keyclash finds keyboard shortcuts on your Mac, shows where system-wide shortcuts
 
 Keyclash is signed with an Apple Developer ID and notarized by Apple.
 
-1. Download `Keyclash.zip` from the [latest release](https://github.com/hitpoint-hi/keyclash/releases/latest). Unzip it and move **Keyclash** to Applications.
+1. Install Keyclash with either method.
+   - **Homebrew.** Run `brew install --cask hitpoint-hi/tap/keyclash`.
+   - **ZIP download.** Download [Keyclash.zip](https://github.com/hitpoint-hi/keyclash/releases/latest/download/Keyclash.zip). Unzip it and move **Keyclash** to Applications.
 2. Open Keyclash and click **Start** on the welcome page.
 3. Click **Ask macOS for permission** and enable Keyclash in Accessibility. Keyclash uses this permission to read live menus and open Peek with the keyboard. Keyclash can still scan files without it.
 4. If **Where we looked** shows blocked app settings, you can enable Keyclash under **System Settings → Privacy & Security → Full Disk Access**. Then click **Scan again**.
@@ -30,7 +32,12 @@ Keyclash runs on Apple Silicon and Intel Macs. Testing so far covers one Apple S
 
 Keyclash checks GitHub on startup and once a day while the app is open. When a new version is available, **View release** opens its download page. **Dismiss** hides the notice for that version. You can check manually or turn off automatic checks under **Settings → Updates**.
 
-To install an update, quit Keyclash and replace it in Applications with the copy from the new ZIP. If you upgrade from 0.1.0, macOS may ask for Accessibility permission again because the app signature changed.
+Quit Keyclash before you update.
+
+- **Homebrew.** Run `brew upgrade --cask keyclash`.
+- **ZIP download.** Replace Keyclash in Applications with the copy from the new ZIP.
+
+If you upgrade from 0.1.0, macOS may ask for Accessibility permission again because the app signature changed.
 
 ## Report a missed shortcut or bug
 

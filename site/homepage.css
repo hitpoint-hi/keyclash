@@ -511,6 +511,13 @@ video + details {
   margin-bottom: 14px;
   padding-left: 0.3em;
 }
+.install-command {
+  display: block;
+  margin-block: 6px;
+  color: var(--ink);
+  font: 13px/1.6 var(--mono);
+  overflow-wrap: anywhere;
+}
 .peek-section {
   background: #dfe8f8;
 }
