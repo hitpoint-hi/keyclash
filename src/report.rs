@@ -21,10 +21,20 @@ fn works(s: &Shortcut) -> &'static str {
 }
 
 pub fn markdown(list: &[Shortcut], conflicts: &[Conflict]) -> String {
+    let (name, id) = crate::layout::report_identity();
+    markdown_with_layout(list, conflicts, &name, id.as_deref())
+}
+
+fn markdown_with_layout(list: &[Shortcut], conflicts: &[Conflict], name: &str, id: Option<&str>) -> String {
     let used = used_triggers(list);
     let apps: std::collections::HashSet<String> = list.iter().map(|s| s.owner()).collect();
     let mut out = String::new();
     out.push_str("# Keyclash: keyboard shortcut clashes\n\n");
+    out.push_str(&format!("Keyboard layout: {name}"));
+    if let Some(id) = id {
+        out.push_str(&format!(" ({id})"));
+    }
+    out.push_str("\n\n");
     out.push_str(&format!("{} shortcuts from {} apps and tools on this Mac.\n\n", list.iter().filter(|s| s.enabled).count(), apps.len()));
     out.push_str("| Kind | Count | Meaning |\n|---|---|---|\n");
     for k in [Kind::Clash, Kind::Blocks, Kind::SameModifier, Kind::InsideApp, Kind::Shared] {
@@ -70,6 +80,18 @@ pub fn markdown(list: &[Shortcut], conflicts: &[Conflict]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_includes_the_layout_name_and_input_source_id() {
+        let md = markdown_with_layout(&[], &[], "German", Some("com.apple.keylayout.German"));
+        assert!(md.starts_with("# Keyclash: keyboard shortcut clashes\n\nKeyboard layout: German (com.apple.keylayout.German)\n\n"));
+    }
+
+    #[test]
+    fn header_uses_the_layout_name_when_the_id_is_unavailable() {
+        let md = markdown_with_layout(&[], &[], "German", None);
+        assert!(md.starts_with("# Keyclash: keyboard shortcut clashes\n\nKeyboard layout: German\n\n"));
+    }
 
     #[test]
     fn lists_a_clash_with_how_to_change_it() {

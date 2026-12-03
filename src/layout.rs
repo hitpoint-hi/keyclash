@@ -221,6 +221,18 @@ pub fn active_name() -> Option<String> {
     ACTIVE.read().ok()?.as_ref().map(|l| l.name.clone())
 }
 
+/// Snapshot the name and ID together so a report uses the same layout for both.
+pub fn report_identity() -> (String, Option<String>) {
+    with_active(|layout| match layout {
+        None => ("U.S.".into(), None),
+        Some(layout) => {
+            let name = if layout.name.is_empty() { "Unknown".into() } else { layout.name.clone() };
+            let id = (!layout.id.is_empty()).then(|| layout.id.clone());
+            (name, id)
+        }
+    })
+}
+
 /// The key name on a character key in the layout in use. None for other keys, and when no layout is set.
 pub fn key_at(code: i64) -> Option<String> {
     ACTIVE.read().ok()?.as_ref()?.keys.get(&code).cloned()

@@ -420,9 +420,71 @@ pub fn fn_key_usage() -> Vec<Shortcut> {
         .detail("Keyboard › Press fn/Globe key to")]
 }
 
+pub(crate) const SERVICES_DETAIL: &str = "pbs.plist › NSServicesStatus";
+
+/// User-assigned shortcuts for Services and Quick Actions.
+pub fn services_shortcuts(apps: &[AppInfo]) -> (Vec<Shortcut>, SourceNote) {
+    services_shortcuts_at(apps, &home().join("Library/Preferences/pbs.plist"))
+}
+
+fn services_shortcuts_at(apps: &[AppInfo], path: &Path) -> (Vec<Shortcut>, SourceNote) {
+    let (shortcuts, status, ok) = match plist::Value::from_file(path) {
+        Ok(plist::Value::Dictionary(prefs)) => match prefs.get("NSServicesStatus") {
+            Some(plist::Value::Dictionary(entries)) => {
+                let shortcuts = entries
+                    .iter()
+                    .filter_map(|(name, value)| service_shortcut(apps, name, value.as_dictionary()?))
+                    .collect();
+                (shortcuts, "Read from pbs.plist (NSServicesStatus)", true)
+            }
+            Some(_) => (Vec::new(), "NSServicesStatus in pbs.plist is not a dictionary", false),
+            None => (Vec::new(), "No NSServicesStatus settings in pbs.plist", true),
+        },
+        Err(err) if err.as_io().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {
+            (Vec::new(), "No pbs.plist settings file", true)
+        }
+        _ => (Vec::new(), "Could not read pbs.plist", false),
+    };
+    let note = SourceNote { name: "macOS Services and Quick Actions".into(), count: shortcuts.len(), status: status.into(), ok };
+    (shortcuts, note)
+}
+
+fn service_shortcut(apps: &[AppInfo], name: &str, entry: &plist::Dictionary) -> Option<Shortcut> {
+    let services = entry.get("enabled_services_menu");
+    let context = entry.get("enabled_context_menu");
+    // A saved key can have no menu overrides. If overrides exist, require one enabled menu.
+    let enabled = (services.is_none() && context.is_none())
+        || [services, context].into_iter().flatten().any(|v| v.as_boolean() == Some(true));
+    if !enabled {
+        return None;
+    }
+
+    let equiv = entry.get("key_equivalent")?.as_string()?;
+    if equiv.trim_start_matches(['@', '$', '~', '^']).chars().count() > 1 {
+        return None;
+    }
+    let trigger = parse_user_key_equivalent(equiv)?;
+
+    // The stored key is "bundle - menu title - selector". A title can contain " - ".
+    let (provider, rest) = name.split_once(" - ")?;
+    let (action, selector) = rest.rsplit_once(" - ")?;
+    let action = action.trim();
+    if action.is_empty() || selector.trim().is_empty() {
+        return None;
+    }
+    let provider = provider.trim();
+    let bundle = (provider.contains('.') && provider.split('.').all(|part| {
+        !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })).then_some(provider);
+    let app = bundle.map(|id| app_name_for(apps, id)).unwrap_or_else(|| "macOS Services".into());
+    Some(Shortcut::new(&app, action, trigger, Scope::Global, Origin::SystemSettings)
+        .bundle(bundle)
+        .detail(SERVICES_DETAIL))
+}
+
 // ---------------------------------------------------------------- app settings
 
-/// "@$~^k" style key equivalents from NSUserKeyEquivalents.
+/// "@$~^k" style key equivalents from NSUserKeyEquivalents and NSServicesStatus.
 pub fn parse_user_key_equivalent(s: &str) -> Option<Trigger> {
     let mut mods = 0;
     let mut rest = s;
@@ -1897,6 +1959,46 @@ mod menu_cache_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn services_reader_reports_enabled_shortcuts_and_their_providers() {
+        let apps = [AppInfo { name: "Terminal Display Name".into(), bundle: Some("com.apple.Terminal".into()), ..Default::default() }];
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pbs-services.plist");
+        let (shortcuts, note) = services_shortcuts_at(&apps, &fixture);
+        assert!(note.ok);
+        assert_eq!(note.count, 4);
+        assert_eq!(shortcuts.len(), note.count);
+        assert!(note.status.contains("NSServicesStatus"));
+        assert!(shortcuts.iter().all(|s| s.enabled && s.scope == Scope::Global
+            && s.origin == Origin::SystemSettings && s.detail == SERVICES_DETAIL));
+
+        let find = |action| shortcuts.iter().find(|s| s.action == action).unwrap();
+        let terminal = find("Search man Page Index in Terminal");
+        assert_eq!(terminal.app, "Terminal Display Name");
+        assert_eq!(terminal.bundle.as_deref(), Some("com.apple.Terminal"));
+        assert_eq!(terminal.trigger, Trigger::combo(CMD | SHIFT, "A"));
+
+        let services_only = find("Services Only");
+        assert_eq!(services_only.app, "ServiceProvider");
+        assert_eq!(services_only.bundle.as_deref(), Some("com.example.ServiceProvider"));
+        assert_eq!(services_only.trigger, Trigger::combo(CMD | SHIFT | OPT | CTRL, "K"));
+
+        let context_only = find("Convert - Sample Quick Action");
+        assert_eq!(context_only.app, "macOS Services");
+        assert_eq!(context_only.bundle, None);
+        assert_eq!(context_only.trigger, Trigger::combo(CMD | OPT | CTRL, "Q"));
+        assert_eq!(find("Use Default Visibility").trigger, Trigger::combo(CMD | SHIFT, "B"));
+    }
+
+    #[test]
+    fn services_reader_notes_an_absent_plist() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pbs-missing.plist");
+        let (shortcuts, note) = services_shortcuts_at(&[], &fixture);
+        assert!(shortcuts.is_empty());
+        assert_eq!(note.count, 0);
+        assert!(note.ok);
+        assert_eq!(note.status, "No pbs.plist settings file");
+    }
 
     #[test]
     fn spaceman_imports_versioned_global_hotkeys() {

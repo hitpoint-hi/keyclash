@@ -165,7 +165,7 @@ pub fn also_active(all: &[Shortcut], bundle: &str, not_running: &HashSet<String>
     let mut out: Vec<Shortcut> = all
         .iter()
         .filter(|s| s.enabled && s.scope == Scope::Global && s.bundle.as_deref() != Some(bundle))
-        .filter(|s| !s.bundle.as_ref().is_some_and(|b| not_running.contains(b)))
+        .filter(|s| s.origin == Origin::SystemSettings || !s.bundle.as_ref().is_some_and(|b| not_running.contains(b)))
         .filter(|s| !(s.bundle.as_deref() == Some(crate::sources::MACOS) && crate::conflicts::mirrored_by_menus(&s.trigger)))
         .cloned()
         .collect();
@@ -1439,6 +1439,17 @@ mod tests {
         let list = entries(&items, &extra, "", false);
         assert_eq!(list.last().unwrap().group, ALSO_ACTIVE);
         assert!(list.last().unwrap().other_tool);
+    }
+
+    #[test]
+    fn services_remain_active_in_peek_when_the_provider_is_closed() {
+        let bundle = "com.example.ServiceProvider";
+        let service = Shortcut::new("ServiceProvider", "Convert", Trigger::combo(OPT, "C"), Scope::Global, Origin::SystemSettings)
+            .bundle(Some(bundle))
+            .detail(crate::sources::SERVICES_DETAIL);
+        let extra = also_active(&[service], "com.example.Editor", &HashSet::from([bundle.to_string()]));
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra[0].action, "Convert");
     }
 
     #[test]

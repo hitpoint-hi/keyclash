@@ -60,6 +60,9 @@ pub fn quick_scan() -> ScanResult {
     lap("settings + configs");
     r.shortcuts.extend(sys);
     r.notes.push(sys_note);
+    let (services, services_note) = services_shortcuts(&apps);
+    r.shortcuts.extend(services);
+    r.notes.push(services_note);
     let rect = rectangle_defaults(&apps, &set);
     r.shortcuts.extend(set);
     r.notes.push(set_note);

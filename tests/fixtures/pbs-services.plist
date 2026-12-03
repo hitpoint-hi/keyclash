@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSServicesStatus</key>
+    <dict>
+        <key>com.apple.Terminal - Search man Page Index in Terminal - searchManPages</key>
+        <dict>
+            <key>key_equivalent</key>
+            <string>@A</string>
+            <key>enabled_services_menu</key>
+            <true/>
+            <key>enabled_context_menu</key>
+            <true/>
+        </dict>
+        <key>com.example.ServiceProvider - Services Only - servicesOnly</key>
+        <dict>
+            <key>key_equivalent</key>
+            <string>@$~^k</string>
+            <key>enabled_services_menu</key>
+            <true/>
+            <key>enabled_context_menu</key>
+            <false/>
+        </dict>
+        <key>(null) - Convert - Sample Quick Action - runWorkflowAsService</key>
+        <dict>
+            <key>key_equivalent</key>
+            <string>^~@q</string>
+            <key>enabled_services_menu</key>
+            <false/>
+            <key>enabled_context_menu</key>
+            <true/>
+        </dict>
+        <key>(null) - Use Default Visibility - runWorkflowAsService</key>
+        <dict>
+            <key>key_equivalent</key>
+            <string>@$b</string>
+        </dict>
+        <key>com.example.ServiceProvider - Disabled Everywhere - disabledEverywhere</key>
+        <dict>
+            <key>key_equivalent</key>
+            <string>@d</string>
+            <key>enabled_services_menu</key>
+            <false/>
+            <key>enabled_context_menu</key>
+            <false/>
+        </dict>
+        <key>com.example.ServiceProvider - Disabled Without Context Override - disabled</key>
+        <dict>
+            <key>key_equivalent</key>
+            <string>@e</string>
+            <key>enabled_services_menu</key>
+            <false/>
+        </dict>
+        <key>com.example.ServiceProvider - Disabled Without Services Override - disabledContext</key>
+        <dict>
+            <key>key_equivalent</key>
+            <string>@f</string>
+            <key>enabled_context_menu</key>
+            <false/>
+        </dict>
+        <key>com.example.ServiceProvider - No Shortcut - noShortcut</key>
+        <dict>
+            <key>enabled_services_menu</key>
+            <true/>
+        </dict>
+        <key>com.example.ServiceProvider - Wrong Shortcut Type - wrongType</key>
+        <dict>
+            <key>key_equivalent</key>
+            <integer>10</integer>
+        </dict>
+        <key>com.example.ServiceProvider - Empty Shortcut - empty</key>
+        <dict>
+            <key>key_equivalent</key>
+            <string></string>
+        </dict>
+        <key>com.example.ServiceProvider - Invalid Shortcut - invalidShortcut</key>
+        <dict>
+            <key>key_equivalent</key>
+            <string>@not-a-key</string>
+        </dict>
+        <key>com.example.ServiceProvider - Invalid Flag - invalidFlag</key>
+        <dict>
+            <key>key_equivalent</key>
+            <string>@g</string>
+            <key>enabled_services_menu</key>
+            <string>invalid</string>
+        </dict>
+        <key>com.example.ServiceProvider - Invalid Entry - invalidEntry</key>
+        <string>@h</string>
+        <key>Invalid Composite Key</key>
+        <dict>
+            <key>key_equivalent</key>
+            <string>@i</string>
+        </dict>
+    </dict>
+</dict>
+</plist>
