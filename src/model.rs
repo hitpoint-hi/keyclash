@@ -90,6 +90,9 @@ pub struct Shortcut {
     pub detail: String,
     pub enabled: bool,
     pub estimated: bool,
+    /// Source evidence that overrides the classification inferred from `origin`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    custom_binding: Option<bool>,
     /// Seen before, but the latest incomplete menu read did not reach this item.
     #[serde(default)]
     pub retained_menu: bool,
@@ -107,6 +110,7 @@ impl Shortcut {
             detail: String::new(),
             enabled: true,
             estimated: false,
+            custom_binding: None,
             retained_menu: false,
         }
     }
@@ -121,6 +125,27 @@ impl Shortcut {
     pub fn estimated(mut self, e: bool) -> Self {
         self.estimated = e;
         self
+    }
+    pub fn custom_binding(mut self, custom: bool) -> Self {
+        self.custom_binding = Some(custom);
+        self
+    }
+
+    /// Settings and config rows are custom where the scanner reads a stored binding.
+    /// App settings can identify a known default, and macOS settings need positive
+    /// evidence of a user override. Menus and bundled defaults never qualify on their own.
+    /// A binding can be custom even if it is disabled or its runtime behavior is estimated.
+    pub fn is_custom(&self) -> bool {
+        match self.origin {
+            Origin::AppSettings => self.custom_binding.unwrap_or(true),
+            Origin::SystemSettings => self.custom_binding.unwrap_or(false),
+            Origin::ConfigFile | Origin::KeyRemap => true,
+            Origin::LiveMenu
+            | Origin::RememberedMenu
+            | Origin::MenuFile
+            | Origin::ElectronBundle
+            | Origin::BuiltInDefault => false,
+        }
     }
     #[allow(dead_code)]
     pub fn enabled(mut self, e: bool) -> Self {
@@ -154,4 +179,43 @@ pub struct SourceNote {
     pub count: usize,
     pub status: String,
     pub ok: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_every_shortcut_origin() {
+        for (origin, custom) in [
+            (Origin::LiveMenu, false),
+            (Origin::RememberedMenu, false),
+            (Origin::MenuFile, false),
+            (Origin::ElectronBundle, false),
+            (Origin::SystemSettings, false),
+            (Origin::AppSettings, true),
+            (Origin::ConfigFile, true),
+            (Origin::KeyRemap, true),
+            (Origin::BuiltInDefault, false),
+        ] {
+            let row = Shortcut::new("App", "Action", Trigger::combo(CMD, "K"), Scope::App, origin);
+            assert_eq!(row.is_custom(), custom, "{origin:?}");
+            assert_eq!(row.enabled(false).estimated(true).is_custom(), custom, "{origin:?}");
+        }
+    }
+
+    #[test]
+    fn custom_evidence_round_trips_and_older_rows_keep_their_origin_classification() {
+        for (origin, override_value) in [(Origin::SystemSettings, true), (Origin::AppSettings, false)] {
+            let old = Shortcut::new("App", "Action", Trigger::combo(CMD, "K"), Scope::App, origin);
+            let legacy_json = serde_json::to_value(&old).unwrap();
+            assert!(legacy_json.get("custom_binding").is_none());
+            let legacy: Shortcut = serde_json::from_value(legacy_json).unwrap();
+            assert_eq!(legacy.is_custom(), !override_value);
+
+            let json = serde_json::to_value(old.custom_binding(override_value)).unwrap();
+            let updated: Shortcut = serde_json::from_value(json).unwrap();
+            assert_eq!(updated.is_custom(), override_value);
+        }
+    }
 }

@@ -115,16 +115,22 @@ fn kind_counts(c: &[Conflict]) -> Value {
 
 pub fn summary_json(r: &ScanResult, deep: bool) -> Value {
     let (name, id) = crate::layout::report_identity();
-    summary_with_layout(r, deep, &name, id.as_deref())
+    summary_for_rows(r, &r.shortcuts, &conflicts::find(&r.shortcuts), deep, &name, id.as_deref())
 }
 
-fn summary_with_layout(r: &ScanResult, deep: bool, name: &str, id: Option<&str>) -> Value {
-    let c = conflicts::find(&r.shortcuts);
-    let apps: HashSet<String> = r.shortcuts.iter().map(|s| s.owner()).collect();
+fn summary_for_rows(
+    r: &ScanResult,
+    rows: &[Shortcut],
+    conflicts: &[Conflict],
+    deep: bool,
+    name: &str,
+    id: Option<&str>,
+) -> Value {
+    let apps: HashSet<String> = rows.iter().map(|s| s.owner()).collect();
     json!({
-        "shortcuts": r.shortcuts.iter().filter(|s| s.enabled).count(),
+        "shortcuts": rows.iter().filter(|s| s.enabled).count(),
         "apps_and_tools": apps.len(),
-        "conflicts": kind_counts(&c),
+        "conflicts": kind_counts(conflicts),
         "keyboard_layout": name,
         "keyboard_layout_id": id,
         "deep_scan_requested": deep,
@@ -137,13 +143,16 @@ fn summary_with_layout(r: &ScanResult, deep: bool, name: &str, id: Option<&str>)
     })
 }
 
-/// The whole report for `--report --json`: summary and conflicts, and every shortcut with `all`.
-pub fn report_json(r: &ScanResult, deep: bool, all: bool) -> Value {
-    let mut v = summary_json(r, deep);
-    let c = conflicts::find(&r.shortcuts);
+/// The inventory and conflicts for `--report --json`.
+pub fn report_json(r: &ScanResult, deep: bool, custom_only: bool) -> Value {
+    let rows = crate::report::shortcut_rows(&r.shortcuts, custom_only);
+    let c = conflicts::find(&rows);
+    let (name, id) = crate::layout::report_identity();
+    let mut v = summary_for_rows(r, &rows, &c, deep, &name, id.as_deref());
+    // Hidden defaults can still use a chord. Only offer keys free in the full scan.
     let used = used_triggers(&r.shortcuts);
     let nr = not_running(r);
-    let list: Vec<Value> = c.iter().filter(|x| x.kind != Kind::Shared).map(|x| conflict_json(x, &r.shortcuts, &used, &nr)).collect();
+    let list: Vec<Value> = c.iter().filter(|x| x.kind != Kind::Shared).map(|x| conflict_json(x, &rows, &used, &nr)).collect();
     let o = v.as_object_mut().expect("object");
     o.insert("conflict_list".into(), json!(list));
     let mut modifiers = vec![CMD, CMD | SHIFT, CTRL | OPT, CTRL | OPT | CMD, CTRL | OPT | CMD | SHIFT];
@@ -156,8 +165,9 @@ pub fn report_json(r: &ScanResult, deep: bool, all: bool) -> Value {
     })).collect::<Vec<_>>()));
     o.insert("schema_version".into(), json!(1));
     o.insert("limits".into(), json!("Free means no enabled shortcut outside special modes in this scan uses these keys. Unread sources and runtime behavior can differ. Config writes need the reported reload or restart before the app uses them."));
-    if all {
-        o.insert("all_shortcuts".into(), json!(r.shortcuts.iter().map(|s| shortcut_json(s, None)).collect::<Vec<_>>()));
+    o.insert("all_shortcuts".into(), json!(rows.iter().map(|s| shortcut_json(s, None)).collect::<Vec<_>>()));
+    if custom_only {
+        o.insert("custom_only".into(), json!(true));
     }
     v
 }
@@ -695,12 +705,13 @@ mod tests {
     #[test]
     fn report_contains_inventory_free_keys_and_source_limits() {
         let s = session(sample());
-        let report = report_json(&s.scan, true, true);
+        let report = report_json(&s.scan, true, false);
         assert_eq!(report["schema_version"], 1);
         assert_eq!(report["all_shortcuts"].as_array().unwrap().len(), 3);
         assert!(!report["free_keys"].as_array().unwrap().is_empty());
         assert_eq!(report["deep_scan_requested"], true);
         assert_eq!(report["live_menus_read"], false);
+        assert!(report.get("custom_only").is_none());
         let free = free_with(CTRL | OPT, &HashSet::new(), Some("f"));
         assert!(free.contains(&Trigger::combo(CTRL | OPT, "F")));
     }
@@ -708,11 +719,11 @@ mod tests {
     #[test]
     fn summary_serializes_the_layout_name_and_input_source_id() {
         let scan = ScanResult::default();
-        let summary = summary_with_layout(&scan, false, "German", Some("com.apple.keylayout.German"));
+        let summary = summary_for_rows(&scan, &[], &[], false, "German", Some("com.apple.keylayout.German"));
         assert_eq!(summary["keyboard_layout"], "German");
         assert_eq!(summary["keyboard_layout_id"], "com.apple.keylayout.German");
 
-        let summary = summary_with_layout(&scan, false, "German", None);
+        let summary = summary_for_rows(&scan, &[], &[], false, "German", None);
         assert_eq!(summary["keyboard_layout"], "German");
         assert_eq!(summary.get("keyboard_layout_id"), Some(&Value::Null));
     }
@@ -720,12 +731,32 @@ mod tests {
     #[test]
     fn report_and_mcp_summary_both_include_layout_metadata() {
         let mut s = session(Vec::new());
-        let report = report_json(&s.scan, false, false);
+        let reports = [report_json(&s.scan, false, false), report_json(&s.scan, false, true)];
         let summary = s.call("summary", &json!({})).unwrap();
         for field in ["keyboard_layout", "keyboard_layout_id"] {
             assert!(summary.get(field).is_some());
-            assert_eq!(report.get(field), summary.get(field));
+            for report in &reports {
+                assert_eq!(report.get(field), summary.get(field));
+            }
         }
+    }
+
+    #[test]
+    fn custom_only_filters_json_inventory_and_conflicts_but_checks_all_keys_for_availability() {
+        let s = session(sample());
+        let full = report_json(&s.scan, false, false);
+        let custom = report_json(&s.scan, false, true);
+        assert_eq!(full["conflicts"]["clash"], 1);
+        assert_eq!(custom["custom_only"], true);
+        assert_eq!(custom["shortcuts"], 1);
+        assert_eq!(custom["apps_and_tools"], 1);
+        assert_eq!(custom["conflicts"]["clash"], 0);
+        assert_eq!(custom["conflict_list"], json!([]));
+        let rows = custom["all_shortcuts"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["action"], "Expand");
+        assert_eq!(custom["free_keys"], full["free_keys"]);
+        assert_eq!(custom["sources"], full["sources"]);
     }
 
     #[test]

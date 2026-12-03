@@ -126,22 +126,21 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
+    let custom_only = args.iter().any(|a| a == "--custom-only");
     if args.iter().any(|a| a == "--report") {
+        let result = agent::run_scan(deep);
         if args.iter().any(|a| a == "--json") {
-            let result = agent::run_scan(deep);
-            println!("{}", serde_json::to_string_pretty(&agent::report_json(&result, deep, true)).expect("JSON report"));
+            println!("{}", serde_json::to_string_pretty(&agent::report_json(&result, deep, custom_only)).expect("JSON report"));
         } else {
-            print_report();
+            print!("{}", report::text(&result, args.iter().any(|a| a == "--dump"), custom_only));
         }
         return Ok(());
     }
 
     // `--export <file.md>`: write the clash list as Markdown (no window). Add `--deep` for live menus.
     if let Some(path) = args.iter().position(|a| a == "--export").and_then(|i| args.get(i + 1)) {
-        let q = scan::quick_scan();
-        let d = args.iter().any(|a| a == "--deep").then(|| scan::deep_scan(&q));
-        let r = scan::merge(&q, d.as_ref());
-        let md = report::markdown(&r.shortcuts, &conflicts::find(&r.shortcuts));
+        let r = agent::run_scan(deep);
+        let md = report::markdown(&r.shortcuts, custom_only);
         match std::fs::write(path, md) {
             Ok(()) => println!("Wrote {path}"),
             Err(e) => eprintln!("cannot write {path}: {e}"),
@@ -162,30 +161,4 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| Ok(Box::new(ui::AtlasApp::new(cc, screenshot)))),
     )
-}
-
-/// `--report`: print the clashes as text (no window). Useful for a quick check.
-fn print_report() {
-    let deep = std::env::args().any(|a| a == "--deep");
-    let q = scan::quick_scan();
-    let d = deep.then(|| scan::deep_scan(&q));
-    let r = scan::merge(&q, d.as_ref());
-    for n in &r.notes {
-        println!("[source] {}: {} ({})", n.name, n.count, n.status);
-    }
-    if std::env::args().any(|a| a == "--dump") {
-        for s in &r.shortcuts {
-            println!("{}\t{}\t{}\t{:?}\t{:?}\t{}", keys::trigger_text(&s.trigger), s.app, s.action, s.scope, s.origin, s.detail);
-        }
-        return;
-    }
-    let c = conflicts::find(&r.shortcuts);
-    for x in c.iter().filter(|x| x.kind != conflicts::Kind::Shared) {
-        println!("\n{} — {}", x.label, x.kind.title());
-        for &i in &x.members {
-            let s = &r.shortcuts[i];
-            println!("    {:<22} {:<40} {:?} {:?}", s.app, s.action, s.scope, s.origin);
-        }
-    }
-    println!("\n{} shortcuts, {} groups", r.shortcuts.len(), c.len());
 }

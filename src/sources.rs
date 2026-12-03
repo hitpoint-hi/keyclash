@@ -331,8 +331,8 @@ pub fn system_shortcuts() -> (Vec<Shortcut>, SourceNote) {
 /// A stored entry counts only when: "enabled" is true, "value" is a
 /// dictionary with "type" == "standard" and exactly 3 "parameters", and neither the key code
 /// (parameters[1]) nor the modifiers (parameters[2]) is 65535.
-/// Also: macOS stores an entry only after the person changes it. An entry that
-/// is on by default and absent from the settings still works with its default keys, so it is listed (marked "guess").
+/// An entry that is on by default and absent from the settings still works
+/// with its default keys, so it is listed (marked "guess").
 fn system_shortcuts_from(defs: &HashMap<i64, SystemDef>, user_map: &plist::Dictionary) -> Vec<Shortcut> {
     let mut ids: Vec<i64> = user_map.keys().filter_map(|k| k.parse::<i64>().ok()).chain(defs.keys().copied()).collect();
     ids.sort();
@@ -341,7 +341,8 @@ fn system_shortcuts_from(defs: &HashMap<i64, SystemDef>, user_map: &plist::Dicti
     for id in ids {
         let def = defs.get(&id);
         let table_keys = |why: &'static str| def.filter(|d| d.key != NO_KEY).map(|d| (d.key, d.mods, d.char_key, Some(why)));
-        let found = match user_map.get(&id.to_string()).and_then(|v| v.as_dictionary()) {
+        let user_setting = user_map.get(&id.to_string()).and_then(|v| v.as_dictionary());
+        let found = match user_setting {
             Some(u) => {
                 let enabled = u.get("enabled").and_then(int_of).map(|e| e != 0).unwrap_or(false);
                 if !enabled {
@@ -372,18 +373,13 @@ fn system_shortcuts_from(defs: &HashMap<i64, SystemDef>, user_map: &plist::Dicti
         };
         let Some((key, mods, char_key, from_table)) = found else { continue };
         let group = def.map(|d| d.group.clone()).unwrap_or_default();
-        // macOS matches these keys by the typed character, not the key position, when the
-        // entry has one. On Colemak-DH, key code 46 types H (not M), and Dock hiding works
-        // with the key that types D (tested on Bobby's Mac, 2026-11-13). Arrows, F-keys and
-        // Space carry 65535 or a control character, so the key code decides for them.
-        let Some(kname) = char_key.and_then(menu_char).or_else(|| keycode_key(key)) else { continue };
-        let kname = kname.as_str();
-        // Stored values carry the fn flag on every arrow and F-key, so it is removed there.
-        // In macOS's table the fn flag is the Globe key itself (fn ⌃ ← tiles a window).
-        let trigger = match from_table {
-            Some(_) => Trigger::combo(mods_from_nsevent(mods), kname),
-            None => clean_trigger(mods_from_nsevent(mods), kname.to_string()),
-        };
+        let Some(trigger) = system_trigger(key, mods, char_key, from_table.is_some()) else { continue };
+        // Some stored entries repeat the active default. Turning on a normally
+        // disabled shortcut still counts as an override when it uses default keys.
+        let custom = user_setting.is_some() && !def.is_some_and(|d| {
+            d.default_on && d.key != NO_KEY
+                && system_trigger(d.key, d.mods, d.char_key, from_table.is_some()).as_ref() == Some(&trigger)
+        });
         let name = system_name(id, def.map(|d| d.name.as_str()).unwrap_or(""));
         out.push(
             Shortcut::new("macOS", &name, trigger, Scope::Global, Origin::SystemSettings)
@@ -393,10 +389,23 @@ fn system_shortcuts_from(defs: &HashMap<i64, SystemDef>, user_map: &plist::Dicti
                     if group.is_empty() { String::new() } else { format!(" › {group}") },
                     from_table.map(|w| format!(" · {w}")).unwrap_or_default()
                 ))
-                .estimated(from_table.is_some()),
+                .estimated(from_table.is_some())
+                .custom_binding(custom),
         );
     }
     out
+}
+
+fn system_trigger(key: i64, mods: i64, char_key: Option<i64>, from_table: bool) -> Option<Trigger> {
+    // macOS matches these keys by the typed character, not the key position, when the
+    // entry has one. On Colemak-DH, key code 46 types H (not M), and Dock hiding works
+    // with the key that types D (tested on Bobby's Mac, 2026-11-13). Arrows, F-keys and
+    // Space carry 65535 or a control character, so the key code decides for them.
+    let key = char_key.and_then(menu_char).or_else(|| keycode_key(key))?;
+    let mods = mods_from_nsevent(mods);
+    // Stored values carry the fn flag on every arrow and F-key, so it is removed there.
+    // In macOS's table the fn flag is the Globe key itself (fn ⌃ ← tiles a window).
+    Some(if from_table { Trigger::combo(mods, key) } else { clean_trigger(mods, key) })
 }
 
 /// The key name of a character from macOS's shortcut settings ("m" gives "M"). None for 65535 or a control character.
@@ -417,6 +426,7 @@ pub fn fn_key_usage() -> Vec<Shortcut> {
     };
     vec![Shortcut::new("macOS", action, Trigger::ModTap { mods: FN, taps: 1 }, Scope::Global, Origin::SystemSettings)
         .bundle(Some(MACOS))
+        .custom_binding(true)
         .detail("Keyboard › Press fn/Globe key to")]
 }
 
@@ -487,7 +497,9 @@ fn service_shortcut(apps: &[AppInfo], name: &str, entry: &plist::Dictionary) -> 
     let app = bundle.map(|id| app_name_for(apps, id)).unwrap_or_else(|| "macOS Services".into());
     Some(Shortcut::new(&app, action, trigger, Scope::Global, Origin::SystemSettings)
         .bundle(bundle)
-        .detail(SERVICES_DETAIL))
+        .detail(SERVICES_DETAIL)
+        // This value comes from user preferences. Service defaults live in the provider's NSServices declaration.
+        .custom_binding(true))
 }
 
 // ---------------------------------------------------------------- app settings
@@ -1458,8 +1470,11 @@ pub fn builtin_app_hotkeys(apps: &[AppInfo]) -> Vec<Shortcut> {
                 .detail("Zethos default quick-entry shortcut (double-tap a modifier)")
                 .estimated(true),
             Some(v) => {
-                let t = hotkey_in_value(&v).unwrap_or(Trigger::ModTap { mods: OPT, taps: 2 });
-                Shortcut::new(&app_name_for(apps, ZETHOS), "Quick entry: new to-do", t, Scope::Global, Origin::AppSettings)
+                let custom = hotkey_in_value(&v);
+                let has_custom_binding = custom.is_some();
+                let trigger = custom.unwrap_or(Trigger::ModTap { mods: OPT, taps: 2 });
+                Shortcut::new(&app_name_for(apps, ZETHOS), "Quick entry: new to-do", trigger, Scope::Global, Origin::AppSettings)
+                    .custom_binding(has_custom_binding)
                     .detail("Zethos settings key \"customKeyboardShortcut\"")
             }
         };
@@ -1471,6 +1486,7 @@ pub fn builtin_app_hotkeys(apps: &[AppInfo]) -> Vec<Shortcut> {
         out.push(
             Shortcut::new("Keyclash", "Peek at this app's shortcuts", Trigger::ModTap { mods, taps: 2 }, Scope::Global, Origin::AppSettings)
                 .bundle(Some(crate::bundle::BUNDLE_ID))
+                .custom_binding(key != crate::settings::PanelKey::default())
                 .detail(format!("Press {} twice (hold to keep it open while held). Change it in Keyclash › Settings › Peek.", key.symbol())),
         );
     }
@@ -2020,6 +2036,22 @@ mod tests {
     }
 
     #[test]
+    fn services_custom_filter_uses_the_saved_key_equivalent() {
+        let name = "com.apple.Terminal - Search man Page Index in Terminal - searchManPages";
+        let mut entry = plist::Dictionary::new();
+        entry.insert("enabled_services_menu".into(), plist::Value::Boolean(true));
+
+        // Visibility settings alone do not turn the declared default into a custom shortcut.
+        assert!(service_shortcut(&[], name, &entry).is_none());
+
+        // An explicit assignment counts even if it uses the same keys as the declared default.
+        entry.insert("key_equivalent".into(), plist::Value::String("@$a".into()));
+        let shortcut = service_shortcut(&[], name, &entry).unwrap();
+        assert_eq!(shortcut.trigger, Trigger::combo(CMD | SHIFT, "A"));
+        assert!(shortcut.is_custom());
+    }
+
+    #[test]
     fn services_reader_notes_an_absent_plist() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pbs-missing.plist");
         let (shortcuts, note) = services_shortcuts_at(&[], &fixture);
@@ -2244,6 +2276,92 @@ mod tests {
     }
     fn dict(pairs: Vec<(&str, plist::Value)>) -> plist::Dictionary {
         pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+    }
+
+    #[test]
+    fn custom_menu_equivalents_are_app_settings_for_one_app_or_every_app() {
+        let prefs = plist::Value::Dictionary(dict(vec![(
+            "NSUserKeyEquivalents",
+            plist::Value::Dictionary(dict(vec![("Save", plist::Value::String("@~s".into()))])),
+        )]));
+        for (domain, bundle) in [("com.apple.finder", "com.apple.finder"), (".GlobalPreferences", "*")] {
+            let rows = shortcuts_in_domain(&[], domain, &prefs, "test.plist");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].bundle.as_deref(), Some(bundle));
+            assert_eq!(rows[0].trigger, Trigger::combo(CMD | OPT, "S"));
+            assert!(rows[0].is_custom());
+        }
+    }
+
+    #[test]
+    fn system_defaults_repeated_in_preferences_are_not_custom() {
+        let int = |i: i64| plist::Value::Integer(i.into());
+        let def = |name: &str, default_on| SystemDef {
+            name: name.into(), group: String::new(), key: 0, mods: 1048576,
+            char_key: Some(97), default_on,
+        };
+        let defs = HashMap::from([
+            (1000, def("Untouched", true)),
+            (1001, def("Repeated default", true)),
+            (1002, def("Turned on", false)),
+            (1003, def("Changed keys", true)),
+            (1004, def("Turned off", true)),
+        ]);
+        let enabled = |ch: i64| plist::Value::Dictionary(dict(vec![
+            ("enabled", plist::Value::Boolean(true)),
+            ("value", plist::Value::Dictionary(dict(vec![
+                ("type", plist::Value::String("standard".into())),
+                ("parameters", plist::Value::Array(vec![int(ch), int(0), int(1048576)])),
+            ]))),
+        ]));
+        let prefs = dict(vec![
+            ("1001", enabled(97)),
+            ("1002", plist::Value::Dictionary(dict(vec![("enabled", plist::Value::Boolean(true))]))),
+            ("1003", enabled(98)),
+            ("1004", plist::Value::Dictionary(dict(vec![("enabled", plist::Value::Boolean(false))]))),
+            ("1005", enabled(99)),
+        ]);
+        let rows = system_shortcuts_from(&defs, &prefs);
+        let classification: Vec<_> = rows.iter().map(|s| (s.action.as_str(), s.is_custom(), s.estimated)).collect();
+        assert_eq!(classification, [
+            ("Untouched", false, true),
+            ("Repeated default", false, false),
+            ("Turned on", true, true),
+            ("Changed keys", true, false),
+            ("macOS shortcut #1005", true, false),
+        ]);
+    }
+
+    #[test]
+    fn stored_window_tiling_binding_is_custom_only_when_changed() {
+        let left_arrow = 123;
+        let right_arrow = 124;
+        let mods = NS_FN | NS_CONTROL;
+        let defs = HashMap::from([(
+            240,
+            SystemDef {
+                name: "Tile Left Half".into(),
+                group: "Windows".into(),
+                key: left_arrow,
+                mods,
+                char_key: None,
+                default_on: true,
+            },
+        )]);
+
+        for (key, custom) in [(left_arrow, false), (right_arrow, true)] {
+            let parameters = [NO_KEY, key, mods].into_iter().map(|i| plist::Value::Integer(i.into())).collect();
+            let prefs = dict(vec![("240", plist::Value::Dictionary(dict(vec![
+                ("enabled", plist::Value::Boolean(true)),
+                ("value", plist::Value::Dictionary(dict(vec![
+                    ("type", plist::Value::String("standard".into())),
+                    ("parameters", plist::Value::Array(parameters)),
+                ]))),
+            ])))]);
+            let rows = system_shortcuts_from(&defs, &prefs);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].is_custom(), custom, "stored arrow key code {key}");
+        }
     }
 
     #[test]

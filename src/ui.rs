@@ -209,6 +209,8 @@ pub struct AtlasApp {
     sort_desc: bool,
     /// All shortcuts: only apps that are open or had presses in 30 days.
     only_mine: bool,
+    /// Shared by the three shortcut browsing tabs.
+    custom_only: bool,
     all_sel: Option<usize>,
     all_sel_key: Option<String>,
     /// ⌘F was pressed: the search field of the tab takes focus.
@@ -308,6 +310,7 @@ impl AtlasApp {
             sort_col: SortCol::Keys,
             sort_desc: false,
             only_mine: false,
+            custom_only: false,
             all_sel: None,
             all_sel_key: None,
             focus_search: false,
@@ -376,6 +379,8 @@ impl AtlasApp {
             cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(680.0, 760.0)));
             cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Title("Keyclash Settings".into()));
         }
+        // Start a screenshot with its browse filters set.
+        app.custom_only = app.screenshot.is_some() && args.iter().any(|a| a == "--custom-only");
         // `--lookup <text>` and `--app <id>`: start Look up keys or By app with this text or app (screenshots).
         if let Some(l) = args.iter().position(|a| a == "--lookup").and_then(|i| args.get(i + 1)) {
             app.lookup = l.clone();
@@ -499,7 +504,7 @@ impl AtlasApp {
     /// Write the clash list to the Downloads folder and show it in Finder.
     fn export_markdown(&mut self) {
         let path = crate::sources::home().join("Downloads/Keyclash report.md");
-        let md = crate::report::markdown(&self.data.shortcuts, &self.conflicts);
+        let md = crate::report::markdown(&self.data.shortcuts, false);
         self.export_msg = Some(match std::fs::write(&path, md) {
             Ok(()) => {
                 let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(&path).spawn();
@@ -925,6 +930,7 @@ impl AtlasApp {
                     // Keys go to the recorder, not the text box.
                     ui.ctx().memory_mut(|m| m.stop_text_input());
                 }
+                custom_only_checkbox(ui, &mut self.custom_only);
             });
             if self.recording {
                 let held = crate::hotkey::current_mods();
@@ -1008,7 +1014,8 @@ impl AtlasApp {
             }
         };
         let list = &self.data.shortcuts;
-        let mut hits: Vec<&Shortcut> = list.iter().filter(|s| query.matches(&s.trigger)).collect();
+        let matching_scope = || list.iter().filter(|s| !self.custom_only || s.is_custom());
+        let mut hits: Vec<&Shortcut> = matching_scope().filter(|s| query.matches(&s.trigger)).collect();
         let modifiers_only = matches!(query, LookupQuery::Modifiers(_));
         hits.sort_by_key(|s| (s.scope != Scope::Global, !s.enabled, s.app.to_lowercase()));
         let owners: HashSet<String> = hits.iter().filter(|s| s.enabled).map(|s| s.owner()).collect();
@@ -1022,7 +1029,12 @@ impl AtlasApp {
             v.join(", ")
         };
         let mode_only = n > 0 && enabled().all(|s| s.scope == Scope::Mode);
-        let (msg, col) = if modifiers_only && hits.is_empty() {
+        let (msg, col) = if self.custom_only && hits.is_empty() {
+            ("No custom shortcuts match these keys.".to_string(), t.shared)
+        } else if self.custom_only {
+            let noun = if hits.len() == 1 { "shortcut" } else { "shortcuts" };
+            (format!("{} matching custom {noun}.", hits.len()), t.shared)
+        } else if modifiers_only && hits.is_empty() {
             ("No app or tool we could read uses just these modifier keys.".to_string(), t.good)
         } else if modifiers_only {
             let count = hits.len();
@@ -1058,7 +1070,7 @@ impl AtlasApp {
         let spoken = self.lookup_spoken.clone();
         let (near, free) = match &query {
             LookupQuery::Shortcut(trigger) => (
-                near_matches(trigger, list),
+                near_matches(trigger, matching_scope()),
                 if hits.is_empty() { Vec::new() } else { crate::fix::free_keys_near(trigger, &self.used, 6) },
             ),
             LookupQuery::Modifiers(_) => (Vec::new(), Vec::new()),
@@ -1081,7 +1093,9 @@ impl AtlasApp {
                     node.set_label(spoken.clone());
                 });
             });
-            if hits.is_empty() {
+            if self.custom_only && hits.is_empty() {
+                ui.label(RichText::new("Turn off Custom only to check all shortcuts.").color(t.muted));
+            } else if hits.is_empty() {
                 ui.label(
                     RichText::new("Apps whose menus are built only in code can still use them. Open such an app and scan again with live menus on.")
                         .color(t.muted),
@@ -1188,18 +1202,9 @@ impl AtlasApp {
         let (scope, only) = (self.scope_filter, self.only_mine);
         let search_text = self.search.to_lowercase();
         let search = ShortcutSearch::new(&search_text);
-        let mut rows: Vec<&Shortcut> = self
-            .data
-            .shortcuts
-            .iter()
-            .filter(|s| scope.keeps(s))
-            .filter(|s| !only || is_mine(s, &mine))
-            .filter(|s| search.matches(s))
-            .collect();
-        sort_rows(&mut rows, self.sort_col, self.sort_desc);
         let (mut scope_v, mut only_v) = (scope, only);
         let mut export = None;
-        ui.horizontal(|ui| {
+        let mut rows: Vec<&Shortcut> = ui.horizontal(|ui| {
             ui.label(RichText::new("Works").size(12.5).color(t.muted));
             segmented(
                 ui,
@@ -1214,6 +1219,13 @@ impl AtlasApp {
             ui.add_space(10.0);
             ui.checkbox(&mut only_v, RichText::new("Only my apps").size(12.5))
                 .on_hover_text("Apps that are open now or had presses in the last 30 days, with macOS, key remappers, and tools without an app.");
+            custom_only_checkbox(ui, &mut self.custom_only);
+            let rows: Vec<_> = self.data.shortcuts.iter()
+                .filter(|s| scope_v.keeps(s))
+                .filter(|s| !only_v || is_mine(s, &mine))
+                .filter(|s| !self.custom_only || s.is_custom())
+                .filter(|s| search.matches(s))
+                .collect();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.menu_button("Export", |ui| {
                     if ui.button("Save as Markdown").on_hover_text("These rows, as a table, in your Downloads folder").clicked() {
@@ -1225,21 +1237,27 @@ impl AtlasApp {
                         ui.close();
                     }
                 });
-                ui.label(RichText::new(format!("{} shortcuts", num(rows.len()))).size(12.5).color(t.muted));
+                ui.label(RichText::new(browse_count(rows.len(), self.custom_only)).size(12.5).color(t.muted));
                 if let Some(m) = &self.export_msg {
                     ui.add(egui::Label::new(RichText::new(m).color(t.good).size(12.0)).truncate());
                 }
             });
-        });
+            rows
+        }).inner;
         if scope_v != scope || only_v != only {
             self.all_sel = None;
         }
         self.scope_filter = scope_v;
         self.only_mine = only_v;
         if rows.is_empty() {
-            empty(ui, "No shortcuts match.", "Clear the filter box, choose All under Works, or turn off Only my apps.");
+            if self.custom_only {
+                empty(ui, "No custom shortcuts match.", "Change the other filters or turn off Custom only.");
+            } else {
+                empty(ui, "No shortcuts match.", "Clear the filter box, choose All under Works, or turn off Only my apps.");
+            }
             return;
         }
+        sort_rows(&mut rows, self.sort_col, self.sort_desc);
         ui.add_space(6.0);
         let font = list_font();
         let (mut col, mut desc) = (self.sort_col, self.sort_desc);
@@ -1270,10 +1288,11 @@ impl AtlasApp {
     fn apps_tab(&mut self, ui: &mut egui::Ui) {
         let t = th();
         self.refresh_uses();
+        let custom_only = self.custom_only;
         // Owners with shortcuts: installed apps plus tools without an app (macOS, skhd…).
         // The count uses the same rows as the pane on the right (`panel::owner_items`).
         let mut per: HashMap<String, (String, usize)> = HashMap::new();
-        for s in self.data.shortcuts.iter().filter(|s| s.enabled) {
+        for s in self.data.shortcuts.iter().filter(|s| s.enabled && (!custom_only || s.is_custom())) {
             let e = per.entry(s.owner()).or_insert_with(|| (s.app.clone(), 0));
             e.1 += 1;
         }
@@ -1303,7 +1322,7 @@ impl AtlasApp {
             self.selected_app = rows.iter().find(|r| r.name == "macOS").or(rows.first()).map(|r| r.id.clone());
         }
         // The filter hides the selected app: select the first match, so the list and the pane agree.
-        if !f.is_empty()
+        if (custom_only || !f.is_empty())
             && !visible.iter().any(|r| self.selected_app.as_deref() == Some(r.id.as_str()))
             && let Some(r) = visible.first()
         {
@@ -1350,13 +1369,19 @@ impl AtlasApp {
             ui.allocate_ui_with_layout(egui::vec2(side, ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| {
                 card().inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                     ui.set_width(side - 18.0);
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut self.app_filter)
-                            .id(filter_id)
-                            .hint_text("Find an app")
-                            .margin(egui::Margin::symmetric(9, 5))
-                            .desired_width(f32::INFINITY),
-                    );
+                    let toolbar = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+                    let r = ui.allocate_ui_with_layout(toolbar, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if custom_only_checkbox(ui, &mut self.custom_only).changed() {
+                            ui.ctx().request_repaint();
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.app_filter)
+                                .id(filter_id)
+                                .hint_text("Find an app")
+                                .margin(egui::Margin::symmetric(9, 5))
+                                .desired_width(f32::INFINITY),
+                        )
+                    }).inner;
                     let r = r.on_hover_text("⌘F. ↑ and ↓ move through the list.");
                     if self.focus_search {
                         self.focus_search = false;
@@ -1400,7 +1425,7 @@ impl AtlasApp {
                                 }
                             }
                         }
-                        if !none.is_empty() {
+                        if !custom_only && !none.is_empty() {
                             ui.add_space(12.0);
                             ui.horizontal(|ui| {
                                 ui.add_space(4.0);
@@ -1427,8 +1452,15 @@ impl AtlasApp {
             ui.allocate_ui_with_layout(room, egui::Layout::top_down(egui::Align::Min), |ui| {
                 card().show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
+                    if custom_only && visible.is_empty() {
+                        empty(ui, "No matching apps with custom shortcuts.", "Clear Find an app or turn off Custom only.");
+                        return;
+                    }
                     let Some(b) = self.selected_app.clone() else { return };
-                    let items = crate::panel::owner_items(&self.data.shortcuts, &b);
+                    let mut items = crate::panel::owner_items(&self.data.shortcuts, &b);
+                    if custom_only {
+                        items.retain(Shortcut::is_custom);
+                    }
                     let taken = crate::panel::taken_by(&self.data.shortcuts, &b);
                     let name = items.first().map(|s| s.app.clone()).unwrap_or(b.clone());
                     let running = open(&b);
@@ -1436,7 +1468,7 @@ impl AtlasApp {
                     ui.horizontal(|ui| {
                         crate::icons::show(ui, Some(&b), &name, 24.0);
                         ui.label(semi(&name).size(18.0).color(t.text));
-                        ui.label(RichText::new(format!("{} shortcuts", items.len())).color(t.muted));
+                        ui.label(RichText::new(browse_count(items.len(), custom_only)).color(t.muted));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if b.contains('.') && b != crate::sources::MACOS {
                                 let r = ui.add_enabled(running, egui::Button::new(medium("Open in Peek")));
@@ -1686,11 +1718,22 @@ fn list_font() -> f32 {
 /// After this many seconds without typing, VoiceOver reads the lookup verdict.
 const LOOKUP_SETTLE_SECS: f32 = 0.6;
 
+fn custom_only_checkbox(ui: &mut egui::Ui, custom_only: &mut bool) -> egui::Response {
+    ui.checkbox(custom_only, RichText::new("Custom only").size(12.5))
+        .on_hover_text("Show shortcuts from user settings, config files, and key remappers.")
+}
+
+fn browse_count(count: usize, custom_only: bool) -> String {
+    let custom = if custom_only { " custom" } else { "" };
+    let noun = if count == 1 { "shortcut" } else { "shortcuts" };
+    format!("{}{custom} {noun}", num(count))
+}
+
 /// Other modifier keys with the same key, and how many apps use each: ⌘T and ⌥⌘T for ⇧⌘T.
-fn near_matches(t: &Trigger, list: &[Shortcut]) -> Vec<(Trigger, usize)> {
+fn near_matches<'a>(t: &Trigger, list: impl IntoIterator<Item = &'a Shortcut>) -> Vec<(Trigger, usize)> {
     let Trigger::Combo { mods, key } = t else { return Vec::new() };
     let mut owners: HashMap<&Trigger, HashSet<String>> = HashMap::new();
-    for s in list.iter().filter(|s| s.enabled) {
+    for s in list.into_iter().filter(|s| s.enabled) {
         if let Trigger::Combo { mods: m, key: k } = &s.trigger
             && k == key
             && m != mods
@@ -2817,6 +2860,34 @@ mod tests {
         let near = near_matches(&Trigger::combo(CMD | SHIFT, "T"), &all);
         assert_eq!(near, vec![(Trigger::combo(CMD, "T"), 2), (Trigger::combo(OPT | CMD, "T"), 1)]);
         assert!(near_matches(&Trigger::ModTap { mods: OPT, taps: 2 }, &all).is_empty());
+    }
+
+    #[test]
+    fn custom_only_checkbox_exposes_its_state_and_accepts_keyboard_input() {
+        use egui::accesskit::Toggled;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut custom_only = false;
+        let mut focused = false;
+        let mut frame = |key: Option<egui::Key>| {
+            let events = key.into_iter().map(|key| egui::Event::Key {
+                key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+            }).collect();
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                focused = custom_only_checkbox(ui, &mut custom_only).has_focus();
+            });
+            output.textures_delta.clear();
+            output.platform_output.accesskit_update.unwrap()
+        };
+        let initial = frame(None);
+        let (id, node) = initial.nodes.iter().find(|(_, n)| n.label() == Some("Custom only")).unwrap();
+        assert_eq!(node.role(), egui::Role::CheckBox);
+        assert_eq!(node.toggled(), Some(Toggled::False));
+        assert_eq!(frame(Some(egui::Key::Tab)).focus, *id);
+        let toggled = frame(Some(egui::Key::Space));
+        let node = toggled.nodes.iter().find(|(node_id, _)| node_id == id).unwrap();
+        assert_eq!(node.1.toggled(), Some(Toggled::True));
+        assert!(custom_only && focused);
     }
 
     #[test]
