@@ -90,10 +90,6 @@ fn not_running(r: &ScanResult) -> HashSet<String> {
     r.apps.iter().filter(|a| !a.running).filter_map(|a| a.bundle.clone()).collect()
 }
 
-fn idle(nr: &HashSet<String>, s: &Shortcut) -> bool {
-    s.scope == Scope::Global && s.origin != Origin::KeyRemap && s.bundle.as_ref().is_some_and(|b| nr.contains(b))
-}
-
 fn conflict_json(c: &Conflict, list: &[Shortcut], used: &HashSet<Trigger>, nr: &HashSet<String>) -> Value {
     let mut members: Vec<&Shortcut> = c.members.iter().map(|&i| &list[i]).collect();
     members.sort_by_key(|s| (s.scope != Scope::Global, s.app.to_lowercase()));
@@ -103,7 +99,7 @@ fn conflict_json(c: &Conflict, list: &[Shortcut], used: &HashSet<Trigger>, nr: &
         "keys": c.label,
         "typed": typed_text(&c.trigger),
         "meaning": c.kind.explain(),
-        "active_now": c.is_active(list, &|s| idle(nr, s)),
+        "active_now": c.is_active(list, &|s| conflicts::idle_tool(s, nr)),
         "members": members.iter().map(|s| shortcut_json(s, None)).collect::<Vec<_>>(),
         "free_nearby": free,
     })
@@ -118,13 +114,19 @@ fn kind_counts(c: &[Conflict]) -> Value {
 }
 
 pub fn summary_json(r: &ScanResult, deep: bool) -> Value {
+    let (name, id) = crate::layout::report_identity();
+    summary_with_layout(r, deep, &name, id.as_deref())
+}
+
+fn summary_with_layout(r: &ScanResult, deep: bool, name: &str, id: Option<&str>) -> Value {
     let c = conflicts::find(&r.shortcuts);
     let apps: HashSet<String> = r.shortcuts.iter().map(|s| s.owner()).collect();
     json!({
         "shortcuts": r.shortcuts.iter().filter(|s| s.enabled).count(),
         "apps_and_tools": apps.len(),
         "conflicts": kind_counts(&c),
-        "keyboard_layout": crate::layout::active_name().unwrap_or_else(|| "U.S.".into()),
+        "keyboard_layout": name,
+        "keyboard_layout_id": id,
         "deep_scan_requested": deep,
         "live_menus_read": !r.live_bundles.is_empty(),
         "live_menu_apps": r.live_bundles.len(),
@@ -265,7 +267,7 @@ impl Session {
                 let all: Vec<Conflict> = conflicts::find(list)
                     .into_iter()
                     .filter(|c| shared || c.kind != Kind::Shared)
-                    .filter(|c| !active_only || c.is_active(list, &|s| idle(&nr, s)))
+                    .filter(|c| !active_only || c.is_active(list, &|s| conflicts::idle_tool(s, &nr)))
                     .collect();
                 let shown: Vec<Value> = all.iter().take(limit).map(|c| conflict_json(c, list, &used, &nr)).collect();
                 Ok(json!({ "total": all.len(), "shown": shown.len(), "conflicts": shown }))
@@ -464,17 +466,17 @@ pub fn tool_specs() -> Value {
         {
             "name": "summary",
             "title": "Shortcut summary",
-            "description": "Counts of shortcuts, apps and conflicts on this Mac, the keyboard layout, and which sources Keyclash read. Start here.",
+            "description": "Counts of shortcuts, apps and conflicts on this Mac, the keyboard layout and its input source ID, and which sources Keyclash read. Start here.",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": read,
         },
         {
             "name": "conflicts",
             "title": "Shortcut conflicts",
-            "description": "Shortcut conflicts. kind \"clash\": two system-wide hotkeys on the same keys (only one runs). \"blocks_an_app\": a system-wide hotkey takes keys that an app's menu item uses. \"same_modifier_key\": tools that all listen to one modifier key by itself. \"twice_in_one_app\": one app uses the keys twice. active_now is false when an owner app is not open. Each member has an id for propose_change, and free_nearby lists free keys with the same modifier keys.",
+            "description": "Shortcut conflicts. kind \"clash\": two system-wide hotkeys on the same keys (only one runs). \"blocks_an_app\": a system-wide hotkey takes keys that an app's menu item uses. \"same_modifier_key\": tools that all listen to one modifier key by itself. \"twice_in_one_app\": one app uses the keys twice. active_now accounts for shortcuts that require an app to be open. Each member has an id for propose_change, and free_nearby lists free keys with the same modifier keys.",
             "inputSchema": { "type": "object", "properties": {
                 "include_shared": { "type": "boolean", "description": "Also list keys that different apps use in their own menus. This is normal and not a problem. Default false." },
-                "active_only": { "type": "boolean", "description": "Only conflicts where the apps are open now. Default false." },
+                "active_only": { "type": "boolean", "description": "Only conflicts marked active_now. Default false." },
                 "limit": { "type": "integer", "minimum": 1, "description": "Default 40." }
             } },
             "annotations": read,
@@ -596,6 +598,28 @@ mod tests {
     }
 
     #[test]
+    fn a_service_can_block_an_app_while_its_provider_is_closed() {
+        let trigger = Trigger::combo(CMD | SHIFT, "A");
+        let service = Shortcut::new("Terminal", "Search man Page Index in Terminal", trigger.clone(), Scope::Global, Origin::SystemSettings)
+            .bundle(Some("com.apple.Terminal"))
+            .detail(crate::sources::SERVICES_DETAIL);
+        let editor = Shortcut::new("Editor", "Select", trigger, Scope::App, Origin::LiveMenu)
+            .bundle(Some("com.example.Editor"));
+        let mut s = session(vec![service, editor]);
+        s.scan.apps.push(AppInfo { bundle: Some("com.apple.Terminal".into()), running: false, ..Default::default() });
+
+        let result = s.call("conflicts", &json!({"active_only": true})).unwrap();
+        assert_eq!(result["total"], 1);
+        let conflict = &result["conflicts"][0];
+        assert_eq!(conflict["kind"], "blocks_an_app");
+        assert_eq!(conflict["active_now"], true);
+        let service = &conflict["members"][0];
+        assert_eq!(service["bundle"], "com.apple.Terminal");
+        assert!(service.get("keyclash_can_change").is_none());
+        assert!(service["how_to_change"].as_str().unwrap().contains("System Settings › Keyboard › Keyboard Shortcuts… › Services."));
+    }
+
+    #[test]
     fn modifier_lookup_and_list_use_the_same_exact_modifier_set() {
         let mut s = session(vec![
             Shortcut::new("ChatGPT", "Hold to dictate", Trigger::ModHold { mods: CTRL }, Scope::Global, Origin::AppSettings),
@@ -679,6 +703,29 @@ mod tests {
         assert_eq!(report["live_menus_read"], false);
         let free = free_with(CTRL | OPT, &HashSet::new(), Some("f"));
         assert!(free.contains(&Trigger::combo(CTRL | OPT, "F")));
+    }
+
+    #[test]
+    fn summary_serializes_the_layout_name_and_input_source_id() {
+        let scan = ScanResult::default();
+        let summary = summary_with_layout(&scan, false, "German", Some("com.apple.keylayout.German"));
+        assert_eq!(summary["keyboard_layout"], "German");
+        assert_eq!(summary["keyboard_layout_id"], "com.apple.keylayout.German");
+
+        let summary = summary_with_layout(&scan, false, "German", None);
+        assert_eq!(summary["keyboard_layout"], "German");
+        assert_eq!(summary.get("keyboard_layout_id"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn report_and_mcp_summary_both_include_layout_metadata() {
+        let mut s = session(Vec::new());
+        let report = report_json(&s.scan, false, false);
+        let summary = s.call("summary", &json!({})).unwrap();
+        for field in ["keyboard_layout", "keyboard_layout_id"] {
+            assert!(summary.get(field).is_some());
+            assert_eq!(report.get(field), summary.get(field));
+        }
     }
 
     #[test]

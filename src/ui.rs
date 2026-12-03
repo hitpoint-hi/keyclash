@@ -493,7 +493,7 @@ impl AtlasApp {
 
     /// True when this system-wide shortcut belongs to an app that is not open now.
     fn is_idle(&self, s: &Shortcut) -> bool {
-        idle_tool(&self.not_running, s)
+        conflicts::idle_tool(s, &self.not_running)
     }
 
     /// Write the clash list to the Downloads folder and show it in Finder.
@@ -1544,12 +1544,6 @@ impl AtlasApp {
 const MEMBER_GAP: f32 = 14.0;
 const MEMBER_FIXED: f32 = 170.0 + 100.0 + 140.0 + 92.0 + 120.0 + 5.0 * MEMBER_GAP;
 
-/// True when this system-wide shortcut belongs to an app that is not open now.
-/// Key remappers run as a background service, so they are never marked.
-fn idle_tool(not_running: &HashSet<String>, s: &Shortcut) -> bool {
-    s.scope == Scope::Global && s.origin != Origin::KeyRemap && s.bundle.as_ref().is_some_and(|b| not_running.contains(b))
-}
-
 /// A count with its label, in the header.
 fn stat(ui: &mut egui::Ui, n: usize, label: &str, color: Color32) {
     let t = th();
@@ -2083,7 +2077,7 @@ fn list_row(ui: &mut egui::Ui, v: &ListView, i: usize, row_h: f32, sel: &mut Opt
     let t = th();
     let s = v.rows[i];
     let selected = *sel == Some(i);
-    let idle = idle_tool(v.not_running, s);
+    let idle = conflicts::idle_tool(s, v.not_running);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Row, true, selected, row_words(s, idle)));
     if !ui.is_rect_visible(rect) {

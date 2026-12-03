@@ -49,6 +49,11 @@ pub fn fix_for(s: &Shortcut) -> Fix {
                 Fix { label: "Open app", how: format!("Change this in the settings of {}.", s.app), action: app_action() }
             }
         }
+        Origin::SystemSettings if s.detail == crate::sources::SERVICES_DETAIL => Fix {
+            label: "Keyboard settings",
+            how: format!("System Settings › Keyboard › Keyboard Shortcuts… › Services. Find \"{}\". Change its keys or turn it off.", s.action),
+            action: FixAction::KeyboardSettings,
+        },
         Origin::SystemSettings => Fix {
             label: "Keyboard settings",
             how: format!("System Settings › Keyboard › Keyboard Shortcuts… Find \"{}\". Change its keys or turn it off.", s.action),

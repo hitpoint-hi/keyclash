@@ -70,6 +70,13 @@ fn active(s: &Shortcut) -> bool {
     s.enabled && s.scope != Scope::Mode
 }
 
+/// A system-wide app shortcut can be idle while its app is closed. macOS handles Services.
+pub fn idle_tool(s: &Shortcut, not_running: &HashSet<String>) -> bool {
+    s.scope == Scope::Global
+        && !matches!(s.origin, Origin::KeyRemap | Origin::SystemSettings)
+        && s.bundle.as_ref().is_some_and(|b| not_running.contains(b))
+}
+
 pub fn find(list: &[Shortcut]) -> Vec<Conflict> {
     let mut by_trigger: BTreeMap<Trigger, Vec<usize>> = BTreeMap::new();
     for (i, s) in list.iter().enumerate() {
