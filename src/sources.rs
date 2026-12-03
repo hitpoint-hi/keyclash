@@ -497,7 +497,9 @@ fn service_shortcut(apps: &[AppInfo], name: &str, entry: &plist::Dictionary) -> 
     let app = bundle.map(|id| app_name_for(apps, id)).unwrap_or_else(|| "macOS Services".into());
     Some(Shortcut::new(&app, action, trigger, Scope::Global, Origin::SystemSettings)
         .bundle(bundle)
-        .detail(SERVICES_DETAIL))
+        .detail(SERVICES_DETAIL)
+        // This value comes from user preferences. Service defaults live in the provider's NSServices declaration.
+        .custom_binding(true))
 }
 
 // ---------------------------------------------------------------- app settings
@@ -2031,6 +2033,22 @@ mod tests {
         let workflow = find("Unsigned Presentation Flag");
         assert_eq!(workflow.app, "macOS Services");
         assert_eq!(workflow.bundle, None);
+    }
+
+    #[test]
+    fn services_custom_filter_uses_the_saved_key_equivalent() {
+        let name = "com.apple.Terminal - Search man Page Index in Terminal - searchManPages";
+        let mut entry = plist::Dictionary::new();
+        entry.insert("enabled_services_menu".into(), plist::Value::Boolean(true));
+
+        // Visibility settings alone do not turn the declared default into a custom shortcut.
+        assert!(service_shortcut(&[], name, &entry).is_none());
+
+        // An explicit assignment counts even if it uses the same keys as the declared default.
+        entry.insert("key_equivalent".into(), plist::Value::String("@$a".into()));
+        let shortcut = service_shortcut(&[], name, &entry).unwrap();
+        assert_eq!(shortcut.trigger, Trigger::combo(CMD | SHIFT, "A"));
+        assert!(shortcut.is_custom());
     }
 
     #[test]
