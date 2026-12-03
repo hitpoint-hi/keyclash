@@ -84,6 +84,8 @@ cargo test                                  # run the unit tests
 cargo run -- --report                       # print the clashes, no window
 cargo run -- --report --dump                # print each shortcut as a tab-separated row
 cargo run -- --report --json                # JSON inventory, conflicts, source status, and free keys
+cargo run -- --report --json --custom-only  # only shortcuts from user settings and config files
+cargo run -- --export clashes.md --custom-only  # save custom shortcut clashes as Markdown
 cargo run -- --tool help                    # list the ten agent tools and their arguments
 cargo run -- --mcp                          # local MCP server over stdin/stdout
 cargo run -- --install                      # make ~/Applications/Keyclash.app and open it
@@ -92,6 +94,9 @@ cargo run -- --screenshot shots/now.png     # draw the window to a PNG and exit
 cargo run -- --screenshot x.png --tab lookup --lookup "cmd shift t"   # a tab, with lookup text
 cargo run -- --screenshot x.png --tab apps --app bobko.aerospace        # By app with one app selected
 ```
+
+Use **Custom only** in Look up keys, All shortcuts, or By app to audit shortcuts from user settings and config files.
+The `--custom-only` flag also works with plain `--report` and `--report --dump`.
 
 Only the installed app counts key presses.
 

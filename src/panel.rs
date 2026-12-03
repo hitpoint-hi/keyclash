@@ -643,7 +643,7 @@ pub fn draw_groups(ui: &mut egui::Ui, items: &[Shortcut], taken: &HashMap<Trigge
         ui.add_space(40.0);
         ui.vertical_centered(|ui| {
             ui.label(medium(format!("No shortcut matches \"{query}\".")).size(16.0).color(t.text2));
-            ui.label(RichText::new("Clear the filter to see all shortcuts of this app.").color(t.muted));
+            ui.label(RichText::new("Clear this search to see more shortcuts.").color(t.muted));
         });
         return;
     }

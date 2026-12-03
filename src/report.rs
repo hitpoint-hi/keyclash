@@ -1,9 +1,12 @@
-//! The clash list as a Markdown document, to keep, print or share.
+//! Text and Markdown shortcut reports.
 
-use crate::conflicts::{Conflict, Kind};
+use crate::conflicts::{self, Conflict, Kind};
 use crate::fix::{fix_for, free_keys_near, used_triggers};
 use crate::keys::trigger_text;
 use crate::model::*;
+use crate::scan::ScanResult;
+use std::borrow::Cow;
+use std::fmt::Write;
 
 /// Rows shown per group before the rest is counted.
 const MAX_ROWS: usize = 12;
@@ -20,13 +23,48 @@ fn works(s: &Shortcut) -> &'static str {
     }
 }
 
-pub fn markdown(list: &[Shortcut], conflicts: &[Conflict]) -> String {
-    let (name, id) = crate::layout::report_identity();
-    markdown_with_layout(list, conflicts, &name, id.as_deref())
+pub fn shortcut_rows(list: &[Shortcut], custom_only: bool) -> Cow<'_, [Shortcut]> {
+    if custom_only {
+        Cow::Owned(list.iter().filter(|s| s.is_custom()).cloned().collect())
+    } else {
+        Cow::Borrowed(list)
+    }
 }
 
-fn markdown_with_layout(list: &[Shortcut], conflicts: &[Conflict], name: &str, id: Option<&str>) -> String {
-    let used = used_triggers(list);
+pub fn text(scan: &ScanResult, dump: bool, custom_only: bool) -> String {
+    let list = shortcut_rows(&scan.shortcuts, custom_only);
+    let mut out = String::new();
+    for n in &scan.notes {
+        writeln!(out, "[source] {}: {} ({})", n.name, n.count, n.status).unwrap();
+    }
+    if dump {
+        for s in list.iter() {
+            writeln!(out, "{}\t{}\t{}\t{:?}\t{:?}\t{}", trigger_text(&s.trigger), s.app, s.action, s.scope, s.origin, s.detail).unwrap();
+        }
+        return out;
+    }
+    let conflicts = conflicts::find(&list);
+    for c in conflicts.iter().filter(|c| c.kind != Kind::Shared) {
+        writeln!(out, "\n{} — {}", c.label, c.kind.title()).unwrap();
+        for &i in &c.members {
+            let s = &list[i];
+            writeln!(out, "    {:<22} {:<40} {:?} {:?}", s.app, s.action, s.scope, s.origin).unwrap();
+        }
+    }
+    let scope = if custom_only { "custom " } else { "" };
+    writeln!(out, "\n{} {scope}shortcuts, {} groups", list.len(), conflicts.len()).unwrap();
+    out
+}
+
+pub fn markdown(full_list: &[Shortcut], custom_only: bool) -> String {
+    let (name, id) = crate::layout::report_identity();
+    markdown_with_layout(full_list, custom_only, &name, id.as_deref())
+}
+
+fn markdown_with_layout(full_list: &[Shortcut], custom_only: bool, name: &str, id: Option<&str>) -> String {
+    let list = shortcut_rows(full_list, custom_only);
+    let conflicts = conflicts::find(&list);
+    let used = used_triggers(full_list);
     let apps: std::collections::HashSet<String> = list.iter().map(|s| s.owner()).collect();
     let mut out = String::new();
     out.push_str("# Keyclash: keyboard shortcut clashes\n\n");
@@ -35,7 +73,8 @@ fn markdown_with_layout(list: &[Shortcut], conflicts: &[Conflict], name: &str, i
         out.push_str(&format!(" ({id})"));
     }
     out.push_str("\n\n");
-    out.push_str(&format!("{} shortcuts from {} apps and tools on this Mac.\n\n", list.iter().filter(|s| s.enabled).count(), apps.len()));
+    let scope = if custom_only { "custom " } else { "" };
+    out.push_str(&format!("{} {scope}shortcuts from {} apps and tools on this Mac.\n\n", list.iter().filter(|s| s.enabled).count(), apps.len()));
     out.push_str("| Kind | Count | Meaning |\n|---|---|---|\n");
     for k in [Kind::Clash, Kind::Blocks, Kind::SameModifier, Kind::InsideApp, Kind::Shared] {
         let n = conflicts.iter().filter(|c| c.kind == k).count();
@@ -83,13 +122,13 @@ mod tests {
 
     #[test]
     fn header_includes_the_layout_name_and_input_source_id() {
-        let md = markdown_with_layout(&[], &[], "German", Some("com.apple.keylayout.German"));
+        let md = markdown_with_layout(&[], true, "German", Some("com.apple.keylayout.German"));
         assert!(md.starts_with("# Keyclash: keyboard shortcut clashes\n\nKeyboard layout: German (com.apple.keylayout.German)\n\n"));
     }
 
     #[test]
     fn header_uses_the_layout_name_when_the_id_is_unavailable() {
-        let md = markdown_with_layout(&[], &[], "German", None);
+        let md = markdown_with_layout(&[], false, "German", None);
         assert!(md.starts_with("# Keyclash: keyboard shortcut clashes\n\nKeyboard layout: German\n\n"));
     }
 
@@ -100,10 +139,39 @@ mod tests {
             Shortcut::new("Rectangle", "Center Third", t.clone(), Scope::Global, Origin::BuiltInDefault).bundle(Some("com.knollsoft.Rectangle")),
             Shortcut::new("OmniWM", "Expand", t.clone(), Scope::Global, Origin::ConfigFile).bundle(Some("com.barut.OmniWM")).detail("/Users/me/.config/omniwm/settings.toml · expand = \"Control+Option+F\""),
         ];
-        let md = markdown(&list, &crate::conflicts::find(&list));
+        let md = markdown(&list, false);
         assert!(md.contains("## Clash (1)"));
         assert!(md.contains("### ⌃⌥F"));
         assert!(md.contains("| OmniWM | Expand | System-wide | Config file | Change the keys in /Users/me/.config/omniwm/settings.toml."));
         assert!(md.contains("Free with the same modifier keys: ⌃⌥"));
+    }
+
+    #[test]
+    fn custom_only_filters_plain_text_dump_and_markdown() {
+        let keys = Trigger::combo(CTRL | OPT, "F");
+        let scan = ScanResult {
+            shortcuts: vec![
+                Shortcut::new("Rectangle", "Default action", keys.clone(), Scope::Global, Origin::BuiltInDefault),
+                Shortcut::new("OmniWM", "Configured action", keys.clone(), Scope::Global, Origin::ConfigFile),
+                Shortcut::new("Karabiner", "Remapped action", keys, Scope::Global, Origin::KeyRemap),
+            ],
+            ..Default::default()
+        };
+        for default in [text(&scan, false, false), text(&scan, true, false), markdown(&scan.shortcuts, false)] {
+            assert!(default.contains("Default action"));
+            assert!(default.contains("Configured action"));
+        }
+        let custom_text = text(&scan, false, true);
+        let custom_dump = text(&scan, true, true);
+        let custom_markdown = markdown(&scan.shortcuts, true);
+        for custom in [&custom_text, &custom_dump, &custom_markdown] {
+            assert!(!custom.contains("Default action"));
+            assert!(custom.contains("Configured action"));
+            assert!(custom.contains("Remapped action"));
+        }
+        assert!(custom_text.contains("2 custom shortcuts, 1 groups"));
+        assert_eq!(custom_dump.lines().count(), 2);
+        assert!(custom_dump.contains("\tOmniWM\tConfigured action\tGlobal\tConfigFile\t"));
+        assert!(custom_markdown.contains("2 custom shortcuts from 2 apps and tools"));
     }
 }
