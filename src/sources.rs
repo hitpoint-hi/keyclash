@@ -450,11 +450,19 @@ fn services_shortcuts_at(apps: &[AppInfo], path: &Path) -> (Vec<Shortcut>, Sourc
 }
 
 fn service_shortcut(apps: &[AppInfo], name: &str, entry: &plist::Dictionary) -> Option<Shortcut> {
-    let services = entry.get("enabled_services_menu");
-    let context = entry.get("enabled_context_menu");
-    // A saved key can have no menu overrides. If overrides exist, require one enabled menu.
+    let modes = entry.get("presentation_modes").and_then(plist::Value::as_dictionary);
+    let services = modes.and_then(|m| m.get("ServicesMenu")).or_else(|| entry.get("enabled_services_menu"));
+    let context = modes.and_then(|m| m.get("ContextMenu")).or_else(|| entry.get("enabled_context_menu"));
+    let flag_is_on = |flag: &plist::Value| match flag {
+        plist::Value::Boolean(on) => *on,
+        plist::Value::Integer(value) => {
+            value.as_signed().is_some_and(|n| n != 0) || value.as_unsigned().is_some_and(|n| n != 0)
+        }
+        _ => false,
+    };
+    // With one explicit off flag and no flag for the other menu, skip the shortcut.
     let enabled = (services.is_none() && context.is_none())
-        || [services, context].into_iter().flatten().any(|v| v.as_boolean() == Some(true));
+        || [services, context].into_iter().flatten().any(flag_is_on);
     if !enabled {
         return None;
     }
@@ -474,7 +482,7 @@ fn service_shortcut(apps: &[AppInfo], name: &str, entry: &plist::Dictionary) -> 
     }
     let provider = provider.trim();
     let bundle = (provider.contains('.') && provider.split('.').all(|part| {
-        !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     })).then_some(provider);
     let app = bundle.map(|id| app_name_for(apps, id)).unwrap_or_else(|| "macOS Services".into());
     Some(Shortcut::new(&app, action, trigger, Scope::Global, Origin::SystemSettings)
@@ -698,7 +706,7 @@ pub fn settings_shortcuts(apps: &[AppInfo]) -> (Vec<Shortcut>, SourceNote) {
         .map(|rd| {
             rd.flatten()
                 .filter(|e| e.path().extension().is_some_and(|x| x == "plist"))
-                .filter(|e| e.file_name() != "com.apple.symbolichotkeys.plist")
+                .filter(|e| !matches!(e.file_name().to_str(), Some("com.apple.symbolichotkeys.plist" | "pbs.plist")))
                 // Huge files are caches, not settings with hotkeys.
                 .filter(|e| e.metadata().map(|m| m.len() <= 1_500_000).unwrap_or(false))
                 .map(|e| e.path())
@@ -1962,11 +1970,24 @@ mod tests {
 
     #[test]
     fn services_reader_reports_enabled_shortcuts_and_their_providers() {
-        let apps = [AppInfo { name: "Terminal Display Name".into(), bundle: Some("com.apple.Terminal".into()), ..Default::default() }];
+        let apps = [
+            AppInfo { name: "Terminal Display Name".into(), bundle: Some("com.apple.Terminal".into()), ..Default::default() },
+            AppInfo { name: "Tools Extension".into(), bundle: Some("com.example.Tools_Ext".into()), ..Default::default() },
+        ];
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pbs-services.plist");
         let (shortcuts, note) = services_shortcuts_at(&apps, &fixture);
         assert!(note.ok);
-        assert_eq!(note.count, 4);
+        let mut actions: Vec<_> = shortcuts.iter().map(|s| s.action.as_str()).collect();
+        actions.sort_unstable();
+        assert_eq!(actions, [
+            "Convert - Sample Quick Action",
+            "Enabled Presentation Mode",
+            "Legacy Integer Fallback",
+            "Search man Page Index in Terminal",
+            "Services Only",
+            "Unsigned Presentation Flag",
+            "Use Default Visibility",
+        ]);
         assert_eq!(shortcuts.len(), note.count);
         assert!(note.status.contains("NSServicesStatus"));
         assert!(shortcuts.iter().all(|s| s.enabled && s.scope == Scope::Global
@@ -1988,6 +2009,14 @@ mod tests {
         assert_eq!(context_only.bundle, None);
         assert_eq!(context_only.trigger, Trigger::combo(CMD | OPT | CTRL, "Q"));
         assert_eq!(find("Use Default Visibility").trigger, Trigger::combo(CMD | SHIFT, "B"));
+
+        let modern = find("Enabled Presentation Mode");
+        assert_eq!(modern.app, "Tools Extension");
+        assert_eq!(modern.bundle.as_deref(), Some("com.example.Tools_Ext"));
+
+        let workflow = find("Unsigned Presentation Flag");
+        assert_eq!(workflow.app, "macOS Services");
+        assert_eq!(workflow.bundle, None);
     }
 
     #[test]

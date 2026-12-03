@@ -160,12 +160,12 @@ fn mode_name(s: &Shortcut) -> String {
 }
 
 /// System-wide hotkeys of other tools that work while this app is in front ("Also active here").
-/// Tools that are not open are left out. macOS keys that the app's own menus repeat are left out.
+/// Omit idle shortcuts and macOS keys that the app's own menus repeat.
 pub fn also_active(all: &[Shortcut], bundle: &str, not_running: &HashSet<String>) -> Vec<Shortcut> {
     let mut out: Vec<Shortcut> = all
         .iter()
         .filter(|s| s.enabled && s.scope == Scope::Global && s.bundle.as_deref() != Some(bundle))
-        .filter(|s| s.origin == Origin::SystemSettings || !s.bundle.as_ref().is_some_and(|b| not_running.contains(b)))
+        .filter(|s| !crate::conflicts::idle_tool(s, not_running))
         .filter(|s| !(s.bundle.as_deref() == Some(crate::sources::MACOS) && crate::conflicts::mirrored_by_menus(&s.trigger)))
         .cloned()
         .collect();
@@ -1450,6 +1450,15 @@ mod tests {
         let extra = also_active(&[service], "com.example.Editor", &HashSet::from([bundle.to_string()]));
         assert_eq!(extra.len(), 1);
         assert_eq!(extra[0].action, "Convert");
+    }
+
+    #[test]
+    fn remaps_remain_active_in_peek_when_the_provider_is_closed() {
+        let bundle = "org.pqrs.Karabiner-Elements.Settings";
+        let remap = Shortcut::new("Karabiner-Elements", "Remap key", Trigger::combo(OPT, "R"), Scope::Global, Origin::KeyRemap)
+            .bundle(Some(bundle));
+        let extra = also_active(&[remap], "com.example.Editor", &HashSet::from([bundle.to_string()]));
+        assert_eq!(extra.len(), 1);
     }
 
     #[test]

@@ -86,6 +86,84 @@
             <key>enabled_services_menu</key>
             <string>invalid</string>
         </dict>
+        <key>com.example.ServiceProvider - Disabled Presentation Modes - disabledPresentation</key>
+        <dict>
+            <key>key_equivalent</key>
+            <string>@j</string>
+            <key>presentation_modes</key>
+            <dict>
+                <key>ServicesMenu</key>
+                <false/>
+                <key>ContextMenu</key>
+                <false/>
+            </dict>
+        </dict>
+        <key>com.example.ServiceProvider - Stale Legacy Flag - staleLegacy</key>
+        <dict>
+            <key>key_equivalent</key>
+            <string>@l</string>
+            <key>enabled_services_menu</key>
+            <true/>
+            <key>presentation_modes</key>
+            <dict>
+                <key>ServicesMenu</key>
+                <false/>
+            </dict>
+        </dict>
+        <key>com.example.Tools_Ext - Enabled Presentation Mode - enabledPresentation</key>
+        <dict>
+            <key>key_equivalent</key>
+            <string>@m</string>
+            <key>enabled_context_menu</key>
+            <false/>
+            <key>presentation_modes</key>
+            <dict>
+                <key>ContextMenu</key>
+                <true/>
+            </dict>
+        </dict>
+        <key>com.example.ServiceProvider - Legacy Integer Fallback - legacyFallback</key>
+        <dict>
+            <key>key_equivalent</key>
+            <string>@n</string>
+            <key>enabled_context_menu</key>
+            <integer>1</integer>
+            <key>presentation_modes</key>
+            <dict>
+                <key>ServicesMenu</key>
+                <false/>
+            </dict>
+        </dict>
+        <key>com.example.ServiceProvider - Integer Zero Flag - integerZero</key>
+        <dict>
+            <key>key_equivalent</key>
+            <string>@o</string>
+            <key>presentation_modes</key>
+            <dict>
+                <key>ServicesMenu</key>
+                <integer>0</integer>
+            </dict>
+        </dict>
+        <key>com.example.ServiceProvider - Invalid Presentation Flag - invalidPresentationFlag</key>
+        <dict>
+            <key>key_equivalent</key>
+            <string>@p</string>
+            <key>presentation_modes</key>
+            <dict>
+                <key>ContextMenu</key>
+                <string>invalid</string>
+            </dict>
+        </dict>
+        <key>/Example/Library/Services/Sample.workflow - Unsigned Presentation Flag - runWorkflowAsService</key>
+        <dict>
+            <key>key_equivalent</key>
+            <string>@r</string>
+            <key>presentation_modes</key>
+            <dict>
+                <key>ServicesMenu</key>
+                <integer>18446744073709551615</integer>
+            </dict>
+        </dict>
         <key>com.example.ServiceProvider - Invalid Entry - invalidEntry</key>
         <string>@h</string>
         <key>Invalid Composite Key</key>
