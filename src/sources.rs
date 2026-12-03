@@ -378,7 +378,7 @@ fn system_shortcuts_from(defs: &HashMap<i64, SystemDef>, user_map: &plist::Dicti
         // disabled shortcut still counts as an override when it uses default keys.
         let custom = user_setting.is_some() && !def.is_some_and(|d| {
             d.default_on && d.key != NO_KEY
-                && system_trigger(d.key, d.mods, d.char_key, true).as_ref() == Some(&trigger)
+                && system_trigger(d.key, d.mods, d.char_key, from_table.is_some()).as_ref() == Some(&trigger)
         });
         let name = system_name(id, def.map(|d| d.name.as_str()).unwrap_or(""));
         out.push(
@@ -2312,6 +2312,38 @@ mod tests {
             ("Changed keys", true, false),
             ("macOS shortcut #1005", true, false),
         ]);
+    }
+
+    #[test]
+    fn stored_window_tiling_binding_is_custom_only_when_changed() {
+        let left_arrow = 123;
+        let right_arrow = 124;
+        let mods = NS_FN | NS_CONTROL;
+        let defs = HashMap::from([(
+            240,
+            SystemDef {
+                name: "Tile Left Half".into(),
+                group: "Windows".into(),
+                key: left_arrow,
+                mods,
+                char_key: None,
+                default_on: true,
+            },
+        )]);
+
+        for (key, custom) in [(left_arrow, false), (right_arrow, true)] {
+            let parameters = [NO_KEY, key, mods].into_iter().map(|i| plist::Value::Integer(i.into())).collect();
+            let prefs = dict(vec![("240", plist::Value::Dictionary(dict(vec![
+                ("enabled", plist::Value::Boolean(true)),
+                ("value", plist::Value::Dictionary(dict(vec![
+                    ("type", plist::Value::String("standard".into())),
+                    ("parameters", plist::Value::Array(parameters)),
+                ]))),
+            ])))]);
+            let rows = system_shortcuts_from(&defs, &prefs);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].is_custom(), custom, "stored arrow key code {key}");
+        }
     }
 
     #[test]
