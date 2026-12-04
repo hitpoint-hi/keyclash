@@ -11,18 +11,18 @@
     <meta property="og:title" content="Find macOS Keyboard Shortcut Conflicts" />
     <meta property="og:description" content="Find which app uses a keyboard shortcut on your Mac. Check macOS settings, Services, and hotkey tools, then use Keyclash to find free keys." />
     <meta property="og:url" content="https://keyclash.app/guides/find-macos-shortcut-conflicts/" />
-    <meta property="og:image" content="https://keyclash.app/share.jpg?v=0.1.4" />
+    <meta property="og:image" content="https://keyclash.app/share.jpg?v=0.1.5" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
     <meta property="og:image:alt" content="Keyclash for Mac social preview" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="Find macOS Keyboard Shortcut Conflicts" />
     <meta name="twitter:description" content="Find which app uses a keyboard shortcut on your Mac. Check macOS settings, Services, and hotkey tools, then use Keyclash to find free keys." />
-    <meta name="twitter:image" content="https://keyclash.app/share.jpg?v=0.1.4" />
+    <meta name="twitter:image" content="https://keyclash.app/share.jpg?v=0.1.5" />
     <meta name="twitter:image:alt" content="Keyclash for Mac social preview" />
     <link rel="icon" href="/logo-192.png" type="image/png" />
-    <link rel="stylesheet" href="/homepage.css?v=20261204" />
-    <link rel="stylesheet" href="../guides.css?v=20261204" />
+    <link rel="stylesheet" href="/homepage.css?v=0.1.5" />
+    <link rel="stylesheet" href="/guides/guides.css?v=0.1.5" />
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
@@ -33,7 +33,7 @@
             "headline": "Find what uses a Mac shortcut",
             "description": "Find which app uses a keyboard shortcut on your Mac. Check macOS settings, Services, and hotkey tools, then use Keyclash to find free keys.",
             "mainEntityOfPage": "https://keyclash.app/guides/find-macos-shortcut-conflicts/",
-            "image": "https://keyclash.app/share.jpg?v=0.1.4",
+            "image": "https://keyclash.app/share.jpg?v=0.1.5",
             "datePublished": "2026-12-04",
             "dateModified": "2026-12-04",
             "author": {
@@ -74,29 +74,29 @@
       <article>
         <h1>Find what uses a Mac shortcut</h1>
         <p class="guide-lead">If a shortcut stopped working, try it in two apps. A different result in each app points to a menu shortcut or a context-specific binding. The same unexpected action in both apps points to a system setting or a global hotkey.</p>
-      <h2>Check the shortcut in macOS</h2>
-      <ol>
-        <li>Open <strong>System Settings → Keyboard → Keyboard Shortcuts</strong>. On older macOS versions, open <strong>System Preferences → Keyboard → Shortcuts</strong>.</li>
-        <li>Check <strong>Spotlight</strong>, <strong>Input Sources</strong>, and <strong>App Shortcuts</strong>. Compare the exact modifiers. For example, <kbd>Option-Command-Space</kbd> can open a Finder search.</li>
-        <li>Check <strong>Services</strong> if the shortcut behaves differently when you select text or a file. The <a href="/guides/macos-services-pbs-plist-shortcuts/">Services guide</a> shows where to change it.</li>
-      </ol>
-      <h2>Look up the keys in Keyclash</h2>
-      <ol>
-        <li>Open <strong>Look up keys</strong>. Type or record the combination. Compare each result’s scope and source.</li>
-        <li>Open <strong>Conflicts</strong>. A system-wide binding can block an app menu shortcut. Two app menu commands can both use <kbd>Command-C</kbd> because each applies in its own app.</li>
-        <li>Use <strong>Keyboard map</strong> to pick another key with the same modifiers. Retest it in the affected app. The map can mark keys as free based on readable sources.</li>
-      </ol>
-      <p>
-        Check <strong>Where we looked</strong> if a result is missing. Open the affected app and scan again with Accessibility enabled if you need its live menus.
-        Check the tool’s own settings when its exact binding is unavailable. For example, compare the configured <kbd>Globe-Control</kbd> dictation gesture in the ChatGPT desktop app with other bindings that use Globe or Control.
-      </p>
-      <h2>List only custom bindings</h2>
-      <p>
-        On main for the planned v0.1.5 release, enable <strong>Custom only</strong> in Look up keys, All shortcuts, or By app.
-        From a checkout of main, run this command to limit the JSON inventory and conflict list to custom bindings.
-      </p>
-      <pre><code>cargo run -- --report --json --custom-only</code></pre>
-      <p>The report still checks all scanned bindings when it suggests free keys. It also includes the active keyboard layout and its input source ID when available.</p>
+        <h2>Check the shortcut in macOS</h2>
+        <ol>
+          <li>Open <strong>System Settings → Keyboard → Keyboard Shortcuts</strong>. On older macOS versions, open <strong>System Preferences → Keyboard → Shortcuts</strong>.</li>
+          <li>Check <strong>Spotlight</strong>, <strong>Input Sources</strong>, and <strong>App Shortcuts</strong>. Compare the exact modifiers. For example, <kbd>Option-Command-Space</kbd> can open a Finder search.</li>
+          <li>Check <strong>Services</strong> if the shortcut behaves differently when you select text or a file. The <a href="/guides/macos-services-pbs-plist-shortcuts/">Services guide</a> shows where to change it.</li>
+        </ol>
+        <h2>Look up the keys in Keyclash</h2>
+        <ol>
+          <li>Open <strong>Look up keys</strong>. Type or record the combination. Compare each result’s scope and source.</li>
+          <li>Open <strong>Conflicts</strong>. A system-wide binding can block an app menu shortcut. Two app menu commands can both use <kbd>Command-C</kbd> because each applies in its own app.</li>
+          <li>Use <strong>Keyboard map</strong> to pick another key with the same modifiers. Retest it in the affected app. The map can mark keys as free based on readable sources.</li>
+        </ol>
+        <p>
+          Check <strong>Where we looked</strong> if a result is missing. Open the affected app and scan again with Accessibility enabled if you need its live menus.
+          Check the tool’s own settings when its exact binding is unavailable. For example, compare the configured <kbd>Globe-Control</kbd> dictation gesture in the ChatGPT desktop app with other bindings that use Globe or Control.
+        </p>
+        <h2>List only custom bindings</h2>
+        <p>
+          In Keyclash v0.1.5, enable <strong>Custom only</strong> in Look up keys, All shortcuts, or By app.
+          Run this command from the source checkout to limit the JSON inventory and conflict list to custom bindings.
+        </p>
+        <pre><code>cargo run -- --report --json --custom-only</code></pre>
+        <p>The report still checks all scanned bindings when it suggests free keys. It also includes the active keyboard layout and its input source ID when available.</p>
       </article>
       <section class="guide-cta" aria-labelledby="download">
         <h2 id="download">Get Keyclash</h2>

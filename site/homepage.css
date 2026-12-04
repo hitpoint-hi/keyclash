@@ -622,7 +622,7 @@ p.aside {
   background: #2368d8;
   border-radius: 4px;
 }
-kbd {
+.peek-window kbd {
   display: inline-block;
   min-width: 24px;
   text-align: center;
