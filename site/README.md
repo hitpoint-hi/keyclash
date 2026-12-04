@@ -20,6 +20,19 @@ Open http://127.0.0.1:8000. The site has no build step. The page loads its fonts
 - `media/` contains the keycap artwork, videos, and video posters.
 - `fonts/` contains the local fonts and their SIL Open Font Licenses.
 - `share.jpg` supplies the social link preview.
+- `robots.txt` allows crawlers and points to `sitemap.xml`, which lists the canonical URLs and last update dates.
+- `guides/` contains the troubleshooting guides and their shared stylesheet.
+
+## Check the site
+
+Run both checks from the repository root.
+
+```sh
+python3 scripts/check-site-seo.py
+python3 -m unittest scripts/test_check_site_seo.py
+```
+
+The checker reads the crawl files, page metadata, structured data, and local links and assets. The unit tests check the site and exercise fixtures with invalid metadata and asset URLs.
 
 ## Publish
 

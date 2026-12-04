@@ -11,18 +11,18 @@
     <meta property="og:title" content="Fix Raycast Hotkey Conflicts on macOS" />
     <meta property="og:description" content="Find what blocks a Raycast hotkey. Check Spotlight, Input Sources, Services, and window manager settings, then test the exact keys again." />
     <meta property="og:url" content="https://keyclash.app/guides/raycast-hotkey-conflict/" />
-    <meta property="og:image" content="https://keyclash.app/share.jpg?v=0.1.4" />
+    <meta property="og:image" content="https://keyclash.app/share.jpg?v=0.1.5" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
     <meta property="og:image:alt" content="Keyclash for Mac social preview" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="Fix Raycast Hotkey Conflicts on macOS" />
     <meta name="twitter:description" content="Find what blocks a Raycast hotkey. Check Spotlight, Input Sources, Services, and window manager settings, then test the exact keys again." />
-    <meta name="twitter:image" content="https://keyclash.app/share.jpg?v=0.1.4" />
+    <meta name="twitter:image" content="https://keyclash.app/share.jpg?v=0.1.5" />
     <meta name="twitter:image:alt" content="Keyclash for Mac social preview" />
     <link rel="icon" href="/logo-192.png" type="image/png" />
-    <link rel="stylesheet" href="/homepage.css?v=20261204" />
-    <link rel="stylesheet" href="../guides.css?v=20261204" />
+    <link rel="stylesheet" href="/homepage.css?v=0.1.5" />
+    <link rel="stylesheet" href="/guides/guides.css?v=0.1.5" />
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
@@ -33,7 +33,7 @@
             "headline": "Fix a Raycast hotkey conflict",
             "description": "Find what blocks a Raycast hotkey. Check Spotlight, Input Sources, Services, and window manager settings, then test the exact keys again.",
             "mainEntityOfPage": "https://keyclash.app/guides/raycast-hotkey-conflict/",
-            "image": "https://keyclash.app/share.jpg?v=0.1.4",
+            "image": "https://keyclash.app/share.jpg?v=0.1.5",
             "datePublished": "2026-12-04",
             "dateModified": "2026-12-04",
             "author": {
@@ -74,32 +74,32 @@
       <article>
         <h1>Fix a Raycast hotkey conflict</h1>
         <p class="guide-lead">If Raycast ignores a hotkey or another app opens, check which action you assigned in Raycast first. The launcher hotkey and a command hotkey have separate settings.</p>
-      <h2>Check the exact assignment in Raycast</h2>
-      <ol>
-        <li>Open <strong>Raycast Settings → General</strong> for the launcher hotkey. For a command, check the hotkey beside that command in <strong>Settings → Extensions</strong>.</li>
-        <li>In <strong>System Settings → Keyboard → Keyboard Shortcuts</strong>, check <strong>Spotlight</strong> for <kbd>Command-Space</kbd> and <strong>Input Sources</strong> for <kbd>Control-Space</kbd>.</li>
-        <li>If Spotlight uses the combination you want, change the Spotlight shortcut or pick another key in Raycast. Test it from Finder and from the app where it failed.</li>
-      </ol>
-      <p><a href="https://manual.raycast.com/settings">Raycast’s settings guide</a></p>
-      <h2>Check Services and tools that remap keys</h2>
-      <p>
-        For a Hyper shortcut, check the full combination your remapper sends. Hyper often means Control, Option, Shift, and Command together.
-        Check <strong>Services</strong> for the same combination, especially if it fails only with a text selection.
-        The <a href="/guides/macos-services-pbs-plist-shortcuts/">macOS Services guide</a> shows where to check.
-      </p>
-      <p>
-        Look in the settings for AeroSpace, skhd, Karabiner-Elements, and Rectangle if you use them.
-        Quit one suspected tool, test the Raycast hotkey, then start the tool again. Repeat for the next candidate if needed.
-      </p>
-      <h2>Use Keyclash to look for other owners</h2>
-      <p>
-        Enter the Raycast combination in <strong>Look up keys</strong>. Keyclash can show matching system or app assignments from sources it reads.
-        Its keyboard map can suggest other combinations to test.
-      </p>
-      <p>
-        Keyclash has no parser for Raycast’s internal hotkey data. Check Raycast Settings for Raycast’s own assignments.
-        <a href="https://github.com/hitpoint-hi/keyclash/issues/13">Issue #13</a> tracks read-only parsers for Raycast, BetterTouchTool, and Keyboard Maestro.
-      </p>
+        <h2>Check the exact assignment in Raycast</h2>
+        <ol>
+          <li>Open <strong>Raycast Settings → General</strong> for the launcher hotkey. For a command, check the hotkey beside that command in <strong>Settings → Extensions</strong>.</li>
+          <li>In <strong>System Settings → Keyboard → Keyboard Shortcuts</strong>, check <strong>Spotlight</strong> for <kbd>Command-Space</kbd> and <strong>Input Sources</strong> for <kbd>Control-Space</kbd>.</li>
+          <li>If Spotlight uses the combination you want, change the Spotlight shortcut or pick another key in Raycast. Test it from Finder and from the app where it failed.</li>
+        </ol>
+        <p><a href="https://manual.raycast.com/settings">Raycast’s settings guide</a></p>
+        <h2>Check Services and tools that remap keys</h2>
+        <p>
+          For a Hyper shortcut, check the full combination your remapper sends. Hyper often means Control, Option, Shift, and Command together.
+          Check <strong>Services</strong> for the same combination, especially if it fails only with a text selection.
+          The <a href="/guides/macos-services-pbs-plist-shortcuts/">macOS Services guide</a> shows where to check.
+        </p>
+        <p>
+          Look in the settings for AeroSpace, skhd, Karabiner-Elements, and Rectangle if you use them.
+          Quit one suspected tool, test the Raycast hotkey, then start the tool again. Repeat for the next candidate if needed.
+        </p>
+        <h2>Use Keyclash to look for other owners</h2>
+        <p>
+          Enter the Raycast combination in <strong>Look up keys</strong>. Keyclash can show matching system or app assignments from sources it reads.
+          Its keyboard map can suggest other combinations to test.
+        </p>
+        <p>
+          Keyclash has no parser for Raycast’s internal hotkey data. Check Raycast Settings for Raycast’s own assignments.
+          <a href="https://github.com/hitpoint-hi/keyclash/issues/13">Issue #13</a> tracks read-only parsers for Raycast, BetterTouchTool, and Keyboard Maestro.
+        </p>
       </article>
       <section class="guide-cta" aria-labelledby="download">
         <h2 id="download">Get Keyclash</h2>

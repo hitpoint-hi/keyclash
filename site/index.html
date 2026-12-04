@@ -11,26 +11,26 @@
     <meta property="og:url" content="https://keyclash.app/" />
     <meta property="og:title" content="Keyclash | macOS Keyboard Shortcut Conflict Finder" />
     <meta property="og:description" content="Find which Mac apps use a shortcut, spot system-wide conflicts, and see free keys. Keyclash is free and open source for macOS." />
-    <meta property="og:image" content="https://keyclash.app/share.jpg?v=0.1.4" />
+    <meta property="og:image" content="https://keyclash.app/share.jpg?v=0.1.5" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
     <meta property="og:image:alt" content="Keyclash for Mac social preview" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="Keyclash | macOS Keyboard Shortcut Conflict Finder" />
     <meta name="twitter:description" content="Find which Mac apps use a shortcut, spot system-wide conflicts, and see free keys. Keyclash is free and open source for macOS." />
-    <meta name="twitter:image" content="https://keyclash.app/share.jpg?v=0.1.4" />
+    <meta name="twitter:image" content="https://keyclash.app/share.jpg?v=0.1.5" />
     <meta name="twitter:image:alt" content="Keyclash for Mac social preview" />
     <link rel="icon" href="logo-192.png" type="image/png" />
     <link rel="apple-touch-icon" href="icon-512.png" />
     <meta name="theme-color" content="#f4f6fa" />
-    <link rel="stylesheet" href="homepage.css?v=20261204" />
+    <link rel="stylesheet" href="homepage.css?v=0.1.5" />
     <link rel="preload" href="fonts/schibsted-grotesk.woff2" as="font" type="font/woff2" crossorigin />
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
         "@graph": [
           {
-            "@type": "SoftwareApplication",
+            "@type": ["SoftwareApplication", "SoftwareSourceCode"],
             "@id": "https://keyclash.app/#software",
             "name": "Keyclash",
             "alternateName": "Keyclash for macOS",
@@ -38,8 +38,8 @@
             "description": "Find which Mac apps use a shortcut, spot system-wide conflicts, and see free keys. Keyclash is free and open source for macOS.",
             "applicationCategory": "UtilitiesApplication",
             "operatingSystem": "macOS 11 or later",
-            "softwareVersion": "0.1.4",
-            "image": "https://keyclash.app/share.jpg?v=0.1.4",
+            "softwareVersion": "0.1.5",
+            "image": "https://keyclash.app/share.jpg?v=0.1.5",
             "license": "https://github.com/hitpoint-hi/keyclash/blob/main/LICENSE",
             "codeRepository": "https://github.com/hitpoint-hi/keyclash",
             "downloadUrl": "https://github.com/hitpoint-hi/keyclash/releases/latest/download/Keyclash.zip",
@@ -138,7 +138,7 @@
             >
           </div>
           <p class="release">
-            <span class="dot"></span>v0.1.4 <span>·</span> macOS 11+ <span>·</span> Free &amp; open source
+            <span class="dot"></span>v0.1.5 <span>·</span> macOS 11+ <span>·</span> Free &amp; open source
           </p>
           <a class="product-hunt-link" href="https://www.producthunt.com/products/keyclash-2">Featured on Product Hunt ↗</a>
         </div>
@@ -175,7 +175,7 @@
         <div>VS Code, Cursor, and Windsurf</div>
         <div>Keyclash Peek</div>
         <p class="sources-next">
-          On main for the next release: <a href="/guides/macos-services-pbs-plist-shortcuts/">macOS Services and Quick Actions (pbs.plist)</a>.
+          Keyclash v0.1.5 scans <a href="/guides/macos-services-pbs-plist-shortcuts/">macOS Services and Quick Actions (pbs.plist)</a>.
         </p>
       </div>
       <section class="launch wrap section" id="launch" aria-labelledby="launch-h">
@@ -312,7 +312,7 @@
           <dd>Turn on optional daily counts to see which combinations you press in each app.</dd>
           <dt>Audit custom shortcuts and keyboard layouts</dt>
           <dd>
-            On main for the next release, use Custom only or <code>--custom-only</code> to see user bindings.
+            Use Custom only or <code>--custom-only</code> to see user bindings.
             Reports include the active keyboard layout and its input source ID when available.
           </dd>
           <dt>Review remaps with an agent</dt>

@@ -14,6 +14,13 @@ from xml.etree import ElementTree
 SITE = Path(__file__).resolve().parents[1] / "site"
 ORIGIN = "https://keyclash.app"
 HOST = urlsplit(ORIGIN).hostname
+HTTPS_AUTHORITIES = {HOST, f"{HOST}:443"}
+IMAGE_ATTRIBUTES = {
+    "image": {"href", "xlink:href"},
+    "img": {"src", "srcset"},
+    "source": {"srcset"},
+    "video": {"poster"},
+}
 SITEMAP_NS = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
 SOCIAL_TAGS = (
     "og:type", "og:site_name", "og:title", "og:description", "og:url",
@@ -23,6 +30,16 @@ SOCIAL_TAGS = (
 )
 CSS_URL = re.compile(r"""url\(\s*(?:"([^"]*)"|'([^']*)'|([^\s)]+))\s*\)""", re.I)
 CSS_IMPORT = re.compile(r"""@import\s+["']([^"']+)["']""", re.I)
+
+
+def srcset_urls(value):
+    # Split off descriptors after the URL so commas inside a data URL stay intact.
+    while value := value.lstrip(", \t\n\f\r"):
+        url = re.match(r"[^ \t\n\f\r]+", value)[0]
+        yield url.rstrip(",")
+        value = value[len(url):]
+        if not url.endswith(","):
+            _, _, value = value.partition(",")
 
 
 class Page(HTMLParser):
@@ -57,7 +74,8 @@ class Page(HTMLParser):
                     self.errors.append(f"duplicate meta tag {key}")
                 self.meta[key] = attrs.get("content", "").strip()
 
-        if tag == "link" and "canonical" in attrs.get("rel", "").lower().split():
+        rel = set(attrs.get("rel", "").lower().split())
+        if tag == "link" and "canonical" in rel:
             if not self.in_head:
                 self.errors.append("canonical link must be in the head")
             self.canonical.append(attrs.get("href"))
@@ -65,6 +83,15 @@ class Page(HTMLParser):
             self.anchors.add(attrs["id"])
         if tag == "a" and "name" in attrs:
             self.anchors.add(attrs["name"])
+
+        image_attributes = IMAGE_ATTRIBUTES.get(tag, set())
+        if tag == "link" and "stylesheet" not in rel:
+            if "preload" in rel and attrs.get("as", "").lower() == "image":
+                image_attributes = {"href", "imagesrcset"}
+            elif rel & {"icon", "apple-touch-icon", "apple-touch-icon-precomposed"}:
+                image_attributes = {"href"}
+        elif tag == "input" and attrs.get("type", "").lower() == "image":
+            image_attributes = {"src"}
 
         line, _ = self.getpos()
         for name, value in attrs.items():
@@ -74,17 +101,15 @@ class Page(HTMLParser):
                 name == "data" and tag == "object"
             ):
                 asset = name in {"src", "poster", "data"} or tag in {"link", "image", "use"}
-                self.references.append((line, value, asset))
+                kind = "asset" if asset else "link"
+                self.references.append((line, value, "image" if name in image_attributes else kind))
             if name in {"srcset", "imagesrcset"}:
-                for candidate in value.split(","):
-                    fields = candidate.split()
-                    if fields:
-                        self.references.append((line, fields[0], True))
+                kind = "image" if name in image_attributes else "asset"
+                for url in srcset_urls(value):
+                    self.references.append((line, url, kind))
 
         if tag == "script":
             self.script = ("src" in attrs, attrs.get("type", "").lower(), [])
-            if attrs.get("src", "").strip().lower().startswith("data:"):
-                self.errors.append(f"line {line}: embedded script URL")
             if "src" not in attrs and self.script[1] != "application/ld+json":
                 self.errors.append(f"line {line}: inline executable or unsupported script")
 
@@ -205,7 +230,7 @@ def check_page(path, page, titles):
         page.errors.append("expected a summary_large_image Twitter card")
     for name in ("og:image", "twitter:image"):
         if page.meta.get(name):
-            page.references.append(("metadata", page.meta[name], True))
+            page.references.append((name, page.meta[name], "social image"))
 
     types = set()
     for block in page.json_ld:
@@ -218,20 +243,27 @@ def check_page(path, page, titles):
         page.errors.append(f"missing JSON-LD types: {', '.join(sorted(required - types))}")
 
 
-def check_reference(value, asset, base, pages, stylesheets):
+def check_reference(value, kind, base, pages, stylesheets):
     if not value.strip():
         return "empty link or asset URL"
     try:
-        url = urlsplit(urljoin(base, value))
+        url = urlsplit(value if kind == "social image" else urljoin(base, value))
     except ValueError as error:
         return f"invalid URL {value!r}: {error}"
 
+    same_origin = url.scheme == "https" and url.netloc.lower() in HTTPS_AUTHORITIES
+    if kind == "social image" and not same_origin:
+        return f"expected an absolute HTTPS URL at {ORIGIN}: {value!r}"
     if url.scheme == "javascript":
         return f"executable URL {value!r}"
-    if asset and url.scheme == "data":
-        return None
-    if (url.scheme not in {"http", "https"} or url.hostname != HOST):
-        return f"external asset {value!r}" if asset else None
+    if url.scheme == "data":
+        if kind == "image" and url.path.lower().startswith("image/") and "," in url.path:
+            return None
+        return f"data URL requires an image attribute and an image MIME type: {value!r}"
+    if not same_origin:
+        if url.hostname == HOST:
+            return f"expected a URL at {ORIGIN}: {value!r}"
+        return f"external asset {value!r}" if kind != "link" else None
 
     target = local_file(url.path)
     if target is None:
@@ -254,8 +286,8 @@ def main():
     stylesheets = set()
     for path, page in pages.items():
         check_page(path, page, titles)
-        for line, value, asset in page.references:
-            error = check_reference(value, asset, canonical_url(path), pages, stylesheets)
+        for line, value, kind in page.references:
+            error = check_reference(value, kind, canonical_url(path), pages, stylesheets)
             if error:
                 page.errors.append(f"{line}: {error}")
         errors.extend(f"{path.relative_to(SITE)}: {error}" for error in page.errors)
@@ -268,7 +300,7 @@ def main():
         css = re.sub(r"/\*.*?\*/", "", path.read_text(encoding="utf-8"), flags=re.S)
         urls = [next(value for value in match.groups() if value is not None) for match in CSS_URL.finditer(css)]
         for value in (*urls, *CSS_IMPORT.findall(css)):
-            error = check_reference(value, True, f"{ORIGIN}/{relative}", pages, stylesheets)
+            error = check_reference(value, "asset", f"{ORIGIN}/{relative}", pages, stylesheets)
             if error:
                 errors.append(f"{relative}: {error}")
 

@@ -23,7 +23,7 @@ Keyclash is a free, MIT-licensed Mac utility for Apple Silicon and Intel. It is 
 
 ## Install
 
-The current release is **v0.1.4**. It runs on macOS 11 or later. The universal app supports Apple Silicon and Intel, is signed with an Apple Developer ID, and is notarized by Apple. Testing so far covers one Apple Silicon Mac on macOS 27.
+The current release is **v0.1.5**. It runs on macOS 11 or later. The universal app supports Apple Silicon and Intel, is signed with an Apple Developer ID, and is notarized by Apple. Testing so far covers one Apple Silicon Mac on macOS 27.
 
 **Homebrew**
 
@@ -65,13 +65,11 @@ If you upgrade from 0.1.0, macOS may ask for Accessibility permission again beca
 
 **Where we looked** shows the scan results for each source. A shortcut assignment can exist even when the app or action is inactive.
 
-### Available on main for the next release
+### New in v0.1.5
 
 - **Services and Quick Actions.** The scanner reads configured shortcuts in `NSServicesStatus` in `~/Library/Preferences/pbs.plist`. [Issue #10](https://github.com/hitpoint-hi/keyclash/issues/10)
 - **Custom only.** Filter Look up keys, All shortcuts, and By app to shortcuts from user settings and config files. Use `--custom-only` in CLI reports and Markdown exports. [Issue #12](https://github.com/hitpoint-hi/keyclash/issues/12)
 - **Keyboard layout in reports.** Reports include the active layout name and its input source ID when macOS provides it. [Issue #11](https://github.com/hitpoint-hi/keyclash/issues/11)
-
-These changes are on `main` for the planned v0.1.5 release. The v0.1.4 download predates them.
 
 ### Known gaps
 
@@ -84,7 +82,7 @@ Keyclash has no dedicated parsers for Raycast, BetterTouchTool, Keyboard Maestro
 | Main use | Scan for clashes and find free keys | Scan for clashes and test a live keypress | Browse shortcuts, with bookmarks | Show the active app’s shortcuts | Browse app, system, and macro shortcuts | Identify the app that received a keypress when detectable | View and edit macOS shortcuts |
 | Free-key keyboard map | Yes | No | No | No | No | No | No |
 | Active-app shortcut sheet | Double-Command Peek with search and Return to run | No | Double-Command and hold by default | Hold Command | Hold Command by default | No | No |
-| Services shortcuts | Configured shortcuts on `main` | Reads Services shortcuts | No documented Services scan | No | No documented Services scan | Live press only | View and edit in Services |
+| Services shortcuts | Reads configured Services shortcuts | Reads Services shortcuts | No documented Services scan | No | No documented Services scan | Live press only | View and edit in Services |
 | Examples of config sources | AeroSpace, OmniWM, skhd, Karabiner-Elements, Wispr Flow | Karabiner-Elements, skhd, Alfred, BetterTouchTool, Keyboard Maestro, Hammerspoon, Obsidian | skhd, custom lists | Active app menus | App menus and macro shortcuts | Live press only | macOS keyboard settings |
 | CLI and export | CLI reports, JSON and Markdown, table export to Markdown or CSV | Markdown report export | CLI options and Markdown export for app shortcuts | No | Custom shortcut sets | No | No |
 | Local MCP for supported remaps | Preview changes and undo them | No documented MCP | No documented MCP | No | No documented MCP | No | No |

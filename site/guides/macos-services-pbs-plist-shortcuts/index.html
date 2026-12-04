@@ -11,18 +11,18 @@
     <meta property="og:title" content="Fix macOS Services Shortcuts and Inspect pbs.plist" />
     <meta property="og:description" content="If Command-Shift-A opens Terminal, check macOS Services. Find the assigned shortcut in Keyboard settings or inspect NSServicesStatus in pbs.plist." />
     <meta property="og:url" content="https://keyclash.app/guides/macos-services-pbs-plist-shortcuts/" />
-    <meta property="og:image" content="https://keyclash.app/share.jpg?v=0.1.4" />
+    <meta property="og:image" content="https://keyclash.app/share.jpg?v=0.1.5" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
     <meta property="og:image:alt" content="Keyclash for Mac social preview" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="Fix macOS Services Shortcuts and Inspect pbs.plist" />
     <meta name="twitter:description" content="If Command-Shift-A opens Terminal, check macOS Services. Find the assigned shortcut in Keyboard settings or inspect NSServicesStatus in pbs.plist." />
-    <meta name="twitter:image" content="https://keyclash.app/share.jpg?v=0.1.4" />
+    <meta name="twitter:image" content="https://keyclash.app/share.jpg?v=0.1.5" />
     <meta name="twitter:image:alt" content="Keyclash for Mac social preview" />
     <link rel="icon" href="/logo-192.png" type="image/png" />
-    <link rel="stylesheet" href="/homepage.css?v=20261204" />
-    <link rel="stylesheet" href="../guides.css?v=20261204" />
+    <link rel="stylesheet" href="/homepage.css?v=0.1.5" />
+    <link rel="stylesheet" href="/guides/guides.css?v=0.1.5" />
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
@@ -33,7 +33,7 @@
             "headline": "Fix macOS Services shortcut conflicts",
             "description": "If Command-Shift-A opens Terminal, check macOS Services. Find the assigned shortcut in Keyboard settings or inspect NSServicesStatus in pbs.plist.",
             "mainEntityOfPage": "https://keyclash.app/guides/macos-services-pbs-plist-shortcuts/",
-            "image": "https://keyclash.app/share.jpg?v=0.1.4",
+            "image": "https://keyclash.app/share.jpg?v=0.1.5",
             "datePublished": "2026-12-04",
             "dateModified": "2026-12-04",
             "author": {
@@ -74,27 +74,27 @@
       <article>
         <h1>Fix macOS Services shortcut conflicts</h1>
         <p class="guide-lead">If Command-Shift-A opens Terminal when text is selected, check the Search man Page Index in Terminal service. The shortcut may only apply when an app offers that service for the current selection.</p>
-      <h2>Change the Services shortcut</h2>
-      <ol>
-        <li>Open <strong>System Settings → Keyboard → Keyboard Shortcuts → Services</strong>. On older macOS versions, use <strong>System Preferences → Keyboard → Shortcuts → Services</strong>.</li>
-        <li>Expand <strong>Text</strong> and look for <strong>Search man Page Index in Terminal</strong>. Check the key combination next to the service. Other services and Quick Actions can also have shortcuts.</li>
-        <li>Clear the checkbox to disable the service, or double-click its shortcut to assign a different combination. Test again in the same app with the same type of selection.</li>
-      </ol>
-      <p><a href="https://support.apple.com/en-us/guide/mac-help/mchlp1012/mac">Apple’s guide to using Services on Mac</a></p>
-      <h2>Read the saved settings in Terminal</h2>
-      <p>macOS stores per-user Services settings in <code>~/Library/Preferences/pbs.plist</code>. To read the <code>NSServicesStatus</code> dictionary, run:</p>
-      <pre><code>defaults read pbs NSServicesStatus</code></pre>
-      <p>
-        Search the output for the service name and its <code>key_equivalent</code>. For example, <code>@$a</code> means Command-Shift-A.
-        If the preference is absent, check the Services pane for defaults and other available actions.
-        Change assignments in System Settings.
-      </p>
-      <h2>Check the assignment in Keyclash</h2>
-      <p>
-        Services scanning is available on main for the planned v0.1.5 release. The v0.1.4 download predates it.
-        In a build from main, check <strong>Where we looked</strong> for macOS Services, then look up the combination.
-        A configured shortcut can appear in the scan even if the service is unavailable for your current selection.
-      </p>
+        <h2>Change the Services shortcut</h2>
+        <ol>
+          <li>Open <strong>System Settings → Keyboard → Keyboard Shortcuts → Services</strong>. On older macOS versions, use <strong>System Preferences → Keyboard → Shortcuts → Services</strong>.</li>
+          <li>Expand <strong>Text</strong> and look for <strong>Search man Page Index in Terminal</strong>. Check the key combination next to the service. Other services and Quick Actions can also have shortcuts.</li>
+          <li>Clear the checkbox to disable the service, or double-click its shortcut to assign a different combination. Test again in the same app with the same type of selection.</li>
+        </ol>
+        <p><a href="https://support.apple.com/en-us/guide/mac-help/mchlp1012/mac">Apple’s guide to using Services on Mac</a></p>
+        <h2>Read the saved settings in Terminal</h2>
+        <p>macOS stores per-user Services settings in <code>~/Library/Preferences/pbs.plist</code>. To read the <code>NSServicesStatus</code> dictionary, run:</p>
+        <pre><code>defaults read pbs NSServicesStatus</code></pre>
+        <p>
+          Search the output for the service name and its <code>key_equivalent</code>. For example, <code>@$a</code> means Command-Shift-A.
+          If the preference is absent, check the Services pane for defaults and other available actions.
+          Change assignments in System Settings.
+        </p>
+        <h2>Check the assignment in Keyclash</h2>
+        <p>
+          Keyclash v0.1.5 scans configured macOS Services shortcuts.
+          Check <strong>Where we looked</strong> for macOS Services. Use <strong>Look up keys</strong> to find the combination.
+          A configured shortcut can appear in the scan even if the service is unavailable for your current selection.
+        </p>
       </article>
       <section class="guide-cta" aria-labelledby="download">
         <h2 id="download">Get Keyclash</h2>
