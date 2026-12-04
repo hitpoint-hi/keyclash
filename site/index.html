@@ -3,34 +3,113 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <title>Keyclash: a keyboard shortcut map for the Mac</title>
-    <meta
-      name="description"
-      content="A free, open-source macOS app that lists every shortcut on your Mac, finds the ones that clash and shows the keys still free."
-    />
+    <title>Keyclash | macOS Keyboard Shortcut Conflict Finder</title>
+    <meta name="description" content="Find which Mac apps use a shortcut, spot system-wide conflicts, and see free keys. Keyclash is free and open source for macOS." />
+    <link rel="canonical" href="https://keyclash.app/" />
     <meta property="og:type" content="website" />
-    <meta property="og:title" content="Keyclash: a keyboard shortcut map for the Mac" />
-    <meta
-      property="og:description"
-      content="Every shortcut on your Mac in one map, with the clashes marked. Free and open source."
-    />
+    <meta property="og:site_name" content="Keyclash" />
+    <meta property="og:url" content="https://keyclash.app/" />
+    <meta property="og:title" content="Keyclash | macOS Keyboard Shortcut Conflict Finder" />
+    <meta property="og:description" content="Find which Mac apps use a shortcut, spot system-wide conflicts, and see free keys. Keyclash is free and open source for macOS." />
     <meta property="og:image" content="https://keyclash.app/share.jpg?v=0.1.4" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Keyclash for Mac social preview" />
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Keyclash | macOS Keyboard Shortcut Conflict Finder" />
+    <meta name="twitter:description" content="Find which Mac apps use a shortcut, spot system-wide conflicts, and see free keys. Keyclash is free and open source for macOS." />
     <meta name="twitter:image" content="https://keyclash.app/share.jpg?v=0.1.4" />
+    <meta name="twitter:image:alt" content="Keyclash for Mac social preview" />
     <link rel="icon" href="logo-192.png" type="image/png" />
     <link rel="apple-touch-icon" href="icon-512.png" />
     <meta name="theme-color" content="#f4f6fa" />
-    <link rel="canonical" href="https://keyclash.app/" />
-    <meta property="og:url" content="https://keyclash.app/" />
-    <link rel="stylesheet" href="homepage.css?v=0.1.4-tap" />
+    <link rel="stylesheet" href="homepage.css?v=20261204" />
     <link rel="preload" href="fonts/schibsted-grotesk.woff2" as="font" type="font/woff2" crossorigin />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "SoftwareApplication",
+            "@id": "https://keyclash.app/#software",
+            "name": "Keyclash",
+            "alternateName": "Keyclash for macOS",
+            "url": "https://keyclash.app/",
+            "description": "Find which Mac apps use a shortcut, spot system-wide conflicts, and see free keys. Keyclash is free and open source for macOS.",
+            "applicationCategory": "UtilitiesApplication",
+            "operatingSystem": "macOS 11 or later",
+            "softwareVersion": "0.1.4",
+            "image": "https://keyclash.app/share.jpg?v=0.1.4",
+            "license": "https://github.com/hitpoint-hi/keyclash/blob/main/LICENSE",
+            "codeRepository": "https://github.com/hitpoint-hi/keyclash",
+            "downloadUrl": "https://github.com/hitpoint-hi/keyclash/releases/latest/download/Keyclash.zip",
+            "installUrl": "https://keyclash.app/#setup",
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "USD"
+            },
+            "sameAs": [
+              "https://github.com/hitpoint-hi/keyclash",
+              "https://www.producthunt.com/products/keyclash-2"
+            ]
+          },
+          {
+            "@type": "FAQPage",
+            "@id": "https://keyclash.app/#faq",
+            "mainEntity": [
+              {
+                "@type": "Question",
+                "name": "How is Keyclash different from other Mac shortcut tools?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Keyclash scans shortcuts across apps and settings, shows free keys on a keyboard map, and opens a searchable list for the current app when you press Command twice. See the comparison with other shortcut tools."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Why does Keyclash ask for Accessibility and Full Disk Access?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Accessibility lets Keyclash read live menus, detect the Peek shortcut, and send the selected keys when you press Return in Peek. File scans work without it. Full Disk Access is optional for reading some sandboxed app settings."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Does Keyclash collect telemetry or upload shortcuts?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Keyclash includes no telemetry. Scans, optional press counts, and backups stay on your Mac. The optional update check contacts GitHub for public release information. An external agent you connect can receive tool results."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Can Keyclash read Raycast hotkeys?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Keyclash has no dedicated Raycast parser. It can show other scanned bindings that use the same keys. See the Raycast troubleshooting guide and follow Issue #13 for Raycast, BetterTouchTool, and Keyboard Maestro support."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Is this the Keyclash game on Steam?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Keyclash.app is a macOS shortcut utility. The Steam game and HotkeyClash are independent projects."
+                }
+              }
+            ]
+          }
+        ]
+      }
+    </script>
   </head>
   <body id="top">
     <a class="skip" href="#content">Skip to content</a>
     <header class="mast wrap">
       <a class="brand" href="#top"><img src="logo-192.png" width="35" height="35" alt="" />Keyclash</a>
       <nav aria-label="Main">
-        <a href="#map">Keyboard map</a><a href="#setup">Setup</a><a href="#privacy">Privacy</a>
+        <a href="#map">Keyboard map</a><a href="#setup">Setup</a><a href="#guides">Guides</a><a href="#privacy">Privacy</a>
       </nav>
       <a class="repo-link" href="https://github.com/hitpoint-hi/keyclash"
         >GitHub <span aria-hidden="true">↗</span></a
@@ -61,19 +140,7 @@
           <p class="release">
             <span class="dot"></span>v0.1.4 <span>·</span> macOS 11+ <span>·</span> Free &amp; open source
           </p>
-          <a
-            class="product-hunt-badge"
-            href="https://www.producthunt.com/products/keyclash-2?embed=true&amp;utm_source=badge-featured&amp;utm_medium=badge&amp;utm_campaign=badge-keyclash-2"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <img
-              alt="Keyclash - Find Mac shortcut conflicts and see which keys are free | Product Hunt"
-              width="250"
-              height="54"
-              src="https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=1325739&amp;theme=light&amp;t=1795298855181"
-            />
-          </a>
+          <a class="product-hunt-link" href="https://www.producthunt.com/products/keyclash-2">Featured on Product Hunt ↗</a>
         </div>
         <figure class="plate">
           <div class="photo">
@@ -92,11 +159,24 @@
       </section>
       <div class="sources wrap">
         <span>Reads shortcuts from</span>
-        <div>macOS menus</div>
+        <div>macOS settings and Globe/Fn</div>
+        <div>App menus and preferences</div>
+        <div>Electron app code</div>
         <div>AeroSpace</div>
+        <div>OmniWM</div>
         <div>skhd</div>
         <div>Karabiner-Elements</div>
         <div>Wispr Flow</div>
+        <div>Rectangle defaults</div>
+        <div>Spaceman</div>
+        <div>ChatGPT dictation</div>
+        <div>Maccy</div>
+        <div>Zethos</div>
+        <div>VS Code, Cursor, and Windsurf</div>
+        <div>Keyclash Peek</div>
+        <p class="sources-next">
+          On main for the next release: <a href="/guides/macos-services-pbs-plist-shortcuts/">macOS Services and Quick Actions (pbs.plist)</a>.
+        </p>
       </div>
       <section class="launch wrap section" id="launch" aria-labelledby="launch-h">
         <div class="section-intro">
@@ -179,7 +259,7 @@
           <li>
             Install with Homebrew.
             <code class="install-command">brew install --cask hitpoint-hi/tap/keyclash</code>
-            Or <a href="https://github.com/hitpoint-hi/keyclash/releases/latest/download/Keyclash.zip">download the ZIP</a>,
+            Or <a href="https://github.com/hitpoint-hi/keyclash/releases/latest/download/Keyclash.zip">download the signed, notarized ZIP</a>,
             unzip it, and move Keyclash to Applications. Open Keyclash.
           </li>
           <li>
@@ -230,6 +310,11 @@
           <dd>Sort the shortcut table and save a copy as Markdown or CSV.</dd>
           <dt>Count the keys you use</dt>
           <dd>Turn on optional daily counts to see which combinations you press in each app.</dd>
+          <dt>Audit custom shortcuts and keyboard layouts</dt>
+          <dd>
+            On main for the next release, use Custom only or <code>--custom-only</code> to see user bindings.
+            Reports include the active keyboard layout and its input source ID when available.
+          </dd>
           <dt>Review remaps with an agent</dt>
           <dd>
             Connect an MCP client to propose changes. Review each diff before applying it, and undo it when
@@ -254,41 +339,37 @@
           </div>
         </div>
       </section>
+      <section id="guides" class="section wrap split">
+        <h2>Troubleshooting guides</h2>
+        <ul class="guide-links">
+          <li><a href="/guides/find-macos-shortcut-conflicts/">Find what uses a Mac shortcut</a></li>
+          <li><a href="/guides/macos-services-pbs-plist-shortcuts/">Fix a shortcut assigned to a macOS Service</a></li>
+          <li><a href="/guides/shortcutdetective-alternative/">Compare ShortcutDetective alternatives</a></li>
+          <li><a href="/guides/raycast-hotkey-conflict/">Fix a Raycast hotkey conflict</a></li>
+        </ul>
+      </section>
       <section id="faq" class="section wrap split">
         <h2>Questions</h2>
         <div class="questions">
           <details>
-            <summary>Which Macs can run Keyclash?</summary>
-            <p>
-              The universal download supports Apple Silicon and Intel on macOS 11 or later. Testing so far
-              covers one Apple Silicon Mac.
-            </p>
+            <summary>How is Keyclash different from other Mac shortcut tools?</summary>
+            <p>Keyclash scans shortcuts across apps and settings, shows free keys on a keyboard map, and opens a searchable list for the current app when you press Command twice. See the <a href="/guides/shortcutdetective-alternative/">comparison with other shortcut tools</a>.</p>
           </details>
           <details>
-            <summary>How do I install it?</summary>
-            <p>
-              Follow the <a href="#setup">Homebrew setup instructions</a> or download the ZIP and move the
-              unzipped app to Applications.
-              Open Keyclash. The release is signed with an Apple Developer ID and notarized by Apple.
-            </p>
+            <summary>Why does Keyclash ask for Accessibility and Full Disk Access?</summary>
+            <p>Accessibility lets Keyclash read live menus, detect the Peek shortcut, and send the selected keys when you press Return in Peek. File scans work without it. Full Disk Access is optional for reading some sandboxed app settings.</p>
           </details>
           <details>
-            <summary>Why does it ask for Accessibility?</summary>
-            <p>
-              Keyclash needs this permission to read live menus and detect the double Command press for Peek.
-              File-based shortcuts work without it. Full Disk Access is optional for some sandboxed apps.
-            </p>
+            <summary>Does Keyclash collect telemetry or upload shortcuts?</summary>
+            <p>Keyclash includes no telemetry. Scans, optional press counts, and backups stay on your Mac. The optional update check contacts GitHub for public release information. An external agent you connect can receive tool results.</p>
           </details>
           <details>
-            <summary>Which shortcut sources can it read?</summary>
-            <p>
-              Keyclash reads macOS settings, app menus, and tool configs including AeroSpace, OmniWM, skhd,
-              Karabiner-Elements, and Wispr Flow.
-            </p>
+            <summary>Can Keyclash read Raycast hotkeys?</summary>
+            <p>Keyclash has no dedicated Raycast parser. It can show other scanned bindings that use the same keys. See the <a href="/guides/raycast-hotkey-conflict/">Raycast troubleshooting guide</a> and follow <a href="https://github.com/hitpoint-hi/keyclash/issues/13">Issue #13</a> for Raycast, BetterTouchTool, and Keyboard Maestro support.</p>
           </details>
           <details>
-            <summary>What does it cost?</summary>
-            <p>Keyclash is free and open source under the MIT license.</p>
+            <summary>Is this the Keyclash game on Steam?</summary>
+            <p>Keyclash.app is a macOS shortcut utility. The Steam game and HotkeyClash are independent projects.</p>
           </details>
         </div>
       </section>
@@ -307,6 +388,7 @@ cargo run</code></pre>
     </main>
     <footer class="wrap">
       <a class="brand" href="#top"><img src="logo-192.png" width="27" height="27" alt="" />Keyclash</a
+      ><a href="#guides">Troubleshooting guides</a
       ><a href="https://github.com/hitpoint-hi/keyclash/issues">Report an issue ↗</a
       ><a href="https://github.com/hitpoint-hi/keyclash/blob/main/LICENSE">MIT license</a
       ><a href="#top">Back to top ↑</a>
