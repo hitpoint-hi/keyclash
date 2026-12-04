@@ -219,14 +219,13 @@ figcaption {
   gap: 7px;
   margin-top: 19px;
 }
-.product-hunt-badge {
+.product-hunt-link {
   display: block;
   width: fit-content;
   max-width: 100%;
   margin-top: 20px;
-}
-.product-hunt-badge img {
-  height: auto;
+  font-size: 14px;
+  font-weight: 600;
 }
 .dot {
   width: 6px;
@@ -274,6 +273,25 @@ figcaption {
 .sources div {
   font-weight: 600;
   font-size: 15px;
+}
+.sources-next {
+  width: 100%;
+  font-size: 14px;
+}
+.guide-links {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.guide-links li {
+  border-top: 1px solid var(--rule);
+  padding-block: 12px;
+}
+.guide-links a:hover {
+  color: var(--blue-deep);
+}
+#guides {
+  padding-bottom: 0;
 }
 .map-section {
   color: var(--night-text);

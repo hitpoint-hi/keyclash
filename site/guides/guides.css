@@ -1,0 +1,110 @@
+.guide-page {
+  color-scheme: light dark;
+  --guide-background: var(--paper);
+  --guide-text: var(--ink);
+  --guide-muted: var(--secondary);
+  --guide-line: var(--rule);
+  --guide-panel: #e7eaf1;
+  --guide-link: var(--blue-deep);
+  color: var(--guide-text);
+  background: var(--guide-background);
+}
+@media (prefers-color-scheme: dark) {
+  .guide-page {
+    --guide-background: var(--night);
+    --guide-text: var(--night-text);
+    --guide-muted: var(--night-muted);
+    --guide-line: var(--night-line);
+    --guide-panel: var(--night-raised);
+    --guide-link: #92bcff;
+  }
+}
+.guide-page .mast {
+  justify-content: space-between;
+  gap: 12px;
+  border-color: var(--guide-line);
+}
+.guide-page .mast a:hover,
+.guide-page footer a:hover,
+.guide-page main a:not(.button) {
+  color: var(--guide-link);
+}
+.guide-page .skip {
+  color: var(--ink);
+}
+.guide {
+  max-width: 51rem;
+  padding-block: clamp(24px, 5vw, 58px) 48px;
+}
+.guide-breadcrumb {
+  margin-bottom: clamp(20px, 4vw, 38px);
+  font-size: 14px;
+}
+.guide h1 {
+  font-size: clamp(36px, 7vw, 66px);
+  line-height: 1.04;
+  overflow-wrap: anywhere;
+}
+.guide h2 {
+  font-size: clamp(24px, 3.5vw, 36px);
+  line-height: 1.14;
+  margin-block: 2.1rem 0.75rem;
+}
+.guide p {
+  margin-block: 0.75rem;
+  color: var(--guide-muted);
+}
+.guide .guide-lead {
+  font-size: clamp(17px, 2.2vw, 21px);
+  margin-block: 1.2rem 1.8rem;
+}
+.guide ol,
+.guide ul {
+  padding-inline-start: 1.4em;
+}
+.guide li {
+  margin-block: 0.65em;
+}
+.guide code,
+.guide kbd {
+  font: 0.92em/1.5 var(--mono);
+  overflow-wrap: anywhere;
+}
+.guide pre,
+.guide-cta {
+  padding: clamp(14px, 3vw, 24px);
+  border: 1px solid var(--guide-line);
+  border-radius: 7px;
+  background: var(--guide-panel);
+  color: var(--guide-text);
+}
+.guide pre code {
+  font-size: inherit;
+}
+.guide table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.95rem;
+  text-align: left;
+}
+.guide th,
+.guide td {
+  padding: 0.65em 0.6em;
+  border-bottom: 1px solid var(--guide-line);
+  vertical-align: top;
+}
+.guide-cta {
+  margin-top: 2.25rem;
+}
+.guide-cta h2 {
+  margin-top: 0;
+}
+.guide-cta .button {
+  background: var(--blue-deep);
+}
+.guide-cta .button:hover {
+  background: var(--ink);
+}
+.guide-page footer {
+  border-top: 1px solid var(--guide-line);
+}
