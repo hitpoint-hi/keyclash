@@ -200,10 +200,30 @@ fn contextual_conflicts(list: &[Shortcut], trigger: &Trigger, indices: &[usize],
         }
     }
 
+    // The same global bindings can affect several foreground apps. Keep one
+    // conflict for those bindings and include every app where they overlap.
+    let mut global_groups = BTreeMap::new();
+    let mut foreground_groups = Vec::new();
+    for group in groups {
+        if matches!(group.kind, Kind::Clash | Kind::Blocks) {
+            let global_members: Vec<_> = group.members.iter().copied()
+                .filter(|&i| list[i].scope == Scope::Global).collect();
+            global_groups.entry((group.kind, global_members)).or_insert_with(Vec::new).extend(group.members);
+        } else {
+            foreground_groups.push(group);
+        }
+    }
+    for ((kind, _), mut members) in global_groups {
+        members.sort_unstable();
+        members.dedup();
+        let owners = owner_set(list, &members).len();
+        out.push(Conflict { kind, trigger: trigger.clone(), label: trigger_text(trigger), members, owners });
+    }
+
     let mut seen = HashSet::new();
-    for group in &groups {
+    for group in &foreground_groups {
         if seen.insert((group.kind, group.members.clone()))
-            && !groups.iter().any(|larger| larger.kind == group.kind
+            && !foreground_groups.iter().any(|larger| larger.kind == group.kind
                 && larger.members.len() > group.members.len()
                 && group.members.iter().all(|i| larger.members.contains(i)))
         {
@@ -258,6 +278,39 @@ mod tests {
         // A shortcut that only works inside a tool's own mode or window does not count.
         let mode = [sc("Maccy", "Pin", t.clone(), Scope::Mode), sc("Notes", "B", t.clone(), Scope::App)];
         assert_eq!(kind_of(&mode, &t), None);
+    }
+
+    #[test]
+    fn an_excluded_app_does_not_split_or_join_a_block() {
+        let trigger = Trigger::combo(OPT, "Space");
+        let list = [
+            sc("Keyboard Maestro", "Open palette", trigger.clone(), Scope::Global)
+                .in_apps(AppContext::Except(vec!["com.apple.Safari".into()])),
+            sc("com.apple.TextEdit", "Open", trigger.clone(), Scope::App),
+            sc("com.apple.Safari", "Open", trigger.clone(), Scope::App),
+            sc("com.apple.dt.Xcode", "Open", trigger, Scope::App),
+        ];
+        let conflicts = find(&list);
+        let blocks: Vec<_> = conflicts.iter().filter(|c| c.kind == Kind::Blocks).collect();
+        assert_eq!(blocks.iter().map(|c| c.members.as_slice()).collect::<Vec<_>>(), [&[0, 1, 3][..]]);
+        assert_eq!(blocks[0].owners, 3);
+    }
+
+    #[test]
+    fn contextual_clashes_with_the_same_global_members_coalesce() {
+        let trigger = Trigger::combo(OPT, "Space");
+        let list = [
+            sc("Keyboard Maestro", "Open palette", trigger.clone(), Scope::Global)
+                .in_apps(AppContext::Except(vec!["com.apple.Safari".into()])),
+            sc("Raycast", "Open Raycast", trigger.clone(), Scope::Global),
+            sc("com.apple.TextEdit", "Open", trigger.clone(), Scope::App),
+            sc("com.apple.Safari", "Open", trigger.clone(), Scope::App),
+            sc("com.apple.dt.Xcode", "Open", trigger, Scope::App),
+        ];
+        let conflicts = find(&list);
+        let clashes: Vec<_> = conflicts.iter().filter(|c| c.kind == Kind::Clash).collect();
+        assert_eq!(clashes.iter().map(|c| c.members.as_slice()).collect::<Vec<_>>(), [&[0, 1, 2, 4][..]]);
+        assert_eq!(clashes[0].owners, 4);
     }
 
     #[test]

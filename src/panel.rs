@@ -159,13 +159,17 @@ fn mode_name(s: &Shortcut) -> String {
         .unwrap_or_else(|| "In a mode".into())
 }
 
+fn other_tool_hotkey_applies(s: &Shortcut, bundle: &str) -> bool {
+    s.enabled && (s.scope == Scope::Global || s.app_context.is_some())
+        && s.applies_in(bundle) && s.bundle.as_deref() != Some(bundle)
+}
+
 /// Hotkeys of other tools that work while this app is in front ("Also active here").
 /// Omit idle shortcuts and macOS keys that the app's own menus repeat.
 pub fn also_active(all: &[Shortcut], bundle: &str, not_running: &HashSet<String>) -> Vec<Shortcut> {
     let mut out: Vec<Shortcut> = all
         .iter()
-        .filter(|s| s.enabled && (s.scope == Scope::Global || s.app_context.is_some())
-            && s.applies_in(bundle) && s.bundle.as_deref() != Some(bundle))
+        .filter(|s| other_tool_hotkey_applies(s, bundle))
         .filter(|s| !crate::conflicts::idle_tool(s, not_running))
         .filter(|s| !(s.bundle.as_deref() == Some(crate::sources::MACOS) && crate::conflicts::mirrored_by_menus(&s.trigger)))
         .cloned()
@@ -178,7 +182,7 @@ pub fn also_active(all: &[Shortcut], bundle: &str, not_running: &HashSet<String>
     out
 }
 
-/// A system-wide shortcut of another tool on the same keys.
+/// A shortcut from another tool on the same keys in this app.
 pub struct Taker {
     /// The tool's name, for the mark next to the action.
     pub app: String,
@@ -199,10 +203,10 @@ impl Taker {
     }
 }
 
-/// System-wide shortcuts of other tools, by trigger: they take the key first.
+/// Other tools' shortcuts that can take the key first in this app.
 pub fn taken_by(all: &[Shortcut], bundle: &str) -> HashMap<Trigger, Taker> {
     let mut m = HashMap::new();
-    for s in all.iter().filter(|s| s.enabled && s.scope == Scope::Global && s.applies_in(bundle) && s.bundle.as_deref() != Some(bundle)) {
+    for s in all.iter().filter(|s| other_tool_hotkey_applies(s, bundle)) {
         m.entry(s.trigger.clone()).or_insert_with(|| Taker {
             app: s.app.clone(),
             text: format!("{}: {}", s.app, s.action),
@@ -1324,6 +1328,21 @@ mod tests {
         assert!(taken[&t].blocks(&t, "Centre Text"));
         assert!(taken[&Trigger::combo(OPT, "T")].blocks(&Trigger::combo(OPT, "T"), "Aspect Ratio Grid"));
         assert_eq!(taken[&Trigger::combo(OPT, "T")].app, "OmniWM");
+    }
+
+    #[test]
+    fn an_app_scoped_tool_marks_taken_keys_in_its_target_app() {
+        let trigger = Trigger::combo(OPT, "T");
+        let targeted = Shortcut::new("BetterTouchTool", "Action", trigger.clone(), Scope::Global, Origin::AppSettings)
+            .bundle(Some(crate::launchers::BTT))
+            .in_apps(AppContext::Only(vec!["com.apple.TextEdit".into()]));
+        let mut mode = targeted.clone();
+        mode.scope = Scope::Mode;
+
+        let warnings = taken_by(std::slice::from_ref(&targeted), "com.apple.TextEdit");
+        assert!(warnings.get(&trigger).is_some_and(|warning| warning.blocks(&trigger, "Type")));
+        assert!(taken_by(&[targeted], "com.apple.Safari").is_empty());
+        assert!(taken_by(&[mode], "com.apple.TextEdit").is_empty());
     }
 
     fn menu(action: &str, path: &str, t: Trigger) -> Shortcut {

@@ -64,12 +64,12 @@ pub fn fix_for(s: &Shortcut) -> Fix {
             how: format!("You set this one: System Settings › Keyboard › Keyboard Shortcuts… › App Shortcuts › \"{}\".", s.action),
             action: FixAction::KeyboardSettings,
         },
-        Origin::AppSettings if s.bundle.as_deref() == Some(crate::launchers::KM) => Fix {
+        Origin::AppSettings if s.bundle.as_deref() == Some(crate::launchers::KM) && !s.detail.starts_with("Settings key ") => Fix {
             label: "Open Keyboard Maestro",
             how: format!("In the Keyboard Maestro Editor, select the macro \"{}\" and click its Hot Key Trigger field to record new keys.", s.action),
             action: app_action(),
         },
-        Origin::AppSettings if s.bundle.as_deref() == Some(crate::launchers::BTT) => Fix {
+        Origin::AppSettings if s.bundle.as_deref() == Some(crate::launchers::BTT) && !s.detail.starts_with("Settings key ") => Fix {
             label: "Open BetterTouchTool",
             how: format!("In BetterTouchTool, select Keyboard Shortcuts, choose All Apps or the target app, then select \"{}\" and record new keys in its trigger settings.", s.action),
             action: app_action(),
@@ -170,6 +170,18 @@ mod tests {
 
         let s = Shortcut::new("macOS", "Mission Control", Trigger::combo(CTRL, "Up"), Scope::Global, Origin::SystemSettings).bundle(Some(crate::sources::MACOS));
         assert_eq!(fix_for(&s).action, FixAction::KeyboardSettings);
+    }
+
+    #[test]
+    fn generic_launcher_preferences_keep_generic_instructions() {
+        for (app, bundle) in [("Keyboard Maestro", crate::launchers::KM), ("BetterTouchTool", crate::launchers::BTT)] {
+            let shortcut = Shortcut::new(app, "Show editor", Trigger::combo(CMD, "T"), Scope::Global, Origin::AppSettings)
+                .bundle(Some(bundle))
+                .detail("Settings key KeyboardShortcuts_showEditor");
+            let fix = fix_for(&shortcut);
+            assert_eq!(fix.label, "Open app");
+            assert_eq!(fix.action, FixAction::OpenApp(bundle.into()));
+        }
     }
 
     #[test]

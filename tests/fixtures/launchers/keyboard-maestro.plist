@@ -132,9 +132,24 @@
 							<key>FireType</key>
 							<string>Pressed</string>
 							<key>KeyCode</key>
-							<integer>90</integer>
+							<integer>49</integer>
 							<key>Modifiers</key>
 							<integer>131072</integer>
+						</dict>
+					</array>
+				</dict>
+				<dict>
+					<key>IsActive</key>
+					<true/>
+					<key>Triggers</key>
+					<array>
+						<dict>
+							<key>MacroTriggerType</key>
+							<string>HotKey</string>
+							<key>KeyCode</key>
+							<integer>48</integer>
+							<key>Modifiers</key>
+							<integer>256</integer>
 						</dict>
 					</array>
 				</dict>

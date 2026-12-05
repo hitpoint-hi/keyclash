@@ -1042,10 +1042,10 @@ impl AtlasApp {
             (format!("{count} matching {noun}."), t.shared)
         } else if hits.is_empty() {
             ("Free: no app or tool we could read uses these keys.".to_string(), t.good)
-        } else if enabled().any(|s| s.app_context.is_some()) {
-            ("These keys have app-specific rules. See where each shortcut works below.".to_string(), t.shared)
         } else if globals.len() >= 2 {
             (format!("Clash: {} system-wide shortcuts want these keys.", globals.len()), t.clash)
+        } else if enabled().any(|s| s.scope != Scope::Mode && s.app_context.is_some()) {
+            ("These keys have app-specific rules. See where each shortcut works below.".to_string(), t.shared)
         } else if globals.len() == 1 && n >= 2 {
             ("A system-wide shortcut takes these keys before any app sees them.".to_string(), t.blocks)
         } else if n == 0 {

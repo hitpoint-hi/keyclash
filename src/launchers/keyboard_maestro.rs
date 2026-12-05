@@ -72,7 +72,7 @@ fn parse(root: &Value, path: &Path) -> Option<Vec<Shortcut>> {
         let group_name = text(group, "Name").unwrap_or("Unnamed macro group");
         let is_mode = conditional || !matches!(text(group, "Activate"), None | Some("Normal"));
         for item in children(group, "Macros").filter(|m| enabled(m)) {
-            let Some(name) = text(item, "Name").filter(|s| !s.trim().is_empty()) else { continue };
+            let name = text(item, "Name").map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Unnamed macro");
             for trigger in children(item, "Triggers").filter(|t| enabled(t)) {
                 if text(trigger, "MacroTriggerType") != Some("HotKey") {
                     continue;

@@ -54,8 +54,10 @@ fn keyboard_maestro_reads_enabled_hotkeys_and_foreground_rules() {
     let path = put(home.path(), KM_FILE, KM_PLIST);
     let (rows, note) = one_source(home.path());
     assert!(note.ok);
-    assert_eq!(note.count, 6);
-    assert_eq!(named(&rows, "Fn key test").trigger, Trigger::combo(FN, "F20"));
+    assert!(rows.iter().all(Shortcut::is_custom));
+    assert_eq!(note.count, 7);
+    assert_eq!(named(&rows, "Fn key test").trigger, Trigger::combo(FN, "Space"));
+    assert_eq!(named(&rows, "Unnamed macro").trigger, Trigger::combo(CMD, "Tab"));
     let global = named(&rows, "Open palette");
     assert_eq!(global.trigger, Trigger::combo(OPT, "Space"));
     assert_eq!(global.scope, Scope::Global);
@@ -90,6 +92,7 @@ fn btt_reads_committed_wal_and_preserves_the_live_database_files() {
     let (rows, note) = one_source(home.path());
     assert!(note.ok, "{}", note.status);
     assert_eq!(note.count, 3);
+    assert!(rows.iter().all(Shortcut::is_custom));
     let global = named(&rows, "Search");
     assert_eq!(global.scope, Scope::Global);
     assert_eq!(global.trigger, Trigger::combo(OPT, "Space"));
@@ -135,9 +138,13 @@ fn btt_exports_supply_estimated_bindings_when_there_is_no_database() {
     assert!(note.ok);
     assert_eq!(rows.len(), 3);
     assert!(rows.iter().all(|s| s.estimated));
+    assert!(rows.iter().all(Shortcut::is_custom));
     let global = named(&rows, "Open palette");
+    assert_eq!(global.scope, Scope::Global);
+    assert_eq!(global.app_context, Some(crate::model::AppContext::Except(vec!["com.apple.Safari".into()])));
     assert!(!global.applies_in("com.apple.Safari"));
     let app = named(&rows, "Move selection");
+    assert_eq!(app.scope, Scope::App);
     assert!(app.applies_in("com.apple.TextEdit"));
     assert!(!app.applies_in("com.apple.dt.Xcode"));
     assert_eq!(named(&rows, "Hyper Key").trigger, Trigger::combo(0, "Caps Lock"));
@@ -151,6 +158,7 @@ fn raycast_reads_only_the_explicit_plaintext_launcher_hotkey() {
     let (rows, note) = one_source(home.path());
     assert!(note.ok);
     assert_eq!(note.count, 1);
+    assert!(rows.iter().all(Shortcut::is_custom));
     assert!(note.status.contains("Command and extension hotkeys are unavailable"));
     let launcher = named(&rows, "Open Raycast");
     assert_eq!(launcher.scope, Scope::Global);
@@ -161,6 +169,16 @@ fn raycast_reads_only_the_explicit_plaintext_launcher_hotkey() {
     let value = plist::Value::from_reader(std::io::Cursor::new(RAYCAST_PLIST)).unwrap();
     value.to_file_binary(path).unwrap();
     assert_eq!(one_source(home.path()).0[0].trigger, launcher.trigger);
+}
+
+#[test]
+fn btt_reports_an_inaccessible_configuration_directory() {
+    let home = tempfile::tempdir().unwrap();
+    put(home.path(), BTT_DIR, b"Expected a directory here");
+    let (rows, note) = one_source(home.path());
+    assert!(rows.is_empty());
+    assert!(!note.ok);
+    assert!(note.status.contains("Could not read BetterTouchTool configuration directory"));
 }
 
 #[test]

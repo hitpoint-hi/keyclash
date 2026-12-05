@@ -15,7 +15,12 @@ const GLOBAL: &str = "BT.G";
 const STORE_PREFIX: &str = "btt_data_store.version_";
 
 pub(super) fn read(dir: &Path, prefs: &Path) -> Option<(Vec<Shortcut>, SourceNote)> {
-    let entries: Vec<_> = fs::read_dir(dir).ok()?.flatten().map(|entry| entry.path()).collect();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(error) => return Some(result(APP, vec![], format!("Could not read BetterTouchTool configuration directory ({error})"), false)),
+    };
+    let entries: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
     let store_name = |p: &Path| {
         p.file_name().and_then(|s| s.to_str()).is_some_and(is_store_name)
     };
@@ -277,6 +282,16 @@ fn preset_off(doc: &Value) -> bool {
     switched_off(doc.get("BTTPresetEnabled")) || switched_off(doc.get("BTTPresetActive"))
 }
 
+fn has_condition(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::String(text)) => !text.trim().is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(fields)) => !fields.is_empty(),
+        Some(_) => true,
+    }
+}
+
 fn parse_export(doc: &Value, path: &Path) -> Option<Vec<Shortcut>> {
     let apps = doc.get("BTTPresetContent")?.as_array()?;
     let preset = doc.get("BTTPresetName")?.as_str()?;
@@ -288,17 +303,21 @@ fn parse_export(doc: &Value, path: &Path) -> Option<Vec<Shortcut>> {
         group.get("BTTAppSpecificSettings").and_then(|settings| settings.get(setting))
             .is_some_and(|v| v.as_bool() == Some(true) || v.as_i64() == Some(1))
     };
-    let exclusions = apps.iter().filter_map(|app| {
-        let bundle = app.get("BTTAppBundleIdentifier")?.as_str()?;
-        (is_bundle(bundle) && ["BTTDisableBTT", "BTTDisableGlobalTriggers", "BTTDisableAllAppsTriggers"]
-            .iter().any(|setting| excluded(app, setting))).then(|| bundle.to_string())
-    }).collect::<Vec<_>>();
+    let mut exclusions = Vec::new();
+    for group in apps {
+        let Some(bundle) = group.get("BTTAppBundleIdentifier").and_then(Value::as_str).filter(|b| is_bundle(b)) else { continue };
+        if ["BTTDisableBTT", "BTTDisableGlobalTriggers", "BTTDisableAllAppsTriggers"]
+            .iter().any(|setting| excluded(group, setting))
+        {
+            add_bundle(&mut exclusions, bundle);
+        }
+    }
     for group in apps {
         if excluded(group, "BTTDisableBTT") {
             continue;
         }
         let bundle = group.get("BTTAppBundleIdentifier").and_then(Value::as_str).unwrap_or_default();
-        let conditional = group.get("BTTActivationGroupCondition").is_some();
+        let conditional = has_condition(group.get("BTTActivationGroupCondition"));
         if !conditional && bundle != GLOBAL && !is_bundle(bundle) {
             continue;
         }
@@ -327,10 +346,10 @@ fn export_row(
     }
     let trigger = btt_keys(record.get("BTTShortcutKeyCode")?.as_i64()?, record.get("BTTShortcutModifierKeys")?.as_i64()?)?;
     let action = ["BTTAdditionalNotes", "BTTTriggerTypeDescription", "BTTPredefinedActionName"]
-        .iter().find_map(|key| record.get(key)?.as_str().filter(|s| !s.trim().is_empty()))
+        .iter().find_map(|key| record.get(key)?.as_str().map(str::trim).filter(|s| !s.is_empty()))
         .unwrap_or("Keyboard shortcut");
     let shortcut = btt_row(action, preset, trigger, path).estimated(true);
-    let conditional = conditional || record.get("BTTTriggerConditions").is_some();
+    let conditional = conditional || has_condition(record.get("BTTTriggerConditions"));
     let bundles = if !conditional && is_bundle(bundle) { vec![bundle.to_string()] } else { vec![] };
     scoped(shortcut, bundles, !conditional && bundle == GLOBAL, conditional, exclusions)
 }
