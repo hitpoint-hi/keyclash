@@ -54,6 +54,11 @@ pub fn is_function_key(key: &str) -> bool {
     ) || (key.starts_with('F') && key.len() > 1 && key[1..].chars().all(|c| c.is_ascii_digit()))
 }
 
+/// F20 reports Fn only when it is held. The other function keys carry it automatically.
+fn strip_implicit_fn(mods: u8, key: &str) -> u8 {
+    if key != "F20" && is_function_key(key) { mods & !FN } else { mods }
+}
+
 /// NSEvent modifier flags (AppKit, symbolichotkeys, Rectangle, nib files).
 pub const NS_SHIFT: i64 = 131072;
 pub const NS_CONTROL: i64 = 262144;
@@ -149,7 +154,7 @@ pub fn clean_trigger_us(mods: u8, key: String) -> Trigger {
         Some(base) => (mods | SHIFT, base.to_string()),
         None => (mods, key),
     };
-    let mods = if is_function_key(&key) { mods & !FN } else { mods };
+    let mods = strip_implicit_fn(mods, &key);
     Trigger::Combo { mods, key }
 }
 
@@ -161,7 +166,7 @@ pub fn clean_trigger(mods: u8, key: String) -> Trigger {
         Some(base) => (mods | SHIFT, base),
         None => (mods, key),
     };
-    let mods = if is_function_key(&key) { mods & !FN } else { mods };
+    let mods = strip_implicit_fn(mods, &key);
     Trigger::Combo { mods, key }
 }
 

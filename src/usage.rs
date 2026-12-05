@@ -158,7 +158,7 @@ pub fn attribute(list: &[Shortcut], rows: &[Row]) -> Report {
         let mut seen = HashSet::new();
         let hits: Vec<usize> = cands.iter().copied().filter(|&i| {
             let s = &list[i];
-            (s.scope == Scope::Global || s.bundle.as_deref().is_some_and(|b| b == "*" || b.eq_ignore_ascii_case(bundle)))
+            s.applies_in(bundle)
                 && seen.insert((s.owner(), s.action.trim().to_lowercase()))
         }).collect();
         if hits.is_empty() {

@@ -37,13 +37,14 @@ pub fn quick_scan() -> ScanResult {
 
     lap("running");
     let apps_ref = &apps;
-    let ((sys, sys_note), (set, set_note), cfg) = std::thread::scope(|sc| {
+    let ((sys, sys_note), (set, set_note), cfg, launcher_sources) = std::thread::scope(|sc| {
         let h_sys = sc.spawn(|| {
             let (mut s, n) = system_shortcuts();
             s.extend(fn_key_usage());
             (s, n)
         });
         let h_set = sc.spawn(|| settings_shortcuts(apps_ref));
+        let h_launchers = sc.spawn(|| crate::launchers::read(&home()));
         let h_cfg = sc.spawn(|| {
             let mut cfg = Vec::new();
             cfg.extend(aerospace());
@@ -55,7 +56,7 @@ pub fn quick_scan() -> ScanResult {
             cfg.extend(builtin_app_hotkeys(apps_ref));
             cfg
         });
-        (h_sys.join().unwrap_or_default(), h_set.join().unwrap_or_default(), h_cfg.join().unwrap_or_default())
+        (h_sys.join().unwrap_or_default(), h_set.join().unwrap_or_default(), h_cfg.join().unwrap_or_default(), h_launchers.join().unwrap_or_default())
     });
     lap("settings + configs");
     r.shortcuts.extend(sys);
@@ -82,6 +83,11 @@ pub fn quick_scan() -> ScanResult {
     let nc = cfg.len();
     r.shortcuts.extend(cfg);
     r.notes.push(SourceNote { name: "Tool config files".into(), count: nc, status: "AeroSpace, OmniWM, skhd, Karabiner, Wispr Flow, editor key bindings".into(), ok: true });
+
+    for (rows, note) in launcher_sources {
+        r.shortcuts.extend(rows);
+        r.notes.push(note);
+    }
 
     let dictation = chatgpt_dictation(&apps);
     if !dictation.is_empty() {

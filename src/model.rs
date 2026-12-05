@@ -48,6 +48,13 @@ pub enum Scope {
     Mode,
 }
 
+/// Foreground restrictions for a shortcut owned by an automation tool.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AppContext {
+    Only(Vec<String>),
+    Except(Vec<String>),
+}
+
 /// How the shortcut was found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Origin {
@@ -86,6 +93,8 @@ pub struct Shortcut {
     pub trigger: Trigger,
     pub scope: Scope,
     pub origin: Origin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_context: Option<AppContext>,
     /// Where exactly it came from (file, menu path, settings key).
     pub detail: String,
     pub enabled: bool,
@@ -107,6 +116,7 @@ impl Shortcut {
             trigger,
             scope,
             origin,
+            app_context: None,
             detail: String::new(),
             enabled: true,
             estimated: false,
@@ -117,6 +127,32 @@ impl Shortcut {
     pub fn bundle(mut self, b: Option<&str>) -> Self {
         self.bundle = b.map(|s| s.to_string());
         self
+    }
+    pub fn in_apps(mut self, context: AppContext) -> Self {
+        let (scope, label, bundles) = match &context {
+            AppContext::Only(bundles) => (Scope::App, "Only in", bundles),
+            AppContext::Except(bundles) => (Scope::Global, "Except in", bundles),
+        };
+        self.scope = scope;
+        self.detail.push_str(&format!(" · {label} {}", bundles.join(", ")));
+        self.app_context = Some(context);
+        self
+    }
+
+    pub fn applies_in(&self, bundle: &str) -> bool {
+        if self.scope == Scope::Mode {
+            return false;
+        }
+        let contains = |bundles: &[String]| bundles.iter().any(|b| b.eq_ignore_ascii_case(bundle));
+        match &self.app_context {
+            Some(AppContext::Only(bundles)) => contains(bundles),
+            Some(AppContext::Except(bundles)) => !contains(bundles),
+            None => match self.scope {
+                Scope::Global => true,
+                Scope::App => self.bundle.as_deref().is_some_and(|b| b == "*" || b.eq_ignore_ascii_case(bundle)),
+                Scope::Mode => false,
+            },
+        }
     }
     pub fn detail(mut self, d: impl Into<String>) -> Self {
         self.detail = d.into();

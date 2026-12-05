@@ -159,12 +159,13 @@ fn mode_name(s: &Shortcut) -> String {
         .unwrap_or_else(|| "In a mode".into())
 }
 
-/// System-wide hotkeys of other tools that work while this app is in front ("Also active here").
+/// Hotkeys of other tools that work while this app is in front ("Also active here").
 /// Omit idle shortcuts and macOS keys that the app's own menus repeat.
 pub fn also_active(all: &[Shortcut], bundle: &str, not_running: &HashSet<String>) -> Vec<Shortcut> {
     let mut out: Vec<Shortcut> = all
         .iter()
-        .filter(|s| s.enabled && s.scope == Scope::Global && s.bundle.as_deref() != Some(bundle))
+        .filter(|s| s.enabled && (s.scope == Scope::Global || s.app_context.is_some())
+            && s.applies_in(bundle) && s.bundle.as_deref() != Some(bundle))
         .filter(|s| !crate::conflicts::idle_tool(s, not_running))
         .filter(|s| !(s.bundle.as_deref() == Some(crate::sources::MACOS) && crate::conflicts::mirrored_by_menus(&s.trigger)))
         .cloned()
@@ -201,7 +202,7 @@ impl Taker {
 /// System-wide shortcuts of other tools, by trigger: they take the key first.
 pub fn taken_by(all: &[Shortcut], bundle: &str) -> HashMap<Trigger, Taker> {
     let mut m = HashMap::new();
-    for s in all.iter().filter(|s| s.enabled && s.scope == Scope::Global && s.bundle.as_deref() != Some(bundle)) {
+    for s in all.iter().filter(|s| s.enabled && s.scope == Scope::Global && s.applies_in(bundle) && s.bundle.as_deref() != Some(bundle)) {
         m.entry(s.trigger.clone()).or_insert_with(|| Taker {
             app: s.app.clone(),
             text: format!("{}: {}", s.app, s.action),
@@ -818,7 +819,7 @@ impl Panel {
         refresh_high_contrast();
         let used = all
             .iter()
-            .filter(|s| s.enabled && s.scope != Scope::Mode && (s.scope == Scope::Global || s.bundle.as_deref() == Some(app.bundle.as_str())))
+            .filter(|s| s.enabled && s.applies_in(&app.bundle))
             .map(|s| s.trigger.clone())
             .collect();
         // Presses in the last 30 days (empty when the use counter was never on).
