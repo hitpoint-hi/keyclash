@@ -285,6 +285,7 @@ fn preset_off(doc: &Value) -> bool {
 fn has_condition(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) => false,
+        Some(Value::Bool(enabled)) => *enabled,
         Some(Value::String(text)) => !text.trim().is_empty(),
         Some(Value::Array(items)) => !items.is_empty(),
         Some(Value::Object(fields)) => !fields.is_empty(),

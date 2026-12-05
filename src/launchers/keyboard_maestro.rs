@@ -69,7 +69,7 @@ fn parse(root: &Value, path: &Path) -> Option<Vec<Shortcut>> {
     let mut rows = Vec::new();
     for group in groups.iter().filter_map(Value::as_dictionary).filter(|g| enabled(g)) {
         let Some((context, conditional)) = targeting(group) else { continue };
-        let group_name = text(group, "Name").unwrap_or("Unnamed macro group");
+        let group_name = text(group, "Name").map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Unnamed macro group");
         let is_mode = conditional || !matches!(text(group, "Activate"), None | Some("Normal"));
         for item in children(group, "Macros").filter(|m| enabled(m)) {
             let name = text(item, "Name").map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Unnamed macro");

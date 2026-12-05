@@ -6,7 +6,7 @@
       "BTTAppBundleIdentifier": "BT.G",
       "BTTTriggers": [
         { "BTTTriggerType": 0, "BTTTriggerClass": "BTTTriggerTypeKeyboardShortcut", "BTTShortcutKeyCode": 49, "BTTShortcutModifierKeys": 524288, "BTTAdditionalNotes": "  Open palette  ", "BTTEnabled": 1, "BTTEnabled2": 1, "BTTTriggerConditions": "" },
-        { "BTTTriggerType": 0, "BTTTriggerClass": "BTTTriggerTypeKeyboardShortcut", "BTTShortcutKeyCode": 1004, "BTTShortcutModifierKeys": 0, "BTTAdditionalNotes": "Hyper Key" },
+        { "BTTTriggerType": 0, "BTTTriggerClass": "BTTTriggerTypeKeyboardShortcut", "BTTShortcutKeyCode": 1004, "BTTShortcutModifierKeys": 0, "BTTAdditionalNotes": "Hyper Key", "BTTTriggerConditions": false },
         { "BTTTriggerType": 0, "BTTTriggerClass": "BTTTriggerTypeKeyboardShortcut", "BTTShortcutKeyCode": 48, "BTTShortcutModifierKeys": 0, "BTTEnabled": 0 },
         { "BTTTriggerType": 0, "BTTTriggerClass": "BTTTriggerTypeKeyboardShortcut", "BTTShortcutKeyCode": 48, "BTTShortcutModifierKeys": 0, "BTTEnabled2": false },
         { "BTTTriggerType": 0, "BTTTriggerClass": "BTTTriggerTypeKeyboardShortcut", "BTTShortcutKeyCode": "bad", "BTTShortcutModifierKeys": 0 },

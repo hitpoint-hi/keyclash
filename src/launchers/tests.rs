@@ -73,7 +73,9 @@ fn keyboard_maestro_reads_enabled_hotkeys_and_foreground_rules() {
     assert_eq!(excluded.scope, Scope::Global);
     assert!(!excluded.applies_in("com.apple.safari"));
     assert!(excluded.applies_in("com.apple.TextEdit"));
-    assert_eq!(named(&rows, "Open toolbar").scope, Scope::Mode);
+    let palette = named(&rows, "Open toolbar");
+    assert_eq!(palette.scope, Scope::Mode);
+    assert!(palette.detail.contains(" · Unnamed macro group › Open toolbar"));
     assert_eq!(named(&rows, "Clear item").scope, Scope::Mode);
     assert_eq!(fs::read(path).unwrap(), KM_PLIST);
     assert!(fix_for(targeted).how.contains("Hot Key Trigger"));
@@ -147,7 +149,9 @@ fn btt_exports_supply_estimated_bindings_when_there_is_no_database() {
     assert_eq!(app.scope, Scope::App);
     assert!(app.applies_in("com.apple.TextEdit"));
     assert!(!app.applies_in("com.apple.dt.Xcode"));
-    assert_eq!(named(&rows, "Hyper Key").trigger, Trigger::combo(0, "Caps Lock"));
+    let hyper = named(&rows, "Hyper Key");
+    assert_eq!(hyper.trigger, Trigger::combo(0, "Caps Lock"));
+    assert_eq!(hyper.scope, Scope::Global);
 }
 
 #[test]
@@ -207,9 +211,9 @@ fn launcher_rows_conflict_only_where_foreground_rules_overlap() {
     drop(create_store(home.path(), false));
     let shortcuts: Vec<_> = read(home.path()).into_iter().flat_map(|(rows, _)| rows).collect();
     let all = conflicts::find(&shortcuts);
-    let space = all.iter().find(|c| c.trigger == Trigger::combo(OPT, "Space")).unwrap();
-    assert_eq!(space.kind, Kind::Clash);
-    assert_eq!(space.owners, 3);
+    let space: Vec<_> = all.iter().filter(|c| c.trigger == Trigger::combo(OPT, "Space") && c.kind == Kind::Clash).collect();
+    assert_eq!(space.len(), 1);
+    assert_eq!(space[0].owners, 3);
     let left = all.iter().find(|c| c.trigger == Trigger::combo(CTRL | SHIFT, "Left")).unwrap();
     assert_eq!(left.kind, Kind::InsideApp);
     assert_eq!(left.owners, 2);
