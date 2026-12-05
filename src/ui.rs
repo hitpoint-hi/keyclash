@@ -854,7 +854,7 @@ impl AtlasApp {
                         ui.label(RichText::new("Use an app's menu, or change one of the shortcuts.").color(t.muted).size(12.5));
                     }
                     ui.add_space(6.0);
-                    let key = format!("{:?}{}", c.kind, c.label);
+                    let key = format!("{:?}{}{:?}", c.kind, c.label, c.members);
                     let open = self.expanded.contains(&key);
                     let limit = if open { usize::MAX } else { 8 };
                     let mut members: Vec<usize> = c.members.clone();
@@ -1044,6 +1044,8 @@ impl AtlasApp {
             ("Free: no app or tool we could read uses these keys.".to_string(), t.good)
         } else if globals.len() >= 2 {
             (format!("Clash: {} system-wide shortcuts want these keys.", globals.len()), t.clash)
+        } else if enabled().any(|s| s.scope != Scope::Mode && s.app_context.is_some()) {
+            ("These keys have app-specific rules. See where each shortcut works below.".to_string(), t.shared)
         } else if globals.len() == 1 && n >= 2 {
             ("A system-wide shortcut takes these keys before any app sees them.".to_string(), t.blocks)
         } else if n == 0 {
@@ -1642,14 +1644,21 @@ fn app_row(ui: &mut egui::Ui, name: &str, n: usize, running: bool, selected: boo
 /// Where a shortcut works: a tag for system-wide, plain words for the rest.
 fn scope_tag(ui: &mut egui::Ui, s: &Shortcut) {
     let t = th();
-    match s.scope {
-        Scope::Global => {
+    match (s.scope, &s.app_context) {
+        (Scope::Global, Some(AppContext::Except(apps))) => {
+            pill(ui, "Global except", t.accent).on_hover_text(format!("Works in all apps except {}.", apps.join(", ")));
+        }
+        (Scope::App, Some(AppContext::Only(apps))) => {
+            ui.label(RichText::new("Selected apps").color(t.muted).size(12.0))
+                .on_hover_text(format!("Works only while one of these apps is in front. {}", apps.join(", ")));
+        }
+        (Scope::Global, _) => {
             pill(ui, "System-wide", t.accent).on_hover_text("Works in every app.");
         }
-        Scope::App => {
+        (Scope::App, _) => {
             ui.label(RichText::new("In app").color(t.muted).size(12.0)).on_hover_text("Works only while this app is in front.");
         }
-        Scope::Mode => {
+        (Scope::Mode, _) => {
             ui.label(RichText::new("In a mode").color(t.muted).size(12.0));
         }
     }
@@ -1799,10 +1808,12 @@ fn sort_rows(rows: &mut Vec<&Shortcut>, col: SortCol, desc: bool) {
 }
 
 fn works_word(s: &Shortcut) -> &'static str {
-    match s.scope {
-        Scope::Global => "System-wide",
-        Scope::App => "In app",
-        Scope::Mode => "In a mode",
+    match (s.scope, &s.app_context) {
+        (Scope::Global, Some(AppContext::Except(_))) => "Global except",
+        (Scope::App, Some(AppContext::Only(_))) => "Selected apps",
+        (Scope::Global, _) => "System-wide",
+        (Scope::App, _) => "In app",
+        (Scope::Mode, _) => "In a mode",
     }
 }
 

@@ -2,7 +2,7 @@
 
 use crate::keys::trigger_text;
 use crate::model::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Kind {
@@ -33,7 +33,7 @@ impl Kind {
             Kind::Clash => "Two system-wide shortcuts use these keys. Only one of them will run.",
             Kind::Blocks => "An active system-wide shortcut can take these keys before another app receives them.",
             Kind::SameModifier => "Several tools listen to this modifier key by itself. Taps and holds can trigger each other.",
-            Kind::InsideApp => "One app gives these keys to two menu items. Usually one is hidden or only shows in some windows.",
+            Kind::InsideApp => "Two shortcuts use these keys in the same app. The active window or app settings can decide which one runs.",
             Kind::Shared => "Each app uses these keys only while it is in front. This is normal.",
         }
     }
@@ -56,7 +56,8 @@ impl Conflict {
         match self.kind {
             Kind::Clash | Kind::SameModifier => open_owners.len() >= 2,
             Kind::Blocks => !open_owners.is_empty(),
-            Kind::InsideApp | Kind::Shared => true,
+            Kind::InsideApp => self.members.iter().filter(|&&i| !idle(&list[i])).take(2).count() >= 2,
+            Kind::Shared => true,
         }
     }
 }
@@ -72,7 +73,7 @@ fn active(s: &Shortcut) -> bool {
 
 /// A system-wide app shortcut can be idle while its app is closed. macOS handles Services.
 pub fn idle_tool(s: &Shortcut, not_running: &HashSet<String>) -> bool {
-    s.scope == Scope::Global
+    (s.scope == Scope::Global || s.app_context.is_some())
         && !matches!(s.origin, Origin::KeyRemap | Origin::SystemSettings)
         && s.bundle.as_ref().is_some_and(|b| not_running.contains(b))
 }
@@ -89,38 +90,11 @@ pub fn find(list: &[Shortcut]) -> Vec<Conflict> {
         if idx.len() < 2 {
             continue;
         }
-        let global: Vec<usize> = idx.iter().copied().filter(|&i| list[i].scope == Scope::Global).collect();
-        let app: Vec<usize> = idx.iter().copied().filter(|&i| list[i].scope == Scope::App).collect();
-        let g_owners = owner_set(list, &global);
-        let all_owners = owner_set(list, idx);
-        let kind = if g_owners.len() >= 2 {
-            Kind::Clash
-        } else if g_owners.len() == 1 && !app.is_empty() && all_owners.len() >= 2 {
-            // macOS and the app's own menu item do the same thing (Minimize, Fill, Center…): no block.
-            let same_action = || {
-                let sys: HashSet<String> = global.iter().map(|&i| list[i].action.to_lowercase()).collect();
-                app.iter().all(|&i| sys.contains(&list[i].action.to_lowercase()))
-            };
-            if g_owners.contains(crate::sources::MACOS) && (mirrored_by_menus(t) || same_action()) {
-                Kind::Shared
-            } else {
-                Kind::Blocks
-            }
-        } else if all_owners.len() >= 2 {
-            Kind::Shared
-        } else {
-            Kind::InsideApp
-        };
-        let mut members = idx.clone();
-        if kind == Kind::InsideApp {
-            // An incomplete read can retain an older title for the same item.
-            members.retain(|&i| !list[i].retained_menu);
-            let titles: HashSet<String> = members.iter().map(|&i| list[i].action.to_lowercase()).collect();
-            if titles.len() < 2 {
-                continue;
-            }
+        if idx.iter().any(|&i| list[i].app_context.is_some()) {
+            contextual_conflicts(list, t, idx, &mut out);
+        } else if let Some(conflict) = classify(list, t, idx, false) {
+            out.push(conflict);
         }
-        out.push(Conflict { kind, trigger: t.clone(), label: trigger_text(t), members, owners: all_owners.len() });
     }
 
     // Modifier keys used by themselves (tap, double-tap, hold) across tools.
@@ -153,6 +127,109 @@ pub fn find(list: &[Shortcut]) -> Vec<Conflict> {
     }
     out.sort_by(|a, b| a.kind.cmp(&b.kind).then(b.owners.cmp(&a.owners)).then(a.label.cmp(&b.label)));
     out
+}
+
+fn classify(list: &[Shortcut], t: &Trigger, idx: &[usize], same_app: bool) -> Option<Conflict> {
+    if idx.len() < 2 {
+        return None;
+    }
+    let global: Vec<usize> = idx.iter().copied().filter(|&i| list[i].scope == Scope::Global).collect();
+    let app: Vec<usize> = idx.iter().copied().filter(|&i| list[i].scope == Scope::App).collect();
+    let g_owners = owner_set(list, &global);
+    let all_owners = owner_set(list, idx);
+    let kind = if g_owners.len() >= 2 {
+        Kind::Clash
+    } else if g_owners.len() == 1 && !app.is_empty() && all_owners.len() >= 2 {
+        // macOS and the app's own menu item do the same thing (Minimize, Fill, Center…): no block.
+        let same_action = || {
+            let sys: HashSet<String> = global.iter().map(|&i| list[i].action.to_lowercase()).collect();
+            app.iter().all(|&i| sys.contains(&list[i].action.to_lowercase()))
+        };
+        if g_owners.contains(crate::sources::MACOS) && app.iter().all(|&i| list[i].app_context.is_none())
+            && (mirrored_by_menus(t) || same_action())
+        {
+            Kind::Shared
+        } else {
+            Kind::Blocks
+        }
+    } else if all_owners.len() >= 2 && !same_app {
+        Kind::Shared
+    } else {
+        Kind::InsideApp
+    };
+    let mut members = idx.to_vec();
+    if kind == Kind::InsideApp {
+        // An incomplete read can retain an older title for the same item.
+        members.retain(|&i| !list[i].retained_menu);
+        let actions: HashSet<_> = members.iter().map(|&i| (list[i].owner(), list[i].action.to_lowercase())).collect();
+        if actions.len() < 2 {
+            return None;
+        }
+    }
+    Some(Conflict { kind, trigger: t.clone(), label: trigger_text(t), members, owners: all_owners.len() })
+}
+
+/// Compare scoped hotkeys only with shortcuts that can run in the same foreground app.
+fn contextual_conflicts(list: &[Shortcut], trigger: &Trigger, indices: &[usize], out: &mut Vec<Conflict>) {
+    let mut groups = Vec::new();
+    let ordinary: Vec<_> = indices.iter().copied().filter(|&i| list[i].app_context.is_none()).collect();
+    groups.extend(classify(list, trigger, &ordinary, false));
+
+    // Even a global shortcut with exclusions can run in any app outside that finite list.
+    let globals: Vec<_> = indices.iter().copied().filter(|&i| list[i].scope == Scope::Global).collect();
+    groups.extend(classify(list, trigger, &globals, false));
+
+    let mut bundles = BTreeSet::new();
+    for &i in indices {
+        match &list[i].app_context {
+            Some(AppContext::Only(targets)) => bundles.extend(targets.iter().map(|b| b.to_ascii_lowercase())),
+            None if list[i].scope == Scope::App => {
+                bundles.extend(list[i].bundle.as_deref().filter(|b| *b != "*").map(str::to_ascii_lowercase));
+            }
+            _ => {}
+        }
+    }
+    // An all-apps menu override also applies outside the apps named in this group.
+    bundles.insert(String::new());
+    for bundle in bundles {
+        let matches: Vec<_> = indices.iter().copied().filter(|&i| list[i].applies_in(&bundle)).collect();
+        if matches.iter().any(|&i| list[i].scope == Scope::App)
+            && matches.iter().any(|&i| list[i].app_context.is_some())
+        {
+            groups.extend(classify(list, trigger, &matches, true));
+        }
+    }
+
+    // The same global bindings can affect several foreground apps. Keep one
+    // conflict for those bindings and include every app where they overlap.
+    let mut global_groups = BTreeMap::new();
+    let mut candidates = Vec::new();
+    for group in groups {
+        if matches!(group.kind, Kind::Clash | Kind::Blocks) {
+            let global_members: Vec<_> = group.members.iter().copied()
+                .filter(|&i| list[i].scope == Scope::Global).collect();
+            global_groups.entry((group.kind, global_members)).or_insert_with(Vec::new).extend(group.members);
+        } else {
+            candidates.push(group);
+        }
+    }
+    for ((kind, _), mut members) in global_groups {
+        members.sort_unstable();
+        members.dedup();
+        let owners = owner_set(list, &members).len();
+        candidates.push(Conflict { kind, trigger: trigger.clone(), label: trigger_text(trigger), members, owners });
+    }
+
+    let mut seen = HashSet::new();
+    for group in &candidates {
+        if seen.insert((group.kind, group.members.clone()))
+            && !candidates.iter().any(|larger| larger.kind == group.kind
+                && larger.members.len() > group.members.len()
+                && group.members.iter().all(|i| larger.members.contains(i)))
+        {
+            out.push(group.clone());
+        }
+    }
 }
 
 /// macOS shortcuts that every app also shows as its own menu item (Minimize, next window, Help).
@@ -201,6 +278,79 @@ mod tests {
         // A shortcut that only works inside a tool's own mode or window does not count.
         let mode = [sc("Maccy", "Pin", t.clone(), Scope::Mode), sc("Notes", "B", t.clone(), Scope::App)];
         assert_eq!(kind_of(&mode, &t), None);
+    }
+
+    #[test]
+    fn an_excluded_app_does_not_split_or_join_a_block() {
+        let trigger = Trigger::combo(OPT, "Space");
+        let list = [
+            sc("Keyboard Maestro", "Open palette", trigger.clone(), Scope::Global)
+                .in_apps(AppContext::Except(vec!["com.apple.Safari".into()])),
+            sc("com.apple.TextEdit", "Open", trigger.clone(), Scope::App),
+            sc("com.apple.Safari", "Open", trigger.clone(), Scope::App),
+            sc("com.apple.dt.Xcode", "Open", trigger, Scope::App),
+        ];
+        let conflicts = find(&list);
+        let blocks: Vec<_> = conflicts.iter().filter(|c| c.kind == Kind::Blocks).collect();
+        assert_eq!(blocks.iter().map(|c| c.members.as_slice()).collect::<Vec<_>>(), [&[0, 1, 3][..]]);
+        assert_eq!(blocks[0].owners, 3);
+    }
+
+    #[test]
+    fn contextual_clashes_with_the_same_global_members_coalesce() {
+        let trigger = Trigger::combo(OPT, "Space");
+        let list = [
+            sc("Keyboard Maestro", "Open palette", trigger.clone(), Scope::Global)
+                .in_apps(AppContext::Except(vec!["com.apple.Safari".into()])),
+            sc("Raycast", "Open Raycast", trigger.clone(), Scope::Global),
+            sc("com.apple.TextEdit", "Open", trigger.clone(), Scope::App),
+            sc("com.apple.Safari", "Open", trigger.clone(), Scope::App),
+            sc("com.apple.dt.Xcode", "Open", trigger, Scope::App),
+        ];
+        let conflicts = find(&list);
+        let clashes: Vec<_> = conflicts.iter().filter(|c| c.kind == Kind::Clash).collect();
+        assert_eq!(clashes.iter().map(|c| c.members.as_slice()).collect::<Vec<_>>(), [&[0, 1, 2, 4][..]]);
+        assert_eq!(clashes[0].owners, 4);
+    }
+
+    #[test]
+    fn contextual_conflicts_omit_strict_subsets() {
+        let trigger = Trigger::combo(OPT, "Space");
+        let global = sc("Keyboard Maestro", "Open palette", trigger.clone(), Scope::Global);
+        let except = sc("Keyboard Maestro", "Search", trigger.clone(), Scope::Global)
+            .in_apps(AppContext::Except(vec!["com.apple.Safari".into()]));
+
+        let raycast = sc("Raycast", "Open Raycast", trigger.clone(), Scope::Global);
+        let clashes = find(&[global.clone(), raycast, except.clone()]);
+        assert_eq!(clashes.iter().map(|c| (c.kind, c.members.as_slice())).collect::<Vec<_>>(), [
+            (Kind::Clash, &[0, 1, 2][..]),
+        ]);
+
+        let editor = sc("com.apple.TextEdit", "Open", trigger, Scope::App);
+        let blocks = find(&[global, except, editor]);
+        let blocked_members: Vec<_> = blocks.iter().filter(|c| c.kind == Kind::Blocks)
+            .map(|c| c.members.as_slice()).collect();
+        assert_eq!(blocked_members, [&[0, 1, 2][..]]);
+    }
+
+    #[test]
+    fn partially_overlapping_exclusions_keep_distinct_blocks() {
+        let trigger = Trigger::combo(OPT, "Space");
+        let list = [
+            sc("Keyboard Maestro", "Open palette", trigger.clone(), Scope::Global)
+                .in_apps(AppContext::Except(vec!["com.apple.Safari".into(), "com.apple.Preview".into()])),
+            sc("Keyboard Maestro", "Search", trigger.clone(), Scope::Global)
+                .in_apps(AppContext::Except(vec!["com.apple.TextEdit".into(), "com.apple.Preview".into()])),
+            sc("com.apple.Safari", "Open", trigger.clone(), Scope::App),
+            sc("com.apple.TextEdit", "Open", trigger.clone(), Scope::App),
+            sc("com.apple.Preview", "Open", trigger.clone(), Scope::App),
+            sc("com.apple.dt.Xcode", "Open", trigger, Scope::App),
+        ];
+        let conflicts = find(&list);
+        let mut blocks: Vec<_> = conflicts.iter().filter(|c| c.kind == Kind::Blocks)
+            .map(|c| c.members.as_slice()).collect();
+        blocks.sort_unstable();
+        assert_eq!(blocks, [&[0, 1, 5][..], &[0, 3][..], &[1, 2][..]]);
     }
 
     #[test]

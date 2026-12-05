@@ -11,6 +11,7 @@ mod hotkey;
 mod icons;
 mod keyboard;
 mod keys;
+mod launchers;
 mod layout;
 mod learn;
 mod model;

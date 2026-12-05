@@ -15,11 +15,13 @@ fn cell(s: &str) -> String {
     s.replace('|', "\\|").replace('\n', " ")
 }
 
-fn works(s: &Shortcut) -> &'static str {
-    match s.scope {
-        Scope::Global => "System-wide",
-        Scope::App => "In app",
-        Scope::Mode => "In a mode",
+fn works(s: &Shortcut) -> Cow<'static, str> {
+    match (s.scope, &s.app_context) {
+        (Scope::Global, Some(AppContext::Except(bundles))) => format!("Except in {}", bundles.join(", ")).into(),
+        (Scope::App, Some(AppContext::Only(bundles))) => format!("Only in {}", bundles.join(", ")).into(),
+        (Scope::Global, _) => "System-wide".into(),
+        (Scope::App, _) => "In app".into(),
+        (Scope::Mode, _) => "In a mode".into(),
     }
 }
 
@@ -98,7 +100,7 @@ fn markdown_with_layout(full_list: &[Shortcut], custom_only: bool, name: &str, i
                     "| {} | {keys}{} | {} | {} | {} |\n",
                     cell(&s.app),
                     cell(&s.action),
-                    works(s),
+                    cell(&works(s)),
                     found,
                     cell(&fix_for(s).how)
                 ));

@@ -62,6 +62,11 @@ pub fn shortcut_json(s: &Shortcut, presses: Option<u32>) -> Value {
         "detail": s.detail,
     });
     let o = v.as_object_mut().expect("object");
+    match &s.app_context {
+        Some(AppContext::Only(bundles)) => { o.insert("only_in_apps".into(), json!(bundles)); }
+        Some(AppContext::Except(bundles)) => { o.insert("except_in_apps".into(), json!(bundles)); }
+        None => {}
+    }
     if !s.enabled {
         o.insert("enabled".into(), json!(false));
     }

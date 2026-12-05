@@ -721,6 +721,7 @@ mod tests {
         assert_eq!(clean_trigger(CMD | SHIFT, "/".into()), Trigger::combo(CMD | SHIFT, "/"));
         assert_eq!(clean_trigger(CMD, "{".into()), Trigger::combo(CMD | SHIFT, "["));
         assert_eq!(clean_trigger(CMD, "T".into()), Trigger::combo(CMD, "T"));
+        assert_eq!(clean_trigger(FN, "F20".into()), clean_trigger_us(0, "F20".into()));
     }
 
     #[test]

@@ -61,6 +61,7 @@ If you upgrade from 0.1.0, macOS may ask for Accessibility permission again beca
 - App preferences in plist and JSON files, including custom menu shortcuts stored under `NSUserKeyEquivalents`. Some sandboxed preferences require Full Disk Access.
 - Configuration files for AeroSpace, OmniWM, skhd, Karabiner-Elements, and Wispr Flow. Keyclash also reads user bindings from Visual Studio Code, Cursor, and Windsurf.
 - App-specific sources include Rectangle defaults, supported Spaceman defaults, ChatGPT desktop dictation, Maccy settings, and Zethos quick entry. Keyclash includes its own Peek shortcut.
+- Read-only launcher sources include Keyboard Maestro macro hotkeys, BetterTouchTool keyboard shortcuts, and Raycast's launcher hotkey when it is stored in plaintext preferences.
 - Menu files inside app bundles, shortcuts found in Electron app code, and live menus of open apps with Accessibility permission. Keyclash can reuse previously read menus for the same installed app version.
 
 **Where we looked** shows the scan results for each source. A shortcut assignment can exist even when the app or action is inactive.
@@ -73,7 +74,7 @@ If you upgrade from 0.1.0, macOS may ask for Accessibility permission again beca
 
 ### Known gaps
 
-Keyclash has no dedicated parsers for Raycast, BetterTouchTool, Keyboard Maestro, Alfred, or Hammerspoon. [Issue #13](https://github.com/hitpoint-hi/keyclash/issues/13) tracks Raycast, BetterTouchTool, and Keyboard Maestro. Check Alfred and Hammerspoon shortcuts in those tools.
+Check Raycast command and extension hotkeys in Raycast Settings. Keyclash can read the older plaintext launcher preference. The Raycast settings databases inspected for this feature were unreadable with standard SQLite. Check Alfred and Hammerspoon shortcuts in those tools. [Issue #13](https://github.com/hitpoint-hi/keyclash/issues/13)
 
 ## Compare shortcut tools
 
@@ -105,7 +106,7 @@ Keyclash includes no analytics or telemetry. The optional update check requests 
 
 ### Does Keyclash read Raycast, Alfred, BetterTouchTool, Keyboard Maestro, or Hammerspoon shortcuts?
 
-There are no dedicated parsers for these tools. [Issue #13](https://github.com/hitpoint-hi/keyclash/issues/13) tracks read-only support for Raycast, BetterTouchTool, and Keyboard Maestro. Check the other tools’ settings or configs directly.
+Keyclash reads enabled hotkeys from Keyboard Maestro's macro file and keyboard shortcuts from the supported BetterTouchTool local database schema. If no BetterTouchTool database is present, put a `.bttpreset` or JSON preset export in `~/Library/Application Support/BetterTouchTool/` to include its bindings as estimates. Keyclash reads Raycast's launcher hotkey when the preferences plist contains it. Check Alfred, Hammerspoon, and Raycast's command and extension hotkeys in their own settings.
 
 ### Is this the Keyclash game on Steam?
 
