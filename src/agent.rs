@@ -10,7 +10,8 @@ use crate::model::*;
 use crate::remap;
 use crate::scan::{self, ScanResult};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 pub fn run_scan(deep: bool) -> ScanResult {
     let q = scan::quick_scan();
@@ -232,15 +233,21 @@ fn arg_bool(args: &Value, k: &str) -> bool {
 pub struct Session {
     pub scan: ScanResult,
     pub deep: bool,
+    signed_sandbox: RefCell<HashMap<String, bool>>,
 }
 
 impl Session {
     pub fn new(deep: bool) -> Self {
-        Session { scan: run_scan(deep), deep }
+        Self::from_scan(run_scan(deep), deep)
+    }
+
+    pub(crate) fn from_scan(scan: ScanResult, deep: bool) -> Self {
+        Self { scan, deep, signed_sandbox: RefCell::default() }
     }
 
     fn rescan(&mut self) {
         self.scan = run_scan(self.deep);
+        self.signed_sandbox.get_mut().clear();
     }
 
     fn find(&self, id: &str) -> Result<&Shortcut, String> {
@@ -266,7 +273,7 @@ impl Session {
     pub fn call(&mut self, tool: &str, args: &Value) -> Result<Value, String> {
         validate_args(tool, args)?;
         let list = &self.scan.shortcuts;
-        let menus = remap::MenuAccess::new(&self.scan.apps);
+        let menus = remap::MenuAccess::with_cache(&self.scan.apps, &self.signed_sandbox);
         match tool {
             "summary" => Ok(summary_json(&self.scan, self.deep)),
             "conflicts" => {
@@ -569,7 +576,7 @@ mod tests {
     use super::*;
 
     fn session(list: Vec<Shortcut>) -> Session {
-        Session { scan: ScanResult { shortcuts: list, ..Default::default() }, deep: false }
+        Session::from_scan(ScanResult { shortcuts: list, ..Default::default() }, false)
     }
 
     fn sample() -> Vec<Shortcut> {

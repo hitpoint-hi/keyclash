@@ -761,9 +761,14 @@ fn shortcut_from_egui(key: egui::Key, modifiers: egui::Modifiers, filter_focused
 }
 
 fn consume_vertical_arrow(input: &mut egui::InputState, key: egui::Key, filter_focused: bool) -> bool {
-    if !filter_focused {
-        return input.consume_key(egui::Modifiers::NONE, key);
+    if filter_focused {
+        consume_unmodified_key(input, key)
+    } else {
+        input.consume_key(egui::Modifiers::NONE, key)
     }
+}
+
+fn consume_unmodified_key(input: &mut egui::InputState, key: egui::Key) -> bool {
     // consume_key ignores extra Shift or Option; the filter needs those selection events.
     let before = input.events.len();
     input.events.retain(|event| !matches!(event,
@@ -1007,9 +1012,9 @@ impl Panel {
                 };
                 moved = true;
             }
-            if !filter_focused && let Some((c, r)) = sel.and_then(pos) {
+            if (!filter_focused || self.query.is_empty()) && let Some((c, r)) = sel.and_then(pos) {
                 for (key, step) in [(Key::ArrowLeft, -1i32), (Key::ArrowRight, 1)] {
-                    if i.consume_key(Modifiers::NONE, key) {
+                    if consume_unmodified_key(i, key) {
                         let to = c as i32 + step;
                         if to >= 0 {
                             let col = items_in(to as usize);
@@ -1513,9 +1518,8 @@ mod tests {
     fn editing_chords_stay_in_the_focused_filter() {
         use egui::{Key, Modifiers};
         for (mods, keys) in [
-            (Modifiers::COMMAND, &[Key::A, Key::C, Key::V, Key::X, Key::Z, Key::Backspace, Key::ArrowLeft, Key::ArrowRight][..]),
+            (Modifiers::COMMAND, &[Key::A, Key::C, Key::V, Key::X, Key::Z, Key::Backspace][..]),
             (Modifiers::COMMAND | Modifiers::SHIFT, &[Key::Z][..]),
-            (Modifiers::ALT, &[Key::ArrowLeft, Key::ArrowRight][..]),
             (Modifiers::CTRL, &[Key::A, Key::E, Key::K, Key::B, Key::F, Key::H, Key::D][..]),
         ] {
             for key in keys {
@@ -1550,6 +1554,69 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_arrows_move_between_columns_or_edit_the_focused_filter() {
+        use egui::{Key, Modifiers, TextEdit, text::{CCursor, CCursorRange, CharIndex}};
+        let ctx = egui::Context::default();
+        let app = FrontApp { bundle: "test.app".into(), name: "Test".into(), path: None, pid: 0 };
+        let items: Vec<_> = (0..15).map(|i| menu(&format!("Item one two {i}"), "Edit", Trigger::combo(CMD, format!("F{}", i + 1)))).collect();
+        let mut panel = Panel::open(app, &items, false, &HashSet::new());
+        panel.wants_focus = true;
+        let filter = egui::Id::unique("peek-filter");
+        let frame = |panel: &mut Panel, key: Option<Key>, modifiers| {
+            let events = key.map(|key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }).into_iter().collect();
+            let input = egui::RawInput { events, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| assert!(matches!(panel.draw(ui), Outcome::Keep), "{modifiers:?} {key:?}"));
+            output.textures_delta.clear();
+            assert!(ctx.memory(|m| m.has_focus(filter)), "{modifiers:?} {key:?}");
+        };
+        let list = entries(&panel.items, &[], "", false);
+        let cols = layout(&list, panel.columns);
+        let first_row = |col: usize| cols[col].iter().find_map(|line| match line {
+            Line::Item(i) => Some(*i),
+            _ => None,
+        });
+        let (left, right) = (first_row(0), first_row(1));
+        assert!(left.is_some() && right.is_some());
+        let command = Modifiers::MAC_CMD | Modifiers::COMMAND;
+
+        frame(&mut panel, None, Modifiers::NONE);
+        panel.selected = left;
+        for modifiers in [Modifiers::ALT, Modifiers::SHIFT, command] {
+            frame(&mut panel, Some(Key::ArrowRight), modifiers);
+            assert_eq!(panel.selected, left);
+        }
+        frame(&mut panel, Some(Key::ArrowRight), Modifiers::NONE);
+        assert_eq!(panel.selected, right);
+        for modifiers in [Modifiers::ALT, Modifiers::SHIFT, command] {
+            frame(&mut panel, Some(Key::ArrowLeft), modifiers);
+            assert_eq!(panel.selected, right);
+        }
+        frame(&mut panel, Some(Key::ArrowLeft), Modifiers::NONE);
+        assert_eq!(panel.selected, left);
+
+        panel.set_query("Item one two");
+        for (modifiers, left_index, right_index) in [
+            (Modifiers::NONE, 5, 7),
+            (Modifiers::ALT, 5, 8),
+            (command, 0, 12),
+            (Modifiers::SHIFT, 5, 7),
+        ] {
+            for (key, expected, row) in [(Key::ArrowLeft, left_index, right), (Key::ArrowRight, right_index, left)] {
+                panel.selected = row;
+                panel.selected_key = None;
+                let mut state = TextEdit::load_state(&ctx, filter).unwrap();
+                state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(6))));
+                TextEdit::store_state(&ctx, filter, state);
+                frame(&mut panel, Some(key), modifiers);
+                assert_eq!(panel.selected, row);
+                let cursor = TextEdit::load_state(&ctx, filter).unwrap().cursor.char_range().unwrap();
+                assert_eq!(cursor.primary.index, CharIndex(expected), "{modifiers:?} {key:?}");
+                assert_eq!(cursor.secondary.index, CharIndex(if modifiers.shift { 6 } else { expected }));
+            }
+        }
+    }
+
+    #[test]
     fn free_keys_with_the_held_modifiers() {
         let used: HashSet<Trigger> = [Trigger::combo(CMD | SHIFT, "Z"), Trigger::combo(CMD | SHIFT, "A")].into_iter().collect();
         let free = free_with(CMD | SHIFT, &used);
@@ -1559,6 +1626,13 @@ mod tests {
         assert!(free_with(SHIFT, &used).is_empty());
         let free = free_with(CMD | CTRL, &used);
         assert!(free.contains(&"T".to_string()));
-        assert!(!free.iter().any(|k| matches!(k.as_str(), "Q" | "Space" | "F")));
+        assert!(!free.iter().any(|k| matches!(k.as_str(), "Q" | "F")));
+        assert!(!free_with(CMD | OPT | SHIFT, &used).iter().any(|k| k == "Q"));
+        assert!(!free_with(CTRL, &used).iter().any(|k| matches!(k.as_str(), "T" | "Y" | "H" | "F" | "B")));
+        for mods in [OPT, OPT | SHIFT] {
+            let free = free_with(mods, &HashSet::from([Trigger::combo(mods, "A")]));
+            assert!(free.iter().any(|k| k == "B"));
+            assert!(!free.iter().any(|k| k == "A"));
+        }
     }
 }

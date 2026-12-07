@@ -722,7 +722,7 @@ fn shortcuts_in_domain(apps: &[AppInfo], domain: &str, v: &plist::Value, file: &
     walk_settings(v, "", 0, &mut found);
     // Unknown formats can have numbered disabled flags without a known mapping to their actions.
     let some_off = d.keys().any(|k| k.to_lowercase().contains("hotkeydisabled"));
-    let rectangle_todo_enabled = d.get("todo").and_then(int_of).is_some_and(|v| v != 0)
+    let rectangle_todo_enabled = d.get("todo").and_then(int_of) == Some(1)
         && d.get("todoApplication").and_then(plist::Value::as_string).is_some_and(|app| !app.trim().is_empty());
     for (path, t) in found {
         if domain == RECTANGLE && matches!(path.as_str(), "toggleTodo" | "reflowTodo") && !rectangle_todo_enabled {
@@ -2491,12 +2491,14 @@ mod tests {
         let count = |prefs: &plist::Dictionary| shortcuts_in_domain(&[], RECTANGLE, &prefs.clone().into(), "test.plist").len();
         assert_eq!(count(&prefs), 0);
         prefs.insert("todoApplication".into(), "Example".into());
-        for off in [None, Some(0.into()), Some(false.into())] {
+        for off in [None, Some(0.into()), Some(false.into()), Some(2.into())] {
             if let Some(value) = off { prefs.insert("todo".into(), value); }
             assert_eq!(count(&prefs), 0);
         }
-        prefs.insert("todo".into(), true.into());
-        assert_eq!(count(&prefs), 2);
+        for enabled in [1.into(), true.into()] {
+            prefs.insert("todo".into(), enabled);
+            assert_eq!(count(&prefs), 2);
+        }
         prefs.remove("todoApplication");
         assert_eq!(count(&prefs), 0);
         prefs.insert("todoApplication".into(), "".into());

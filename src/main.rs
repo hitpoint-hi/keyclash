@@ -34,8 +34,9 @@ mod window;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-fn stdout_result(result: io::Result<()>) {
-    if let Err(error) = result {
+fn write_stdout(write: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Result<()>) {
+    let mut out = io::stdout().lock();
+    if let Err(error) = write(&mut out).and_then(|()| out.flush()) {
         if error.kind() == io::ErrorKind::BrokenPipe {
             std::process::exit(0);
         }
@@ -61,7 +62,7 @@ fn main() -> eframe::Result {
     if let Some(dir) = args.iter().position(|a| a == "--bundle").and_then(|i| args.get(i + 1)) {
         let app = PathBuf::from(dir).join(format!("{}.app", bundle::APP_NAME));
         match bundle::make_bundle(&app) {
-            Ok(()) => stdout_result(writeln!(io::stdout(), "Made {}", app.display())),
+            Ok(()) => write_stdout(|out| writeln!(out, "Made {}", app.display())),
             Err(e) => {
                 eprintln!("{e}");
                 std::process::exit(1);
@@ -73,7 +74,7 @@ fn main() -> eframe::Result {
     // `--install`: make ~/Applications/Keyclash.app from this program and open it.
     if args.iter().any(|a| a == "--install") {
         match bundle::install_and_open() {
-            Ok(p) => stdout_result(writeln!(io::stdout(), "Installed and opened {}", p.display())),
+            Ok(p) => write_stdout(|out| writeln!(out, "Installed and opened {}", p.display())),
             Err(e) => {
                 eprintln!("Install failed: {e}");
                 std::process::exit(1);
@@ -89,14 +90,15 @@ fn main() -> eframe::Result {
             None => layout::read_current(),
         };
         match found {
-            Some(l) => {
-                stdout_result(writeln!(io::stdout(), "{} ({})", l.name, l.id));
+            Some(l) => write_stdout(|out| {
+                writeln!(out, "{} ({})", l.name, l.id)?;
                 for code in layout::CHARACTER_KEYS {
                     let us = keys::keycode_name(code).unwrap_or("?");
                     let now = l.keys.get(&code).map(String::as_str).unwrap_or("(none)");
-                    stdout_result(writeln!(io::stdout(), "{code:>3}  US {us:<3} -> {now}{}", if us == now { "" } else { "   *" }));
+                    writeln!(out, "{code:>3}  US {us:<3} -> {now}{}", if us == now { "" } else { "   *" })?;
                 }
-            }
+                Ok(())
+            }),
             None => eprintln!("no such keyboard layout"),
         }
         return Ok(());
@@ -129,7 +131,7 @@ fn main() -> eframe::Result {
             agent::Session::new(deep).call(name, &input)
         })();
         match result {
-            Ok(value) => stdout_result(writeln!(io::stdout(), "{}", serde_json::to_string_pretty(&value).expect("JSON value"))),
+            Ok(value) => write_stdout(|out| writeln!(out, "{}", serde_json::to_string_pretty(&value).expect("JSON value"))),
             Err(message) => {
                 eprintln!("{}", serde_json::json!({ "error": message }));
                 std::process::exit(1);
@@ -142,9 +144,11 @@ fn main() -> eframe::Result {
     if args.iter().any(|a| a == "--report") {
         let result = agent::run_scan(deep);
         if args.iter().any(|a| a == "--json") {
-            stdout_result(writeln!(io::stdout(), "{}", serde_json::to_string_pretty(&agent::report_json(&result, deep, custom_only)).expect("JSON report")));
+            let json = serde_json::to_string_pretty(&agent::report_json(&result, deep, custom_only)).expect("JSON report");
+            write_stdout(|out| writeln!(out, "{json}"));
         } else {
-            stdout_result(write!(io::stdout(), "{}", report::text(&result, args.iter().any(|a| a == "--dump"), custom_only)));
+            let report = report::text(&result, args.iter().any(|a| a == "--dump"), custom_only);
+            write_stdout(|out| write!(out, "{report}"));
         }
         return Ok(());
     }
@@ -154,7 +158,7 @@ fn main() -> eframe::Result {
         let r = agent::run_scan(deep);
         let md = report::markdown(&r.shortcuts, custom_only);
         match std::fs::write(path, md) {
-            Ok(()) => stdout_result(writeln!(io::stdout(), "Wrote {path}")),
+            Ok(()) => write_stdout(|out| writeln!(out, "Wrote {path}")),
             Err(e) => eprintln!("cannot write {path}: {e}"),
         }
         return Ok(());

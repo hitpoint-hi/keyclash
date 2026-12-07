@@ -12,6 +12,7 @@ use crate::keys::{trigger_text, typed_text};
 use crate::sources::{parse_user_key_equivalent, parse_dash_binding as parse_dash, parse_dash_position, parse_plus_binding as parse_plus};
 use crate::model::*;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -43,30 +44,35 @@ impl Writer {
     }
 }
 
-/// Inspect an installed app's signature at most once per report or tool call.
+/// Inspect an installed app's signature at most once per report or session scan.
 pub struct MenuAccess<'a> {
     apps: &'a [AppInfo],
     containers: PathBuf,
-    signed_sandbox: RefCell<HashMap<String, bool>>,
+    signed_sandbox: Cow<'a, RefCell<HashMap<String, bool>>>,
 }
 
 impl<'a> MenuAccess<'a> {
     pub fn new(apps: &'a [AppInfo]) -> Self {
-        Self { apps, containers: crate::sources::home().join("Library/Containers"), signed_sandbox: RefCell::default() }
+        Self { apps, containers: crate::sources::home().join("Library/Containers"), signed_sandbox: Cow::Owned(RefCell::default()) }
+    }
+
+    pub fn with_cache(apps: &'a [AppInfo], signed_sandbox: &'a RefCell<HashMap<String, bool>>) -> Self {
+        Self { signed_sandbox: Cow::Borrowed(signed_sandbox), ..Self::new(apps) }
     }
 
     fn sandboxed(&self, domain: &str) -> bool {
         if self.containers.join(domain).exists() {
             return true;
         }
-        let mut checked = self.signed_sandbox.borrow_mut();
-        if let Some(&sandboxed) = checked.get(domain) {
+        let domain_key = domain.to_ascii_lowercase();
+        let mut checked = self.signed_sandbox.as_ref().borrow_mut();
+        if let Some(&sandboxed) = checked.get(&domain_key) {
             return sandboxed;
         }
         // macOS may not have created a container for an app that has never run.
         let sandboxed = self.apps.iter().filter(|a| a.bundle.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(domain)))
             .any(|a| sandbox_entitlement(&a.path));
-        checked.insert(domain.to_string(), sandboxed);
+        checked.insert(domain_key, sandboxed);
         sandboxed
     }
 }
@@ -121,7 +127,12 @@ fn menu_writer(s: &Shortcut, domain: &str, menus: &MenuAccess<'_>) -> Result<Wri
     if menus.sandboxed(domain) {
         return Err("This app has sandboxed preferences. Change its App Shortcuts in System Settings, then scan again.".into());
     }
-    menu_equivalent(&s.trigger)?;
+    // An app can supply Globe-F for full screen even though App Shortcuts cannot write fn.
+    if !matches!(&s.trigger, Trigger::Combo { mods, key }
+        if mods & (CMD | OPT | CTRL) != 0 || (*mods == FN && key == "F"))
+    {
+        return Err("A menu shortcut needs ⌘, ⌥ or ⌃.".into());
+    }
     Ok(Writer::MenuKeys { domain: domain.to_string(), title: s.action.clone() })
 }
 
@@ -1001,9 +1012,24 @@ mod tests {
     }
 
     #[test]
-    fn modifierless_menu_binding_has_no_writer() {
-        let s = Shortcut::new("Editor", "Underline", Trigger::combo(0, "U"), Scope::App, Origin::MenuFile).bundle(Some("org.example.fixture"));
-        assert!(writer_for(&s, &MenuAccess::new(&[])).unwrap_err().contains("needs"));
+    fn menu_writer_accepts_existing_chords_that_app_shortcuts_cannot_write() {
+        let containers = tempfile::tempdir().unwrap();
+        let menus = MenuAccess { containers: containers.path().into(), ..MenuAccess::new(&[]) };
+        let domain = "org.example.fixture";
+        let shortcut = |trigger| Shortcut::new("Editor", "Run", trigger, Scope::App, Origin::MenuFile).bundle(Some(domain));
+        let writer = Writer::MenuKeys { domain: domain.into(), title: "Run".into() };
+        for (mods, key) in [(CMD, "Return"), (CMD, "Delete"), (CTRL, "Tab"), (CMD, "Escape"), (CMD, "Space"), (FN, "F")] {
+            let trigger = Trigger::combo(mods, key);
+            assert!(menu_equivalent(&trigger).is_err());
+            assert_eq!(writer_for(&shortcut(trigger), &menus), Ok(writer.clone()), "{mods} {key}");
+        }
+        for trigger in [Trigger::combo(0, "U"), Trigger::combo(SHIFT, "U"), Trigger::ModTap { mods: CMD, taps: 2 }] {
+            assert!(writer_for(&shortcut(trigger), &menus).unwrap_err().contains("needs"));
+        }
+        let s = shortcut(Trigger::combo(CMD, "Return"));
+        assert!(propose(&s, "menu-fixture", &Trigger::combo(CMD, "Space"), &menus).unwrap_err().contains("Space"));
+        std::fs::create_dir(containers.path().join(domain)).unwrap();
+        assert!(writer_for(&s, &menus).unwrap_err().contains("sandboxed"));
     }
 
     #[test]

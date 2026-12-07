@@ -127,14 +127,18 @@ pub fn used_triggers(list: &[Shortcut]) -> HashSet<Trigger> {
 /// Session shortcuts and standard editing keys can be taken even on an empty scan.
 pub fn available_for_suggestion(t: &Trigger, used: &HashSet<Trigger>) -> bool {
     let Trigger::Combo { mods, key } = t else { return false };
+    if mods & !SHIFT == 0 {
+        return false;
+    }
     let reserved = match *mods {
         m if m == (CTRL | CMD) => matches!(key.as_str(), "Q" | "Space" | "F"),
         m if m == (SHIFT | CMD) => key == "Q",
         m if m == (OPT | CMD) => matches!(key.as_str(), "Q" | "Escape"),
+        m if m == (OPT | SHIFT | CMD) => key == "Q",
         FN => matches!(key.as_str(), "H" | "A" | "C" | "N" | "M" | "F" | "Q" | "E"),
         _ => false,
     };
-    !reserved && crate::usage::standard_key(t).is_none() && !used.contains(t)
+    !reserved && crate::usage::standard_shortcut(t).is_none() && !used.contains(t)
 }
 
 /// Up to `n` combinations with the same modifier keys that no app or tool uses, nearest keys first.
@@ -208,7 +212,25 @@ mod tests {
         // D and G next to F are taken, so the nearest free key is R, above F.
         assert_eq!(free[0], Trigger::combo(CTRL | OPT, "R"));
         // A plain key is never suggested.
-        assert!(free_keys_near(&Trigger::combo(0, "F"), &used, 4).is_empty());
+        for mods in [0, SHIFT] {
+            let plain = Trigger::combo(mods, "F");
+            assert!(free_keys_near(&plain, &used, 4).is_empty());
+            assert!(!available_for_suggestion(&plain, &used));
+        }
+    }
+
+    #[test]
+    fn option_character_keys_can_be_suggested() {
+        for mods in [OPT, OPT | SHIFT] {
+            let used = HashSet::from([Trigger::combo(mods, "G")]);
+            let free = free_keys_near(&Trigger::combo(mods, "F"), &used, 4);
+            assert_eq!(free.len(), 4);
+            for trigger in free {
+                assert_eq!(trigger.mods(), mods);
+                assert!(!used.contains(&trigger));
+                assert_eq!(crate::usage::standard_key(&trigger), Some("Types a special character"));
+            }
+        }
     }
 
     #[test]
@@ -220,6 +242,8 @@ mod tests {
             (FN, "Left", "HACNMFQE"),
             (CMD | SHIFT, "T", "QZ"),
             (CMD | OPT, "T", "Q"),
+            (CMD | OPT | SHIFT, "T", "Q"),
+            (CMD, "T", "ACVXZ"),
         ] {
             let free = free_keys_near(&Trigger::combo(mods, near), &used, usize::MAX);
             assert!(free.contains(&Trigger::combo(mods, "1")));
@@ -229,5 +253,6 @@ mod tests {
         }
         assert!(!available_for_suggestion(&Trigger::combo(OPT | CMD, "Escape"), &used));
         assert!(!available_for_suggestion(&Trigger::combo(CTRL | CMD, "Space"), &used));
+        assert!(!available_for_suggestion(&Trigger::combo(CMD, "Tab"), &used));
     }
 }

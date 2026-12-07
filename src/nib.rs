@@ -471,7 +471,10 @@ pub fn find_menu_nibs(app: &Path) -> Vec<PathBuf> {
         out.push(nib);
     }
     if let Some(name) = declared("NSMainStoryboardFile") {
-        let name = name.strip_suffix(".storyboard").unwrap_or(name);
+        let name = match name.rsplit_once('.') {
+            Some((stem, extension)) if extension.eq_ignore_ascii_case("storyboard") => stem,
+            _ => name,
+        };
         if let Some(board) = named_resource(&dirs, &resource_filename(name, "storyboardc")) {
             let meta = plist::Value::from_file(board.join("Info.plist")).ok();
             let meta = meta.as_ref().and_then(plist::Value::as_dictionary);
@@ -520,7 +523,9 @@ fn only_the_main_interface_contributes_menu_nibs() {
     let mapping = Dictionary::from_iter([("MainMenu", Value::from("ApplicationScene"))]);
     let meta = Dictionary::from_iter([("NSStoryboardMainMenu", "MainMenu".into()), ("NSViewControllerIdentifiersToNibNames", Value::Dictionary(mapping))]);
     Value::Dictionary(meta).to_file_binary(board.join("Info.plist")).unwrap();
-    let info_dict = Dictionary::from_iter([("NSMainStoryboardFile", Value::from("Main"))]);
-    Value::Dictionary(info_dict).to_file_xml(info).unwrap();
-    assert_eq!(find_menu_nibs(app.path()), [menu]);
+    for name in ["Main", "Main.storyboard", "Main.StoryBoard", "Main.storyboardc"] {
+        let info_dict = Dictionary::from_iter([("NSMainStoryboardFile", Value::from(name))]);
+        Value::Dictionary(info_dict).to_file_xml(&info).unwrap();
+        assert_eq!(find_menu_nibs(app.path()), [menu.clone()], "{name}");
+    }
 }
