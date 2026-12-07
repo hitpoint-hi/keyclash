@@ -11,19 +11,19 @@
     <meta property="og:url" content="https://keyclash.app/" />
     <meta property="og:title" content="Keyclash | macOS Keyboard Shortcut Conflict Finder" />
     <meta property="og:description" content="Find which Mac apps use a shortcut, spot system-wide conflicts, and see free keys. Keyclash is free and open source for macOS." />
-    <meta property="og:image" content="https://keyclash.app/share.jpg?v=0.1.5" />
+    <meta property="og:image" content="https://keyclash.app/share.jpg?v=0.1.6" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
     <meta property="og:image:alt" content="Keyclash for Mac social preview" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="Keyclash | macOS Keyboard Shortcut Conflict Finder" />
     <meta name="twitter:description" content="Find which Mac apps use a shortcut, spot system-wide conflicts, and see free keys. Keyclash is free and open source for macOS." />
-    <meta name="twitter:image" content="https://keyclash.app/share.jpg?v=0.1.5" />
+    <meta name="twitter:image" content="https://keyclash.app/share.jpg?v=0.1.6" />
     <meta name="twitter:image:alt" content="Keyclash for Mac social preview" />
     <link rel="icon" href="logo-192.png" type="image/png" />
     <link rel="apple-touch-icon" href="icon-512.png" />
     <meta name="theme-color" content="#f4f6fa" />
-    <link rel="stylesheet" href="homepage.css?v=0.1.5" />
+    <link rel="stylesheet" href="homepage.css?v=0.1.6" />
     <link rel="preload" href="fonts/schibsted-grotesk.woff2" as="font" type="font/woff2" crossorigin />
     <script type="application/ld+json">
       {
@@ -38,8 +38,8 @@
             "description": "Find which Mac apps use a shortcut, spot system-wide conflicts, and see free keys. Keyclash is free and open source for macOS.",
             "applicationCategory": "UtilitiesApplication",
             "operatingSystem": "macOS 11 or later",
-            "softwareVersion": "0.1.5",
-            "image": "https://keyclash.app/share.jpg?v=0.1.5",
+            "softwareVersion": "0.1.6",
+            "image": "https://keyclash.app/share.jpg?v=0.1.6",
             "license": "https://github.com/hitpoint-hi/keyclash/blob/main/LICENSE",
             "codeRepository": "https://github.com/hitpoint-hi/keyclash",
             "downloadUrl": "https://github.com/hitpoint-hi/keyclash/releases/latest/download/Keyclash.zip",
@@ -79,7 +79,7 @@
                 "name": "Does Keyclash collect telemetry or upload shortcuts?",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "Keyclash includes no telemetry. Scans, optional press counts, and backups stay on your Mac. The optional update check reads public release information from keyclash.app starting in v0.1.6. Version 0.1.5 checks GitHub. An external agent you connect can receive tool results."
+                  "text": "Keyclash includes no telemetry. Scans, optional press counts, and backups stay on your Mac. The optional update check reads public release information from keyclash.app/version.json. An external agent you connect can receive tool results."
                 }
               },
               {
@@ -87,7 +87,7 @@
                 "name": "Can Keyclash read Raycast hotkeys?",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "Keyclash has no dedicated Raycast parser. It can show other scanned bindings that use the same keys. See the Raycast troubleshooting guide and follow Issue #13 for Raycast, BetterTouchTool, and Keyboard Maestro support."
+                  "text": "Keyclash reads Raycast's launcher hotkey when it is stored in plaintext preferences. Check Raycast Settings for command and extension hotkeys."
                 }
               },
               {
@@ -138,7 +138,7 @@
             >
           </div>
           <p class="release">
-            <span class="dot"></span>v0.1.5 <span>·</span> macOS 11+ <span>·</span> Free &amp; open source
+            <span class="dot"></span>v0.1.6 <span>·</span> macOS 11+ <span>·</span> Free &amp; open source
           </p>
           <a class="product-hunt-link" href="https://www.producthunt.com/products/keyclash-2">Featured on Product Hunt ↗</a>
         </div>
@@ -175,7 +175,7 @@
         <div>VS Code, Cursor, and Windsurf</div>
         <div>Keyclash Peek</div>
         <p class="sources-next">
-          Keyclash v0.1.5 scans <a href="/guides/macos-services-pbs-plist-shortcuts/">macOS Services and Quick Actions (pbs.plist)</a>.
+          Keyclash scans <a href="/guides/macos-services-pbs-plist-shortcuts/">macOS Services and Quick Actions (pbs.plist)</a>.
         </p>
       </div>
       <section class="launch wrap section" id="launch" aria-labelledby="launch-h">
@@ -334,7 +334,7 @@
               Use counting starts off. When enabled, it records combinations with a modifier, the app, and the
               day. Your typed text stays out of the log.
             </p>
-            <p class="aside">Update checks read keyclash.app/version.json starting in v0.1.6. Version 0.1.5 checks GitHub. You can turn off automatic checks in Settings.</p>
+            <p class="aside">Update checks read keyclash.app/version.json. You can turn off automatic checks in Settings.</p>
             <p class="aside">If you connect an external agent, its client receives the tool results.</p>
           </div>
         </div>
@@ -361,11 +361,11 @@
           </details>
           <details>
             <summary>Does Keyclash collect telemetry or upload shortcuts?</summary>
-            <p>Keyclash includes no telemetry. Scans, optional press counts, and backups stay on your Mac. The optional update check reads public release information from keyclash.app starting in v0.1.6. Version 0.1.5 checks GitHub. An external agent you connect can receive tool results.</p>
+            <p>Keyclash includes no telemetry. Scans, optional press counts, and backups stay on your Mac. The optional update check reads public release information from keyclash.app/version.json. An external agent you connect can receive tool results.</p>
           </details>
           <details>
             <summary>Can Keyclash read Raycast hotkeys?</summary>
-            <p>Keyclash has no dedicated Raycast parser. It can show other scanned bindings that use the same keys. See the <a href="/guides/raycast-hotkey-conflict/">Raycast troubleshooting guide</a> and follow <a href="https://github.com/hitpoint-hi/keyclash/issues/13">Issue #13</a> for Raycast, BetterTouchTool, and Keyboard Maestro support.</p>
+            <p>Keyclash reads Raycast's launcher hotkey when it is stored in plaintext preferences. Check Raycast Settings for command and extension hotkeys. <a href="/guides/raycast-hotkey-conflict/">Fix a Raycast hotkey conflict.</a></p>
           </details>
           <details>
             <summary>Is this the Keyclash game on Steam?</summary>

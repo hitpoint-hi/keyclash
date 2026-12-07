@@ -23,7 +23,7 @@ Keyclash is a free, MIT-licensed Mac utility for Apple Silicon and Intel. It is 
 
 ## Install
 
-The current release is **v0.1.5**. It runs on macOS 11 or later. The universal app supports Apple Silicon and Intel, is signed with an Apple Developer ID, and is notarized by Apple. Testing so far covers one Apple Silicon Mac on macOS 27.
+The current release is **v0.1.6**. It runs on macOS 11 or later. The universal app supports Apple Silicon and Intel, is signed with an Apple Developer ID, and is notarized by Apple. Testing so far covers one Apple Silicon Mac on macOS 27.
 
 **Homebrew**
 
@@ -41,7 +41,7 @@ Download [Keyclash.zip](https://github.com/hitpoint-hi/keyclash/releases/latest/
 
 ## Updates
 
-Starting in v0.1.6, the installed app checks keyclash.app/version.json automatically at most once a day. Version 0.1.5 checks GitHub. When an update is available, use the banner to copy the Homebrew upgrade command or download the new version. **Skip this version** hides that release. You can check manually or turn off automatic checks under **Settings → Updates**.
+The installed app checks `keyclash.app/version.json` automatically at most once every 24 hours. When an update is available, use the banner to copy the Homebrew upgrade command or download the new version. **Skip this version** hides that release. You can check manually or turn off automatic checks under **Settings → Updates**.
 
 Quit Keyclash before you update.
 
@@ -65,6 +65,14 @@ If you upgrade from 0.1.0, macOS may ask for Accessibility permission again beca
 - Menu files inside app bundles, shortcuts found in Electron app code, and live menus of open apps with Accessibility permission. Keyclash can reuse previously read menus for the same installed app version.
 
 **Where we looked** shows the scan results for each source. A shortcut assignment can exist even when the app or action is inactive.
+
+### New in v0.1.6
+
+- **Launcher and automation shortcuts.** Scan Keyboard Maestro macro hotkeys, BetterTouchTool keyboard shortcuts, and Raycast's launcher hotkey when it is stored in plaintext preferences. [#19](https://github.com/hitpoint-hi/keyclash/pull/19)
+- **Installed tools only.** Keyclash ignores shortcut configs left by uninstalled tools. [#20](https://github.com/hitpoint-hi/keyclash/pull/20)
+- **Fewer false conflicts.** The scanner treats omitted `NIBArchive` modifier masks as zero and limits nib scans to main menus. It skips cleared Rectangle defaults and respects Rectangle's Todo Mode setting. The quick scan reads sandboxed MacShot and Maccy preferences. Conflict checks use the running state of Keyboard Maestro Engine and shortcut daemons and show distinct same-app duplicates. [#21](https://github.com/hitpoint-hi/keyclash/pull/21), [#22](https://github.com/hitpoint-hi/keyclash/pull/22)
+- **More accurate shortcuts and free keys.** Keyclash reads OmniWM Luau and editor JSONC configs and improves detection for Tinycast and 1Password 8. Free-key results match the active keyboard layout, including Colemak. Suggestions exclude reserved combinations. Peek supports selecting and replacing its filter text. [#21](https://github.com/hitpoint-hi/keyclash/pull/21), [#22](https://github.com/hitpoint-hi/keyclash/pull/22), [#23](https://github.com/hitpoint-hi/keyclash/pull/23)
+- **Update banner.** Keyclash checks `keyclash.app/version.json` for releases. It saves the last check time across restarts and waits 24 hours before checking again automatically. The banner lets Homebrew users copy the upgrade command and ZIP users download the new version. **Skip this version** hides that release. [#24](https://github.com/hitpoint-hi/keyclash/pull/24)
 
 ### New in v0.1.5
 
@@ -102,7 +110,7 @@ Accessibility lets Keyclash read live menus, listen for the double-Command gestu
 
 ### Does Keyclash send my shortcut data anywhere?
 
-Keyclash includes no analytics or telemetry. Starting in v0.1.6, the optional update check reads keyclash.app/version.json. Version 0.1.5 checks GitHub. The site receives the usual connection information, including your IP address, and the request identifies Keyclash as the client. Disable automatic checks in **Settings → Updates**. An external agent you connect can receive the tool results.
+Keyclash includes no analytics or telemetry. The optional update check reads `keyclash.app/version.json`. The site receives the usual connection information, including your IP address, and the request identifies Keyclash as the client. Disable automatic checks in **Settings → Updates**. An external agent you connect can receive the tool results.
 
 ### Does Keyclash read Raycast, Alfred, BetterTouchTool, Keyboard Maestro, or Hammerspoon shortcuts?
 
