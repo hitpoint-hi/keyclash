@@ -99,6 +99,11 @@ pub struct Shortcut {
     pub detail: String,
     pub enabled: bool,
     pub estimated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passthrough: bool,
+    /// Process that registers the shortcut when it differs from its owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_owner: Option<String>,
     /// Source evidence that overrides the classification inferred from `origin`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     custom_binding: Option<bool>,
@@ -120,12 +125,18 @@ impl Shortcut {
             detail: String::new(),
             enabled: true,
             estimated: false,
+            passthrough: false,
+            runtime_owner: None,
             custom_binding: None,
             retained_menu: false,
         }
     }
     pub fn bundle(mut self, b: Option<&str>) -> Self {
         self.bundle = b.map(|s| s.to_string());
+        self
+    }
+    pub fn registered_by(mut self, runtime_owner: &str) -> Self {
+        self.runtime_owner = Some(runtime_owner.to_owned());
         self
     }
     pub fn in_apps(mut self, context: AppContext) -> Self {

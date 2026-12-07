@@ -18,6 +18,48 @@ pub struct ScanResult {
     /// Legacy remembered rows may come from partial scans. Only verified menus replace static rows.
     pub verified_remembered: HashSet<String>,
     pub ax_trusted: bool,
+    pub running_helpers: HashSet<String>,
+}
+
+impl ScanResult {
+    pub fn not_running(&self) -> HashSet<String> {
+        let open: HashSet<_> = self.apps.iter().filter(|a| a.running)
+            .filter_map(|a| a.bundle.as_ref().map(|b| b.to_ascii_lowercase())).collect();
+        let mut closed: HashSet<_> = self.apps.iter().filter_map(|a| a.bundle.as_ref())
+            .map(|b| b.to_ascii_lowercase()).filter(|b| !open.contains(b)).collect();
+        for id in [crate::launchers::KM_ENGINE, KARABINER_DAEMON, "skhd"] {
+            if !self.running_helpers.contains(id) {
+                closed.insert(id.to_ascii_lowercase());
+            }
+        }
+        for s in &self.shortcuts {
+            if let Some(AppContext::Only(targets)) = &s.app_context {
+                closed.extend(targets.iter().map(|b| b.to_ascii_lowercase()).filter(|b| !open.contains(b)));
+            }
+        }
+        // Config readers use stable owner IDs for the debug/development variants too.
+        for (owner, variant) in [(crate::remap::AEROSPACE, "bobko.aerospace.debug"),
+            (crate::remap::OMNIWM, "com.barut.OmniWM.dev")] {
+            if has_app(&self.apps, owner) || has_app(&self.apps, variant) {
+                let owner = owner.to_ascii_lowercase();
+                if open.contains(&owner) || open.contains(&variant.to_ascii_lowercase()) {
+                    closed.remove(&owner);
+                } else {
+                    closed.insert(owner);
+                }
+            }
+        }
+        closed
+    }
+}
+
+fn quick_settings(apps: &[AppInfo], library: &std::path::Path) -> [(Vec<Shortcut>, SourceNote); 2] {
+    let flat = settings_shortcuts_at(apps, &library.join("Preferences"));
+    // A custom menu shortcut can be in the flat plist while the app stores hotkeys in its container.
+    let already = flat.0.iter().filter(|s| s.scope != Scope::App)
+        .filter_map(|s| s.bundle.as_ref().map(|b| b.to_ascii_lowercase())).collect();
+    let sandbox = container_settings_at(apps, &already, &library.join("Containers"));
+    [flat, sandbox]
 }
 
 /// Fast sources: files on disk only. Runs before the first frame.
@@ -26,24 +68,24 @@ pub fn quick_scan() -> ScanResult {
     let lap = |what: &str| if std::env::var("SA_TIME").is_ok() { eprintln!("{what}: {:?}", t0.elapsed()) };
     let mut apps = installed_apps();
     lap("apps");
-    let running: HashSet<String> = running_apps()
-        .into_iter()
-        .map(|(_, p)| std::fs::canonicalize(&p).map(|c| c.to_string_lossy().to_string()).unwrap_or(p))
-        .collect();
-    for a in apps.iter_mut() {
-        a.running = running.contains(&a.path);
+    let processes = running_programs();
+    let running: HashSet<_> = processes.iter().filter_map(|(_, p)| app_of_program(p))
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.into())).collect();
+    for app in &mut apps {
+        app.running = running.contains(std::path::Path::new(&app.path));
     }
-    let mut r = ScanResult { ax_trusted: crate::ax::is_trusted(), ..Default::default() };
+    let running_helpers = processes.iter().filter_map(|(_, p)| helper_id(p).map(str::to_owned)).collect();
+    let mut r = ScanResult { running_helpers, ax_trusted: crate::ax::is_trusted(), ..Default::default() };
 
     lap("running");
     let apps_ref = &apps;
-    let ((sys, sys_note), (set, set_note), cfg, launcher_sources) = std::thread::scope(|sc| {
+    let ((sys, sys_note), settings, cfg, launcher_sources) = std::thread::scope(|sc| {
         let h_sys = sc.spawn(|| {
             let (mut s, n) = system_shortcuts();
             s.extend(fn_key_usage());
             (s, n)
         });
-        let h_set = sc.spawn(|| settings_shortcuts(apps_ref));
+        let h_set = sc.spawn(|| quick_settings(apps_ref, &home().join("Library")));
         let h_launchers = sc.spawn(|| crate::launchers::read(&home(), apps_ref));
         let h_cfg = sc.spawn(|| {
             let mut cfg = tool_config_shortcuts(apps_ref, &home());
@@ -60,8 +102,10 @@ pub fn quick_scan() -> ScanResult {
     r.shortcuts.extend(services);
     r.notes.push(services_note);
     let rect = rectangle_defaults(&apps);
-    r.shortcuts.extend(set);
-    r.notes.push(set_note);
+    for (rows, note) in settings {
+        r.shortcuts.extend(rows);
+        r.notes.push(note);
+    }
     let rn = rect.len();
     r.shortcuts.extend(rect);
     if rn > 0 {
@@ -125,18 +169,11 @@ pub fn quick_scan() -> ScanResult {
     r
 }
 
-/// Slow sources: Electron bundles, sandboxed settings and live menus. Runs in the background.
+/// Slow sources: Electron bundles and live menus. Runs in the background.
 pub fn deep_scan(base: &ScanResult) -> ScanResult {
     let mut r = ScanResult { apps: base.apps.clone(), ax_trusted: crate::ax::is_trusted(), ..Default::default() };
     let (el, n) = electron_shortcuts(&r.apps);
     r.shortcuts.extend(el);
-    r.notes.push(n);
-
-    let already: HashSet<String> = std::fs::read_dir(home().join("Library/Preferences"))
-        .map(|rd| rd.flatten().filter_map(|e| e.path().file_stem().map(|s| s.to_string_lossy().to_string())).collect())
-        .unwrap_or_default();
-    let (cs, n) = container_settings_shortcuts(&r.apps, &already);
-    r.shortcuts.extend(cs);
     r.notes.push(n);
 
     let (live, bundles, incomplete, n) = live_menu_shortcuts(&r.apps);
@@ -351,6 +388,58 @@ pub fn merge(quick: &ScanResult, deep: Option<&ScanResult>) -> ScanResult {
 #[cfg(test)]
 mod learn_tests {
     use super::*;
+
+    #[test]
+    fn running_omniwm_dev_keeps_the_stable_owner_active() {
+        let mut scan = ScanResult {
+            apps: vec![AppInfo {
+                bundle: Some("com.barut.OmniWM.dev".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(scan.not_running().contains("com.barut.omniwm"));
+
+        scan.apps[0].running = true;
+        assert!(!scan.not_running().contains("com.barut.omniwm"));
+    }
+
+    #[test]
+    fn quick_settings_reads_container_when_flat_plist_has_no_shortcuts() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "example.sandbox";
+        let app = AppInfo { bundle: Some(id.into()), ..Default::default() };
+        let container = root.path().join(format!("Containers/{id}/Data/Library/Preferences"));
+        let prefs = root.path().join("Preferences");
+        std::fs::create_dir_all(&container).unwrap();
+        std::fs::create_dir(&prefs).unwrap();
+        let file = format!("{id}.plist");
+        let mut values = plist::Dictionary::new();
+        values.insert("hotkeyKeyCode".into(), 5.into());
+        values.insert("hotkeyModifiers".into(), 768.into());
+        let values = plist::Value::Dictionary(values);
+        values.to_file_xml(container.join(&file)).unwrap();
+        for bytes in [b"<plist><dict/></plist>".as_slice(), b"not a plist"] {
+            std::fs::write(prefs.join(&file), bytes).unwrap();
+            let [(flat, _), (sandbox, _)] = quick_settings(std::slice::from_ref(&app), root.path());
+            assert!(flat.is_empty());
+            assert_eq!(sandbox.len(), 1);
+            assert_eq!(sandbox[0].owner(), id);
+        }
+        let mut menus = plist::Dictionary::new();
+        menus.insert("Print".into(), "@p".into());
+        let mut flat_override = plist::Dictionary::new();
+        flat_override.insert("NSUserKeyEquivalents".into(), plist::Value::Dictionary(menus));
+        plist::Value::Dictionary(flat_override).to_file_xml(prefs.join(&file)).unwrap();
+        let [(flat, _), (sandbox, _)] = quick_settings(std::slice::from_ref(&app), root.path());
+        assert_eq!(flat[0].action, "Print");
+        assert_eq!(sandbox.len(), 1, "the flat menu override masked the container hotkey");
+
+        values.to_file_xml(prefs.join(&file)).unwrap();
+        let [(flat, _), (sandbox, _)] = quick_settings(&[app], root.path());
+        assert_eq!(flat.len(), 1);
+        assert!(sandbox.is_empty());
+    }
 
     fn item(action: &str, origin: Origin) -> Shortcut {
         Shortcut::new("Word", action, Trigger::combo(CMD, "K"), Scope::App, origin).bundle(Some("com.microsoft.Word"))

@@ -88,6 +88,7 @@ fn parse(root: &Value, path: &Path) -> Option<Vec<Shortcut>> {
                 let mods = mods_from_carbon(flags) | if flags & CARBON_FN != 0 { FN } else { 0 };
                 let Some(trigger) = keys(code, mods) else { continue };
                 let mut shortcut = row(APP, KM, name, trigger, path)
+                    .registered_by(super::KM_ENGINE)
                     .detail(format!("{} · {group_name} › {name}", path.display()));
                 if let Some(context) = context.clone() {
                     shortcut = shortcut.in_apps(context);

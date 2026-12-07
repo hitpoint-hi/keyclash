@@ -11,6 +11,7 @@ pub enum FixAction {
     OpenFile(String),
     /// Open System Settings › Keyboard.
     KeyboardSettings,
+    OpenSettings,
     /// Open the app that owns the hotkey (bundle id).
     OpenApp(String),
     Nothing,
@@ -27,7 +28,11 @@ pub struct Fix {
 
 /// Where the person changes this shortcut.
 pub fn fix_for(s: &Shortcut) -> Fix {
+    if s.bundle.as_deref() == Some(crate::bundle::BUNDLE_ID) && s.origin == Origin::AppSettings && s.scope == Scope::Global {
+        return Fix { label: "Open Settings", how: "Change the Peek shortcut in Keyclash › Settings › Peek.".into(), action: FixAction::OpenSettings };
+    }
     let app_action = || match &s.bundle {
+        Some(b) if b == crate::bundle::BUNDLE_ID => FixAction::OpenSettings,
         Some(b) if b != "*" && b != crate::sources::MACOS && b.contains('.') => FixAction::OpenApp(b.clone()),
         _ => FixAction::Nothing,
     };
@@ -102,11 +107,12 @@ fn menu_fix(s: &Shortcut) -> Fix {
     }
 }
 
-pub fn run(action: &FixAction) {
+pub fn run(action: &FixAction, open_settings: impl FnOnce()) {
     let _ = match action {
         FixAction::OpenFile(p) => Command::new("/usr/bin/open").args(["-t", p]).spawn(),
         FixAction::KeyboardSettings => Command::new("/usr/bin/open").arg("x-apple.systempreferences:com.apple.Keyboard-Settings.extension").spawn(),
         FixAction::OpenApp(b) => Command::new("/usr/bin/open").args(["-b", b]).spawn(),
+        FixAction::OpenSettings => return open_settings(),
         FixAction::Nothing => return,
     };
 }
@@ -167,6 +173,17 @@ pub fn free_keys_near(t: &Trigger, used: &HashSet<Trigger>, n: usize) -> Vec<Tri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyclash_peek_opens_its_settings_window() {
+        let row = Shortcut::new("Keyclash", "Peek", Trigger::ModTap { mods: CMD, taps: 2 }, Scope::Global, Origin::AppSettings)
+            .bundle(Some(crate::bundle::BUNDLE_ID));
+        let action = fix_for(&row).action;
+        assert_eq!(action, FixAction::OpenSettings);
+        let mut opened = false;
+        run(&action, || opened = true);
+        assert!(opened);
+    }
 
     #[test]
     fn where_to_change() {

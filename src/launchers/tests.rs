@@ -53,6 +53,39 @@ fn named<'a>(rows: &'a [Shortcut], name: &str) -> &'a Shortcut {
 }
 
 #[test]
+fn keyboard_maestro_macros_follow_the_nested_engine_independently_of_the_editor() {
+    use crate::{scan::ScanResult, sources::{helper_id, app_of_program}};
+    let engine = "/Applications/Keyboard Maestro.app/Contents/MacOS/Keyboard Maestro Engine.app/Contents/MacOS/Keyboard Maestro Engine";
+    assert_eq!(helper_id(engine), Some(KM_ENGINE));
+    assert!(app_of_program(engine).is_none());
+    let editor = "/Applications/Keyboard Maestro.app/Contents/MacOS/Keyboard Maestro";
+    assert!(helper_id(editor).is_none());
+    assert!(app_of_program(editor).is_some());
+    let home = tempfile::tempdir().unwrap();
+    put(home.path(), KM_FILE, KM_PLIST);
+    let (rows, _) = one_source(home.path());
+    let row = rows.iter().find(|s| s.scope == Scope::Global && s.app_context.is_none()).unwrap();
+    for (engine_open, editor_open) in [(true, false), (false, true)] {
+        let mut scan = ScanResult::default();
+        scan.apps.push(AppInfo { bundle: Some(KM.into()), running: editor_open, ..Default::default() });
+        if engine_open { scan.running_helpers.insert(helper_id(engine).unwrap().into()); }
+        assert_eq!(conflicts::idle_tool(row, &scan.not_running()), !engine_open);
+        assert_eq!(fix_for(row).action, FixAction::OpenApp(KM.into()));
+    }
+}
+
+#[test]
+fn disabled_btt_ignores_exports_even_without_a_database() {
+    let home = tempfile::tempdir().unwrap();
+    put(home.path(), &format!("{BTT_DIR}/work.bttpreset"), BTT_EXPORT);
+    put(home.path(), &format!("Library/Preferences/{BTT}.plist"),
+        b"<plist><dict><key>BTTDisabled</key><true/></dict></plist>");
+    let (rows, note) = one_source(home.path());
+    assert!(rows.is_empty());
+    assert!(note.ok && note.status.contains("disabled"));
+}
+
+#[test]
 fn orphaned_launcher_settings_do_not_report_hotkeys_or_source_notes() {
     let home = tempfile::tempdir().unwrap();
     put(home.path(), KM_FILE, KM_PLIST);

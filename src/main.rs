@@ -156,7 +156,7 @@ fn main() -> eframe::Result {
     // `--export <file.md>`: write the clash list as Markdown (no window). Add `--deep` for live menus.
     if let Some(path) = args.iter().position(|a| a == "--export").and_then(|i| args.get(i + 1)) {
         let r = agent::run_scan(deep);
-        let md = report::markdown(&r.shortcuts, custom_only);
+        let md = report::markdown(&r, custom_only);
         match std::fs::write(path, md) {
             Ok(()) => write_stdout(|out| writeln!(out, "Wrote {path}")),
             Err(e) => eprintln!("cannot write {path}: {e}"),

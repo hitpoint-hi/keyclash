@@ -171,7 +171,9 @@ pub fn also_active(all: &[Shortcut], bundle: &str, not_running: &HashSet<String>
         .iter()
         .filter(|s| other_tool_hotkey_applies(s, bundle))
         .filter(|s| !crate::conflicts::idle_tool(s, not_running))
-        .filter(|s| !(s.bundle.as_deref() == Some(crate::sources::MACOS) && crate::conflicts::mirrored_by_menus(&s.trigger)))
+        .filter(|s| !(s.bundle.as_deref() == Some(crate::sources::MACOS) && all.iter().any(|menu|
+            menu.enabled && menu.scope == Scope::App && menu.app_context.is_none() && menu.applies_in(bundle)
+                && menu.trigger == s.trigger && crate::conflicts::mirrored_by_menus(&s.action, &menu.action))))
         .cloned()
         .collect();
     // Other tools first, macOS last; by tool, then by keys.
@@ -195,19 +197,20 @@ pub struct Taker {
 impl Taker {
     /// False when macOS and the app's own menu item do the same thing (Minimize, Fill, Center…).
     /// This is the rule the Conflicts list uses.
-    pub fn blocks(&self, t: &Trigger, action: &str) -> bool {
+    pub fn blocks(&self, action: &str) -> bool {
         match &self.macos_action {
-            Some(a) => !(crate::conflicts::mirrored_by_menus(t) || *a == action.to_lowercase()),
+            Some(a) => !crate::conflicts::mirrored_by_menus(a, action),
             None => true,
         }
     }
 }
 
 /// Other tools' shortcuts that can take the key first in this app.
-pub fn taken_by(all: &[Shortcut], bundle: &str) -> HashMap<Trigger, Taker> {
+pub fn taken_by(all: &[Shortcut], bundle: &str, not_running: &HashSet<String>) -> HashMap<Trigger, Vec<Taker>> {
     let mut m = HashMap::new();
-    for s in all.iter().filter(|s| other_tool_hotkey_applies(s, bundle)) {
-        m.entry(s.trigger.clone()).or_insert_with(|| Taker {
+    for s in all.iter().filter(|s| other_tool_hotkey_applies(s, bundle)
+        && !s.estimated && !s.passthrough && !crate::conflicts::idle_tool(s, not_running)) {
+        m.entry(s.trigger.clone()).or_insert_with(Vec::new).push(Taker {
             app: s.app.clone(),
             text: format!("{}: {}", s.app, s.action),
             macos_action: (s.bundle.as_deref() == Some(crate::sources::MACOS)).then(|| s.action.to_lowercase()),
@@ -418,7 +421,7 @@ pub enum RowEvent {
 pub struct RowsView<'a> {
     pub entries: &'a [Entry<'a>],
     pub cols: &'a [Vec<Line>],
-    pub taken: &'a HashMap<Trigger, Taker>,
+    pub taken: &'a HashMap<Trigger, Vec<Taker>>,
     pub held: u8,
     pub uses: &'a HashMap<Trigger, u32>,
     pub selected: Option<usize>,
@@ -497,7 +500,7 @@ fn row(ui: &mut egui::Ui, v: &RowsView, i: usize, row_h: f32, cap_size: f32) -> 
     let hit = matches_held(&s.trigger, v.held);
     let flashing = v.flash.is_some_and(|f| *f == s.trigger);
     let selected = v.selected == Some(i);
-    let taker = if e.other_tool { None } else { v.taken.get(&s.trigger).filter(|k| k.blocks(&s.trigger, &s.action)) };
+    let taker = if e.other_tool { None } else { v.taken.get(&s.trigger).and_then(|tools| tools.iter().find(|k| k.blocks(&s.action))) };
     let uses = if e.other_tool { 0 } else { v.uses.get(&s.trigger).copied().unwrap_or(0) };
     let dim = v.held != 0 && !hit && !flashing;
     let color = if dim {
@@ -641,7 +644,7 @@ pub fn fit_columns(list: &[Entry], width: f32, height: f32, font: f32) -> usize 
 
 /// The grouped view of one app, for the By app tab. Hidden rows show in their own group, so they
 /// can be shown again. `query` filters like Peek; `uses` gives the press counts.
-pub fn draw_groups(ui: &mut egui::Ui, items: &[Shortcut], taken: &HashMap<Trigger, Taker>, held: u8, query: &str, uses: &HashMap<Trigger, u32>) {
+pub fn draw_groups(ui: &mut egui::Ui, items: &[Shortcut], taken: &HashMap<Trigger, Vec<Taker>>, held: u8, query: &str, uses: &HashMap<Trigger, u32>) {
     let t = th();
     let list = entries(items, &[], query, true);
     if list.is_empty() {
@@ -794,7 +797,7 @@ pub struct Panel {
     /// System-wide hotkeys of other open tools.
     pub extra: Vec<Shortcut>,
     pub source: String,
-    pub taken_by: HashMap<Trigger, Taker>,
+    pub taken_by: HashMap<Trigger, Vec<Taker>>,
     pub live_rx: Option<mpsc::Receiver<(Vec<Shortcut>, bool)>>,
     pub first_frame: bool,
     /// Opened by holding ⌘: closes when all modifier keys are released.
@@ -837,7 +840,7 @@ impl Panel {
         let items = app_items(all, &app.bundle);
         let extra = also_active(all, &app.bundle, not_running);
         let source = items.first().map(|s| s.origin.label().to_string()).unwrap_or_else(|| "nothing read yet".into());
-        let taken_by = taken_by(all, &app.bundle);
+        let taken_by = taken_by(all, &app.bundle, not_running);
         if let Some(p) = &app.path {
             crate::icons::register(&app.bundle, p);
         }
@@ -1342,11 +1345,11 @@ mod tests {
             Shortcut::new("macOS", "Center", t.clone(), Scope::Global, Origin::SystemSettings).bundle(Some(crate::sources::MACOS)),
             Shortcut::new("OmniWM", "Toggle", Trigger::combo(OPT, "T"), Scope::Global, Origin::ConfigFile).bundle(Some("com.barut.OmniWM")),
         ];
-        let taken = taken_by(&all, "com.apple.finder");
-        assert!(!taken[&t].blocks(&t, "Center"));
-        assert!(taken[&t].blocks(&t, "Centre Text"));
-        assert!(taken[&Trigger::combo(OPT, "T")].blocks(&Trigger::combo(OPT, "T"), "Aspect Ratio Grid"));
-        assert_eq!(taken[&Trigger::combo(OPT, "T")].app, "OmniWM");
+        let taken = taken_by(&all, "com.apple.finder", &HashSet::new());
+        assert!(!taken[&t][0].blocks("Center"));
+        assert!(taken[&t][0].blocks("Centre Text"));
+        assert!(taken[&Trigger::combo(OPT, "T")][0].blocks("Aspect Ratio Grid"));
+        assert_eq!(taken[&Trigger::combo(OPT, "T")][0].app, "OmniWM");
     }
 
     #[test]
@@ -1358,10 +1361,10 @@ mod tests {
         let mut mode = targeted.clone();
         mode.scope = Scope::Mode;
 
-        let warnings = taken_by(std::slice::from_ref(&targeted), "com.apple.TextEdit");
-        assert!(warnings.get(&trigger).is_some_and(|warning| warning.blocks(&trigger, "Type")));
-        assert!(taken_by(&[targeted], "com.apple.Safari").is_empty());
-        assert!(taken_by(&[mode], "com.apple.TextEdit").is_empty());
+        let warnings = taken_by(std::slice::from_ref(&targeted), "com.apple.TextEdit", &HashSet::new());
+        assert!(warnings.get(&trigger).is_some_and(|tools| tools[0].blocks("Type")));
+        assert!(taken_by(&[targeted], "com.apple.Safari", &HashSet::new()).is_empty());
+        assert!(taken_by(&[mode], "com.apple.TextEdit", &HashSet::new()).is_empty());
     }
 
     fn menu(action: &str, path: &str, t: Trigger) -> Shortcut {
@@ -1475,6 +1478,9 @@ mod tests {
         let extra = also_active(&all, "test.app", &closed);
         assert_eq!(extra.len(), 1);
         assert_eq!(extra[0].app, "Raycast");
+        let takers = taken_by(&all, "test.app", &closed);
+        assert!(!takers.contains_key(&all[2].trigger));
+        assert!(takers.contains_key(&all[1].trigger));
         let list = entries(&items, &extra, "", false);
         assert_eq!(list.last().unwrap().group, ALSO_ACTIVE);
         assert!(list.last().unwrap().other_tool);
@@ -1495,7 +1501,7 @@ mod tests {
     fn remaps_remain_active_in_peek_when_the_provider_is_closed() {
         let bundle = "org.pqrs.Karabiner-Elements.Settings";
         let remap = Shortcut::new("Karabiner-Elements", "Remap key", Trigger::combo(OPT, "R"), Scope::Global, Origin::KeyRemap)
-            .bundle(Some(bundle));
+            .bundle(Some(bundle)).registered_by(crate::sources::KARABINER_DAEMON);
         let extra = also_active(&[remap], "com.example.Editor", &HashSet::from([bundle.to_string()]));
         assert_eq!(extra.len(), 1);
     }

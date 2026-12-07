@@ -752,11 +752,7 @@ pub fn window_only_key(domain: &str, key: &str) -> bool {
     domain == "org.p0deje.Maccy" && key.starts_with("KeyboardShortcuts_") && key != "KeyboardShortcuts_popup"
 }
 
-pub fn settings_shortcuts(apps: &[AppInfo]) -> (Vec<Shortcut>, SourceNote) {
-    settings_shortcuts_at(apps, &home().join("Library/Preferences"))
-}
-
-fn settings_shortcuts_at(apps: &[AppInfo], dir: &Path) -> (Vec<Shortcut>, SourceNote) {
+pub(super) fn settings_shortcuts_at(apps: &[AppInfo], dir: &Path) -> (Vec<Shortcut>, SourceNote) {
     let files: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|rd| {
             rd.flatten()
@@ -785,11 +781,7 @@ fn settings_shortcuts_at(apps: &[AppInfo], dir: &Path) -> (Vec<Shortcut>, Source
 /// read of a container file makes macOS ask the person ("… would like to access data from other
 /// apps"). `defaults export` does not ask. For an app without that permission it gives back an
 /// empty list with no error, so the file is read first.
-pub fn container_settings_shortcuts(apps: &[AppInfo], already: &HashSet<String>) -> (Vec<Shortcut>, SourceNote) {
-    container_settings_at(apps, already, &home().join("Library/Containers"))
-}
-
-fn container_settings_at(apps: &[AppInfo], already: &HashSet<String>, dir: &Path) -> (Vec<Shortcut>, SourceNote) {
+pub(super) fn container_settings_at(apps: &[AppInfo], already: &HashSet<String>, dir: &Path) -> (Vec<Shortcut>, SourceNote) {
     let mut out = Vec::new();
     let mut read = 0;
     let mut blocked = 0;
@@ -799,7 +791,7 @@ fn container_settings_at(apps: &[AppInfo], already: &HashSet<String>, dir: &Path
     domains.sort();
     domains.dedup();
     for domain in domains {
-        if domain.starts_with("com.apple.") || already.contains(&domain) {
+        if domain.starts_with("com.apple.") || already.contains(&domain.to_ascii_lowercase()) {
             continue;
         }
         if !dir.join(&domain).exists() {
@@ -815,8 +807,8 @@ fn container_settings_at(apps: &[AppInfo], already: &HashSet<String>, dir: &Path
                 }
                 None
             }
-            // The app has no settings file.
-            Err(_) => None,
+            // A missing file needs no defaults subprocess.
+            Err(_) => continue,
         };
         let v = match direct {
             Some(v) => v,
@@ -973,8 +965,14 @@ const WISPR_FLOW: &str = "com.electron.wispr-flow";
 
 pub fn tool_config_shortcuts(apps: &[AppInfo], home: &Path) -> Vec<Shortcut> {
     let mut rows = Vec::new();
-    if has_app(apps, crate::remap::AEROSPACE) || has_app(apps, "bobko.aerospace.debug") {
-        rows.extend(aerospace(home));
+    let aerospace_apps = || apps.iter().filter(|a| a.bundle.as_ref().is_some_and(|id|
+        id.eq_ignore_ascii_case(crate::remap::AEROSPACE) || id.eq_ignore_ascii_case("bobko.aerospace.debug")));
+    if aerospace_apps().next().is_some() {
+        let mut bindings = aerospace(home);
+        if !bindings.is_empty() && aerospace_apps().any(|app| app.running) && aerospace_disabled(home) {
+            for binding in &mut bindings { binding.enabled = false; }
+        }
+        rows.extend(bindings);
     }
     if has_app(apps, crate::remap::OMNIWM) || has_app(apps, "com.barut.OmniWM.dev") {
         rows.extend(omniwm(home));
@@ -992,23 +990,60 @@ pub fn tool_config_shortcuts(apps: &[AppInfo], home: &Path) -> Vec<Shortcut> {
 pub fn skhd() -> Vec<Shortcut> {
     let h = home();
     let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| h.join(".config"));
+    skhd_at(&h, &xdg, tool_bin_dirs(&h))
+}
+
+fn tool_bin_dirs(home: &Path) -> impl Iterator<Item = PathBuf> {
     // Finder-launched apps may not inherit package-manager and user bin directories in PATH.
     let path = std::env::var_os("PATH").unwrap_or_default();
     let user_profile = std::env::var_os("USER")
         .filter(|user| !user.is_empty())
         .map(|user| Path::new("/etc/profiles/per-user").join(user).join("bin"));
-    let bins = std::env::split_paths(&path)
+    std::env::split_paths(&path).collect::<Vec<_>>().into_iter()
         .chain(["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/run/current-system/sw/bin"].map(PathBuf::from))
-        .chain([".nix-profile/bin", ".local/bin", "bin", ".cargo/bin"].map(|dir| h.join(dir)))
-        .chain(user_profile);
-    skhd_at(&h, &xdg, bins)
+        .chain([".nix-profile/bin", ".local/bin", "bin", ".cargo/bin"].map(|dir| home.join(dir)))
+        .chain(user_profile)
+        .filter(|dir| dir.is_absolute())
+}
+
+fn executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 fn skhd_installed(bins: impl Iterator<Item = PathBuf>) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    bins.filter(|bin| bin.is_absolute()).any(|bin| {
-        bin.join("skhd").metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    })
+    bins.filter(|bin| bin.is_absolute()).any(|bin| executable(&bin.join("skhd")))
+}
+
+/// AeroSpace's enable command changes server state. A disabled server explicitly
+/// rejects read-only commands; missing, old or slow CLIs provide no such evidence.
+fn aerospace_disabled(home: &Path) -> bool {
+    let cli = tool_bin_dirs(home).map(|dir| dir.join("aerospace")).find(|bin| executable(bin));
+    cli.is_some_and(|cli| aerospace_disabled_at(&cli, std::time::Duration::from_millis(250)))
+}
+
+fn aerospace_disabled_at(cli: &Path, timeout: std::time::Duration) -> bool {
+    use std::{os::unix::fs::FileExt, process::Stdio};
+    let Ok(stderr) = tempfile::tempfile() else { return false };
+    let Ok(writer) = stderr.try_clone() else { return false };
+    let Ok(mut child) = Command::new(cli).args(["list-modes", "--current"])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(writer).spawn() else { return false };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut message = [0; 512];
+                return status.code() == Some(2) && stderr.read_at(&mut message, 0)
+                    .is_ok_and(|n| String::from_utf8_lossy(&message[..n]).contains("server is disabled"));
+            }
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 fn aerospace(h: &Path) -> Vec<Shortcut> {
@@ -1058,6 +1093,9 @@ fn omniwm(home: &Path) -> Vec<Shortcut> {
     let p = home.join(".config/omniwm/settings.toml");
     let Ok(text) = std::fs::read_to_string(&p) else { return vec![] };
     let Ok(v) = text.parse::<toml::Table>() else { return vec![] };
+    if v.get("general").and_then(|g| g.get("hotkeysEnabled")).and_then(|on| on.as_bool()) == Some(false) {
+        return vec![];
+    }
     let mut out = Vec::new();
     for h in v.get("hotkeys").and_then(|x| x.as_array()).into_iter().flatten() {
         let Some(b) = h.get("binding").and_then(|x| x.as_str()) else { continue };
@@ -1119,7 +1157,9 @@ fn skhd_config(text: &str, p: &Path) -> Vec<Shortcut> {
         if pass_through {
             detail.push_str(" · skhd pass-through");
         }
-        out.push(Shortcut::new("skhd", &action, trigger, scope, Origin::ConfigFile).bundle(Some("skhd")).detail(detail));
+        let mut row = Shortcut::new("skhd", &action, trigger, scope, Origin::ConfigFile).bundle(Some("skhd")).detail(detail);
+        row.passthrough = pass_through;
+        out.push(row);
     }
     out
 }
@@ -1166,6 +1206,7 @@ fn karabiner(home: &Path) -> Vec<Shortcut> {
         Some(crate::layout::with_active(|layout| by_us_position(mods, normalize_key(kc), layout)))
     };
     for rule in profile.pointer("/complex_modifications/rules").and_then(|x| x.as_array()).into_iter().flatten() {
+        if rule.get("enabled").and_then(|on| on.as_bool()) == Some(false) { continue; }
         let desc = rule.get("description").and_then(|x| x.as_str()).unwrap_or("Karabiner rule");
         for m in rule.get("manipulators").and_then(|x| x.as_array()).into_iter().flatten() {
             if m.get("conditions").is_some_and(|c| c.as_array().is_some_and(|a| !a.is_empty())) {
@@ -1175,7 +1216,7 @@ fn karabiner(home: &Path) -> Vec<Shortcut> {
             let Some(t) = m.get("from").and_then(from_trigger) else { continue };
             out.push(
                 Shortcut::new("Karabiner-Elements", desc, t, Scope::Global, Origin::KeyRemap)
-                    .bundle(Some(KARABINER))
+                    .bundle(Some(KARABINER)).registered_by(KARABINER_DAEMON)
                     .detail(p.display().to_string()),
             );
         }
@@ -1185,7 +1226,7 @@ fn karabiner(home: &Path) -> Vec<Shortcut> {
         let to = sm.pointer("/to/0/key_code").and_then(|x| x.as_str()).unwrap_or("?");
         out.push(
             Shortcut::new("Karabiner-Elements", &format!("Remap {from} → {to}"), physical(Trigger::combo(0, normalize_key(from))), Scope::Global, Origin::KeyRemap)
-                .bundle(Some(KARABINER))
+                .bundle(Some(KARABINER)).registered_by(KARABINER_DAEMON)
                 .detail(p.display().to_string()),
         );
     }
@@ -1700,8 +1741,8 @@ pub const MAX_LIVE_ITEMS: usize = 4000;
 /// Menu items per top-level menu in browsers.
 pub const BROWSER_MENU_LIMIT: usize = 200;
 
-/// Running app processes: (pid, bundle path).
-pub fn running_apps() -> Vec<(i32, String)> {
+/// All processes with their executable paths, including standalone hotkey daemons.
+pub fn running_programs() -> Vec<(i32, String)> {
     let Ok(o) = Command::new("/bin/ps").args(["-axo", "pid=,comm="]).output() else { return vec![] };
     let text = String::from_utf8_lossy(&o.stdout);
     let mut out = Vec::new();
@@ -1709,16 +1750,33 @@ pub fn running_apps() -> Vec<(i32, String)> {
         let line = line.trim();
         let Some((pid, path)) = line.split_once(' ') else { continue };
         let Ok(pid) = pid.parse::<i32>() else { continue };
-        let Some(bundle) = app_of_program(path.trim()) else { continue };
-        out.push((pid, bundle.to_string()));
+        out.push((pid, path.trim().to_owned()));
     }
     out
+}
+
+pub fn running_apps() -> Vec<(i32, String)> {
+    running_programs().into_iter().filter_map(|(pid, path)| Some((pid, app_of_program(&path)?.to_owned()))).collect()
+}
+
+/// Background processes that own hotkeys independently of a preferences/editor app.
+pub const KARABINER_DAEMON: &str = "karabiner_grabber";
+
+pub fn helper_id(path: &str) -> Option<&'static str> {
+    if path.ends_with("/Keyboard Maestro Engine.app/Contents/MacOS/Keyboard Maestro Engine") {
+        return Some(crate::launchers::KM_ENGINE);
+    }
+    match Path::new(path).file_name()?.to_str()? {
+        "karabiner_grabber" | "karabiner_console_user_server" => Some(KARABINER_DAEMON),
+        "skhd" => Some("skhd"),
+        _ => None,
+    }
 }
 
 /// The app bundle that a program file belongs to: "/Applications/X.app/Contents/MacOS/X" gives
 /// "/Applications/X.app". None for a program outside an app, and for a helper app nested inside another app.
 pub fn app_of_program(path: &str) -> Option<&str> {
-    let i = path.find(".app/Contents/MacOS/")?;
+    let i = path.rfind(".app/Contents/MacOS/")?;
     let bundle = &path[..i + 4];
     (!bundle[..bundle.len() - 4].contains(".app/")).then_some(bundle)
 }
@@ -2115,6 +2173,70 @@ mod tests {
             assert_eq!(rows.len(), 1, "{variant}");
             assert_eq!(rows[0].owner(), owner);
         }
+    }
+
+    #[test]
+    fn disabled_karabiner_rules_and_omniwm_hotkeys_are_skipped() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join(".config");
+        std::fs::create_dir_all(config.join("omniwm")).unwrap();
+        std::fs::write(config.join("omniwm/settings.toml"),
+            "[general]\nhotkeysEnabled = false\n[[hotkeys]]\nid='focusLeft'\nbinding='Option+Left Arrow'").unwrap();
+        assert!(omniwm(root.path()).is_empty());
+        std::fs::create_dir_all(config.join("karabiner")).unwrap();
+        let manipulator = serde_json::json!({"from":{"key_code":"a"}});
+        let rules = serde_json::json!([
+            {"enabled":false, "description":"Off", "manipulators":[manipulator]},
+            {"description":"On by default", "manipulators":[manipulator]}
+        ]);
+        let profile = serde_json::json!({"profiles":[{"selected":true,"complex_modifications":{"rules":rules}}]});
+        std::fs::write(config.join("karabiner/karabiner.json"), profile.to_string()).unwrap();
+        let rows = karabiner(root.path());
+        assert_eq!(rows.iter().map(|r| r.action.as_str()).collect::<Vec<_>>(), ["On by default"]);
+    }
+
+    #[test]
+    fn daemon_liveness_and_skhd_pass_through_control_blocking() {
+        use crate::conflicts::{Kind, find, idle_tool};
+        let mut scan = crate::scan::ScanResult::default();
+        let mut rows = skhd_config("cmd - a -> : observe", Path::new("skhdrc"));
+        let skhd = &rows[0];
+        assert!(skhd.passthrough && idle_tool(skhd, &scan.not_running()));
+        scan.running_helpers.insert(helper_id("/opt/homebrew/bin/skhd").unwrap().into());
+        assert!(!idle_tool(skhd, &scan.not_running()));
+        let key = skhd.trigger.clone();
+        rows.push(Shortcut::new("Editor", "Select all", key.clone(), Scope::App, Origin::LiveMenu));
+        assert!(find(&rows).iter().all(|c| c.kind != Kind::Blocks));
+        let remap = Shortcut::new("Karabiner", "Remap", key.clone(), Scope::Global, Origin::KeyRemap)
+            .bundle(Some(KARABINER)).registered_by(KARABINER_DAEMON);
+        assert!(idle_tool(&remap, &scan.not_running()));
+        for daemon in ["karabiner_grabber", "karabiner_console_user_server"] {
+            scan.running_helpers = HashSet::from([helper_id(daemon).unwrap().to_owned()]);
+            assert!(!idle_tool(&remap, &scan.not_running()));
+        }
+        let aero = Shortcut::new("AeroSpace", "Move", key, Scope::Global, Origin::ConfigFile).bundle(Some(crate::remap::AEROSPACE));
+        scan.apps.push(AppInfo { bundle: Some("bobko.aerospace.debug".into()), ..Default::default() });
+        assert!(idle_tool(&aero, &scan.not_running()));
+        scan.apps[0].running = true;
+        assert!(!idle_tool(&aero, &scan.not_running()));
+    }
+
+    #[test]
+    fn aerospace_probes_only_explicit_disabled_responses_with_a_deadline() {
+        use std::{os::unix::fs::PermissionsExt, time::{Duration, Instant}};
+        let root = tempfile::tempdir().unwrap();
+        let cli = root.path().join("aerospace");
+        let probe = |reply: &str| {
+            std::fs::write(&cli, format!("#!/bin/sh\n[ \"$*\" = 'list-modes --current' ] || exit 1\n{reply}")).unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+            aerospace_disabled_at(&cli, Duration::from_millis(180))
+        };
+        assert!(probe("echo 'AeroSpace server is disabled' >&2; exit 2"));
+        assert!(!probe("echo main; exit 0"));
+        assert!(!probe("echo 'connection unavailable' >&2; exit 2"));
+        let start = Instant::now();
+        assert!(!probe("exec /bin/sleep 5"));
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
