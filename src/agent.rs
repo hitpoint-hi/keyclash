@@ -91,12 +91,7 @@ fn shortcut_json(s: &Shortcut, presses: Option<u32>, menus: &remap::MenuAccess<'
     v
 }
 
-/// Tools whose system-wide hotkeys are idle now: the app is not open (same rule as the window).
-fn not_running(r: &ScanResult) -> HashSet<String> {
-    r.apps.iter().filter(|a| !a.running).filter_map(|a| a.bundle.clone()).collect()
-}
-
-fn conflict_json(c: &Conflict, list: &[Shortcut], used: &HashSet<Trigger>, nr: &HashSet<String>, menus: &remap::MenuAccess<'_>) -> Value {
+fn conflict_json(c: &Conflict, list: &[Shortcut], used: &HashSet<Trigger>, menus: &remap::MenuAccess<'_>) -> Value {
     let mut members: Vec<&Shortcut> = c.members.iter().map(|&i| &list[i]).collect();
     members.sort_by_key(|s| (s.scope != Scope::Global, s.app.to_lowercase()));
     let free: Vec<Value> = if matches!(c.kind, Kind::Clash | Kind::Blocks) { free_keys_near(&c.trigger, used, 5).iter().map(keys_json).collect() } else { vec![] };
@@ -105,7 +100,7 @@ fn conflict_json(c: &Conflict, list: &[Shortcut], used: &HashSet<Trigger>, nr: &
         "keys": c.label,
         "typed": typed_text(&c.trigger),
         "meaning": c.kind.explain(),
-        "active_now": c.is_active(list, &|s| conflicts::idle_tool(s, nr)),
+        "active_now": c.active_now,
         "members": members.iter().map(|s| shortcut_json(s, None, menus)).collect::<Vec<_>>(),
         "free_nearby": free,
     })
@@ -121,7 +116,7 @@ fn kind_counts(c: &[Conflict]) -> Value {
 
 pub fn summary_json(r: &ScanResult, deep: bool) -> Value {
     let (name, id) = crate::layout::report_identity();
-    summary_for_rows(r, &r.shortcuts, &conflicts::find(&r.shortcuts), deep, &name, id.as_deref())
+    summary_for_rows(r, &r.shortcuts, &conflicts::for_view(&r.shortcuts, false, &r.not_running(), true), deep, &name, id.as_deref())
 }
 
 fn summary_for_rows(
@@ -153,13 +148,12 @@ fn summary_for_rows(
 pub fn report_json(r: &ScanResult, deep: bool, custom_only: bool) -> Value {
     let menus = remap::MenuAccess::new(&r.apps);
     let rows = crate::report::shortcut_rows(&r.shortcuts, custom_only);
-    let c = conflicts::find(&rows);
+    let c = conflicts::for_view(&rows, false, &r.not_running(), true);
     let (name, id) = crate::layout::report_identity();
     let mut v = summary_for_rows(r, &rows, &c, deep, &name, id.as_deref());
     // Hidden defaults can still use a chord. Only offer keys free in the full scan.
     let used = used_triggers(&r.shortcuts);
-    let nr = not_running(r);
-    let list: Vec<Value> = c.iter().filter(|x| x.kind != Kind::Shared).map(|x| conflict_json(x, &rows, &used, &nr, &menus)).collect();
+    let list: Vec<Value> = c.iter().filter(|x| x.kind != Kind::Shared).map(|x| conflict_json(x, &rows, &used, &menus)).collect();
     let o = v.as_object_mut().expect("object");
     o.insert("conflict_list".into(), json!(list));
     let mut modifiers = vec![CMD, CMD | SHIFT, CTRL | OPT, CTRL | OPT | CMD, CTRL | OPT | CMD | SHIFT];
@@ -278,16 +272,15 @@ impl Session {
             "summary" => Ok(summary_json(&self.scan, self.deep)),
             "conflicts" => {
                 let used = used_triggers(list);
-                let nr = not_running(&self.scan);
+                let nr = self.scan.not_running();
                 let shared = arg_bool(args, "include_shared");
                 let active_only = arg_bool(args, "active_only");
                 let limit = arg_usize(args, "limit", 40);
-                let all: Vec<Conflict> = conflicts::find(list)
+                let all: Vec<Conflict> = conflicts::for_view(list, false, &nr, !active_only)
                     .into_iter()
                     .filter(|c| shared || c.kind != Kind::Shared)
-                    .filter(|c| !active_only || c.is_active(list, &|s| conflicts::idle_tool(s, &nr)))
                     .collect();
-                let shown: Vec<Value> = all.iter().take(limit).map(|c| conflict_json(c, list, &used, &nr, &menus)).collect();
+                let shown: Vec<Value> = all.iter().take(limit).map(|c| conflict_json(c, list, &used, &menus)).collect();
                 Ok(json!({ "total": all.len(), "shown": shown.len(), "conflicts": shown }))
             }
             "list_shortcuts" => {

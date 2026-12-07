@@ -26,7 +26,13 @@ pub(super) fn read(dir: &Path, preferences: &Path, bundle: &str) -> Option<(Vec<
     };
     let mut stores = entries.iter().filter(|p| store_name(p) && p.is_file());
     let prefs = preferences.join(format!("{bundle}.plist"));
-    let named_store = active_store(&prefs);
+    let prefs = plist::Value::from_file(prefs).ok();
+    if prefs.as_ref().and_then(|p| p.as_dictionary()).and_then(|p| p.get("BTTDisabled"))
+        .is_some_and(|v| v.as_boolean() == Some(true) || v.as_signed_integer() == Some(1))
+    {
+        return Some(result(APP, vec![], "BetterTouchTool is disabled in preferences", true));
+    }
+    let named_store = prefs.as_ref().and_then(active_store);
     let store = if let Some(name) = named_store.as_deref() {
         dir.join(name)
     } else {
@@ -38,12 +44,6 @@ pub(super) fn read(dir: &Path, preferences: &Path, bundle: &str) -> Option<(Vec<
     };
     if !store.is_file() {
         return Some(result(APP, vec![], "The BetterTouchTool database named in preferences is unavailable", false));
-    }
-    let prefs = plist::Value::from_file(prefs).ok();
-    if prefs.as_ref().and_then(|p| p.as_dictionary()).and_then(|p| p.get("BTTDisabled"))
-        .is_some_and(|v| v.as_boolean() == Some(true) || v.as_signed_integer() == Some(1))
-    {
-        return Some(result(APP, vec![], "BetterTouchTool is disabled in preferences", true));
     }
     Some(match with_snapshot(&store, |db| database_rows(db, &store, bundle)) {
         Ok(rows) => result(APP, rows, "Enabled keyboard shortcuts from the BetterTouchTool database", true),
@@ -58,8 +58,7 @@ fn is_store_name(name: &str) -> bool {
     })
 }
 
-fn active_store(prefs: &Path) -> Option<String> {
-    let prefs = plist::Value::from_file(prefs).ok()?;
+fn active_store(prefs: &plist::Value) -> Option<String> {
     let name = prefs.as_dictionary()?.get("BTTLastSuccessfullyOpenedDataStore")?.as_string()?;
     is_store_name(name).then(|| name.to_string())
 }

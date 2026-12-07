@@ -130,7 +130,8 @@ pub fn start(tx: mpsc::Sender<LearnMsg>, ctx: eframe::egui::Context) {
                         app = app_at(&apps, p);
                     }
                 }
-                let bundle = app.and_then(|a| a.bundle.clone());
+                let bundle = program.as_deref().and_then(sources::helper_id).map(str::to_owned)
+                    .or_else(|| app.and_then(|a| a.bundle.clone()));
                 if let (Some(a), Some(b), false) = (app, &bundle, first_pass) {
                     if readable(a) {
                         crate::hotkey::log(&format!("learn: {} started", a.name));

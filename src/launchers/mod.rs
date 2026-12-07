@@ -11,6 +11,7 @@ use std::path::Path;
 pub const BTT: &str = "com.hegenberg.BetterTouchTool";
 pub const BTT_SETAPP: &str = "com.hegenberg.bettertouchtool-setapp";
 pub const KM: &str = "com.stairways.keyboardmaestro.editor";
+pub const KM_ENGINE: &str = "com.stairways.keyboardmaestro.engine";
 pub const RAYCAST: &str = "com.raycast.macos";
 
 pub fn read(home: &Path, apps: &[AppInfo]) -> Vec<(Vec<Shortcut>, SourceNote)> {

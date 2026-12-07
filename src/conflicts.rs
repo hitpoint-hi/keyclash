@@ -47,18 +47,13 @@ pub struct Conflict {
     /// Indexes into the shortcut list.
     pub members: Vec<usize>,
     pub owners: usize,
+    pub active_now: bool,
 }
 
 impl Conflict {
-    pub fn is_active(&self, list: &[Shortcut], idle: &dyn Fn(&Shortcut) -> bool) -> bool {
-        let open_owners: HashSet<String> = self.members.iter().map(|&i| &list[i])
-            .filter(|s| s.scope == Scope::Global && !idle(s)).map(Shortcut::owner).collect();
-        match self.kind {
-            Kind::Clash | Kind::SameModifier => open_owners.len() >= 2,
-            Kind::Blocks => !open_owners.is_empty(),
-            Kind::InsideApp => self.members.iter().filter(|&&i| !idle(&list[i])).take(2).count() >= 2,
-            Kind::Shared => true,
-        }
+    fn covers(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.trigger == other.trigger
+            && other.members.iter().all(|i| self.members.contains(i))
     }
 }
 
@@ -73,15 +68,52 @@ fn active(s: &Shortcut) -> bool {
 
 /// A system-wide app shortcut can be idle while its app is closed. macOS handles Services.
 pub fn idle_tool(s: &Shortcut, not_running: &HashSet<String>) -> bool {
-    (s.scope == Scope::Global || s.app_context.is_some())
-        && !matches!(s.origin, Origin::KeyRemap | Origin::SystemSettings)
-        && s.bundle.as_ref().is_some_and(|b| not_running.contains(b))
+    if s.origin == Origin::SystemSettings { return false; }
+    let owner = s.runtime_owner.as_deref().or(s.bundle.as_deref());
+    owner.is_some_and(|b| not_running.contains(b))
+        || matches!(&s.app_context, Some(AppContext::Only(targets)) if targets.iter().all(|b| not_running.contains(b)))
 }
 
 pub fn find(list: &[Shortcut]) -> Vec<Conflict> {
+    find_filtered(list, false, None)
+}
+
+/// Classify live rows independently. Removing a closed global can reveal a different kind
+/// of conflict on the same keys. Keep that conflict visible alongside potential conflicts.
+pub fn for_view(list: &[Shortcut], custom_only: bool, closed: &HashSet<String>, include_inactive: bool) -> Vec<Conflict> {
+    let mut live = find_filtered(list, custom_only, Some(closed));
+    for c in &mut live { c.active_now = true; }
+    if !include_inactive { return live; }
+
+    let mut all = find_filtered(list, custom_only, None);
+    let mut by_trigger = BTreeMap::new();
+    for (i, c) in all.iter().enumerate() {
+        by_trigger.entry((c.trigger.clone(), c.kind)).or_insert_with(Vec::new).push(i);
+    }
+    for c in live {
+        let mut covered = false;
+        for &i in by_trigger.get(&(c.trigger.clone(), c.kind)).into_iter().flatten() {
+            if all[i].covers(&c) {
+                all[i].active_now = true;
+                covered = true;
+            }
+        }
+        if !covered { all.push(c); }
+    }
+    sort_groups(&mut all);
+    all
+}
+
+fn sort_groups(groups: &mut [Conflict]) {
+    groups.sort_by(|a, b| a.kind.cmp(&b.kind).then(b.owners.cmp(&a.owners)).then(a.label.cmp(&b.label)));
+}
+
+fn find_filtered(list: &[Shortcut], custom_only: bool, closed: Option<&HashSet<String>>) -> Vec<Conflict> {
+    let included = |s: &Shortcut| active(s) && (!custom_only || s.is_custom())
+        && !closed.is_some_and(|nr| idle_tool(s, nr));
     let mut by_trigger: BTreeMap<Trigger, Vec<usize>> = BTreeMap::new();
     for (i, s) in list.iter().enumerate() {
-        if active(s) {
+        if included(s) {
             by_trigger.entry(s.trigger.clone()).or_default().push(i);
         }
     }
@@ -90,17 +122,32 @@ pub fn find(list: &[Shortcut]) -> Vec<Conflict> {
         if idx.len() < 2 {
             continue;
         }
+        let start = out.len();
         if idx.iter().any(|&i| list[i].app_context.is_some()) {
-            contextual_conflicts(list, t, idx, &mut out);
+            contextual_conflicts(list, t, idx, closed, &mut out);
         } else if let Some(conflict) = classify(list, t, idx, false) {
             out.push(conflict);
+        }
+        let mut menus_by_owner = BTreeMap::new();
+        for &i in idx {
+            let row = &list[i];
+            if row.scope == Scope::App && row.app_context.is_none() {
+                menus_by_owner.entry(row.owner()).or_insert_with(Vec::new).push(i);
+            }
+        }
+        for members in menus_by_owner.values().filter(|m| m.len() >= 2) {
+            if let Some(duplicate) = classify(list, t, members, true)
+                && !out[start..].iter().any(|c| c.owners == 1 && c.covers(&duplicate))
+            {
+                out.push(duplicate);
+            }
         }
     }
 
     // Modifier keys used by themselves (tap, double-tap, hold) across tools.
     let mut by_mod: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
     for (i, s) in list.iter().enumerate() {
-        if !active(s) {
+        if !included(s) {
             continue;
         }
         if let Some(m) = s.trigger.bare_modifier() {
@@ -115,17 +162,20 @@ pub fn find(list: &[Shortcut]) -> Vec<Conflict> {
         let owners = owner_set(list, &idx);
         let triggers: HashSet<&Trigger> = idx.iter().map(|&i| &list[i].trigger).collect();
         // Exact same trigger is already listed above.
-        if owners.len() >= 2 && triggers.len() >= 2 {
+        let global_owners = || idx.iter().map(|&i| &list[i]).filter(|s| s.scope == Scope::Global)
+            .map(Shortcut::owner).collect::<HashSet<_>>().len();
+        if owners.len() >= 2 && triggers.len() >= 2 && (closed.is_none() || global_owners() >= 2) {
             out.push(Conflict {
                 kind: Kind::SameModifier,
                 trigger: Trigger::ModTap { mods: bit, taps: 1 },
                 label: format!("{} key by itself", crate::keys::mod_words(bit)),
                 members: idx,
                 owners: owners.len(),
+                active_now: false,
             });
         }
     }
-    out.sort_by(|a, b| a.kind.cmp(&b.kind).then(b.owners.cmp(&a.owners)).then(a.label.cmp(&b.label)));
+    sort_groups(&mut out);
     out
 }
 
@@ -137,19 +187,18 @@ fn classify(list: &[Shortcut], t: &Trigger, idx: &[usize], same_app: bool) -> Op
     let app: Vec<usize> = idx.iter().copied().filter(|&i| list[i].scope == Scope::App).collect();
     let g_owners = owner_set(list, &global);
     let all_owners = owner_set(list, idx);
+    let mut members = idx.to_vec();
     let kind = if g_owners.len() >= 2 {
         Kind::Clash
     } else if g_owners.len() == 1 && !app.is_empty() && all_owners.len() >= 2 {
-        // macOS and the app's own menu item do the same thing (Minimize, Fill, Center…): no block.
-        let same_action = || {
-            let sys: HashSet<String> = global.iter().map(|&i| list[i].action.to_lowercase()).collect();
-            app.iter().all(|&i| sys.contains(&list[i].action.to_lowercase()))
-        };
-        if g_owners.contains(crate::sources::MACOS) && app.iter().all(|&i| list[i].app_context.is_none())
-            && (mirrored_by_menus(t) || same_action())
-        {
+        let blocks = |g: usize, i: usize| !list[g].passthrough && list[g].owner() != list[i].owner()
+            && !(list[g].bundle.as_deref() == Some(crate::sources::MACOS)
+                && list[i].app_context.is_none() && mirrored_by_menus(&list[g].action, &list[i].action));
+        let blocked: Vec<_> = app.iter().copied().filter(|&i| global.iter().any(|&g| blocks(g, i))).collect();
+        if blocked.is_empty() {
             Kind::Shared
         } else {
+            members.retain(|i| blocked.contains(i) || (list[*i].scope == Scope::Global && blocked.iter().any(|&a| blocks(*i, a))));
             Kind::Blocks
         }
     } else if all_owners.len() >= 2 && !same_app {
@@ -157,7 +206,6 @@ fn classify(list: &[Shortcut], t: &Trigger, idx: &[usize], same_app: bool) -> Op
     } else {
         Kind::InsideApp
     };
-    let mut members = idx.to_vec();
     if kind == Kind::InsideApp {
         // An incomplete read can retain an older title for the same item.
         members.retain(|&i| !list[i].retained_menu);
@@ -166,11 +214,12 @@ fn classify(list: &[Shortcut], t: &Trigger, idx: &[usize], same_app: bool) -> Op
             return None;
         }
     }
-    Some(Conflict { kind, trigger: t.clone(), label: trigger_text(t), members, owners: all_owners.len() })
+    let owners = owner_set(list, &members).len();
+    Some(Conflict { kind, trigger: t.clone(), label: trigger_text(t), members, owners, active_now: false })
 }
 
 /// Compare scoped hotkeys only with shortcuts that can run in the same foreground app.
-fn contextual_conflicts(list: &[Shortcut], trigger: &Trigger, indices: &[usize], out: &mut Vec<Conflict>) {
+fn contextual_conflicts(list: &[Shortcut], trigger: &Trigger, indices: &[usize], closed: Option<&HashSet<String>>, out: &mut Vec<Conflict>) {
     let mut groups = Vec::new();
     let ordinary: Vec<_> = indices.iter().copied().filter(|&i| list[i].app_context.is_none()).collect();
     groups.extend(classify(list, trigger, &ordinary, false));
@@ -192,6 +241,7 @@ fn contextual_conflicts(list: &[Shortcut], trigger: &Trigger, indices: &[usize],
     // An all-apps menu override also applies outside the apps named in this group.
     bundles.insert(String::new());
     for bundle in bundles {
+        if closed.is_some_and(|nr| nr.iter().any(|b| b.eq_ignore_ascii_case(&bundle))) { continue; }
         let matches: Vec<_> = indices.iter().copied().filter(|&i| list[i].applies_in(&bundle)).collect();
         if matches.iter().any(|&i| list[i].scope == Scope::App)
             && matches.iter().any(|&i| list[i].app_context.is_some())
@@ -217,7 +267,7 @@ fn contextual_conflicts(list: &[Shortcut], trigger: &Trigger, indices: &[usize],
         members.sort_unstable();
         members.dedup();
         let owners = owner_set(list, &members).len();
-        candidates.push(Conflict { kind, trigger: trigger.clone(), label: trigger_text(trigger), members, owners });
+        candidates.push(Conflict { kind, trigger: trigger.clone(), label: trigger_text(trigger), members, owners, active_now: false });
     }
 
     let mut seen = HashSet::new();
@@ -234,10 +284,19 @@ fn contextual_conflicts(list: &[Shortcut], trigger: &Trigger, indices: &[usize],
 
 /// macOS shortcuts that every app also shows as its own menu item (Minimize, next window, Help).
 /// macOS and the app do the same thing with them, so they do not block anything.
-pub fn mirrored_by_menus(t: &Trigger) -> bool {
-    let Trigger::Combo { mods, key } = t else { return false };
-    let k = key.as_str();
-    (*mods == CMD && (k == "M" || k == "`")) || (*mods == CMD | SHIFT && k == "/")
+pub fn mirrored_by_menus(system: &str, menu: &str) -> bool {
+    let menu = menu.to_ascii_lowercase();
+    match system.to_ascii_lowercase().as_str() {
+        "move focus to next window" => matches!(menu.as_str(), "cycle through windows" | "next window" | "move focus to next window"),
+        "show help menu" => matches!(menu.as_str(), "help" | "show help menu"),
+        "zoom (window management)" => menu == "zoom",
+        name @ ("minimize" | "fill" | "center" | "return to previous size" | "tile left half" | "tile right half"
+            | "tile top half" | "tile bottom half" | "tile top left quarter" | "tile top right quarter"
+            | "tile bottom left quarter" | "tile bottom right quarter" | "arrange left and right" | "arrange right and left"
+            | "arrange top and bottom" | "arrange bottom and top" | "arrange in quarters" | "full screen tile left"
+            | "full screen tile right") => name == menu,
+        _ => false,
+    }
 }
 
 /// Shortcuts every Mac app shares; hidden from the "Shared by apps" list unless asked.
@@ -369,6 +428,54 @@ mod tests {
     }
 
     #[test]
+    fn same_app_duplicates_survive_sharing_and_follow_the_owners_running_state() {
+        let key = Trigger::combo(CMD, "A");
+        let list = [
+            sc("Pond", "Select All", key.clone(), Scope::App),
+            sc("Mail", "Select All", key.clone(), Scope::App),
+            sc("Pond", "Select All Saves", key, Scope::App),
+        ];
+        let closed = HashSet::from(["Pond".into()]);
+        let all = for_view(&list, false, &closed, true);
+        let inside = all.iter().find(|c| c.kind == Kind::InsideApp).unwrap();
+        assert_eq!(inside.members, [0, 2]);
+        assert!(!inside.active_now);
+        assert!(all.iter().any(|c| c.kind == Kind::Shared));
+        assert!(for_view(&list, false, &closed, false).is_empty());
+        assert!(for_view(&list, false, &HashSet::new(), false).iter().any(|c| c.kind == Kind::InsideApp));
+    }
+
+    #[test]
+    fn screenshot_reassigned_to_minimize_blocks_only_for_a_different_action() {
+        let key = Trigger::combo(CMD, "M");
+        let mut list = [
+            sc(crate::sources::MACOS, "Save picture of screen as a file", key.clone(), Scope::Global),
+            sc("Mail", "Minimize", key.clone(), Scope::App),
+            sc("Other", "Open map", key, Scope::App),
+        ];
+        assert_eq!(find(&list)[0].kind, Kind::Blocks);
+        assert_eq!(find(&list)[0].members, [0, 1, 2]);
+        list[0].action = "Minimize".into();
+        assert_eq!(find(&list)[0].members, [0, 2]);
+    }
+
+    #[test]
+    fn contextual_conflicts_require_a_running_foreground_target() {
+        let key = Trigger::combo(OPT, "K");
+        let mut scan = crate::scan::ScanResult {
+            shortcuts: vec![sc("Tool", "Run", key.clone(), Scope::Global),
+                sc("Launcher", "Run macro", key, Scope::App).in_apps(AppContext::Only(vec!["com.example.Missing".into(), "com.example.Closed".into()]))],
+            apps: vec![AppInfo { bundle: Some("com.example.closed".into()), ..Default::default() }],
+            ..Default::default()
+        };
+        let all = for_view(&scan.shortcuts, false, &scan.not_running(), true);
+        assert!(all.iter().any(|c| c.kind == Kind::Blocks && !c.active_now));
+        assert!(for_view(&scan.shortcuts, false, &scan.not_running(), false).is_empty());
+        scan.apps[0].running = true;
+        assert!(for_view(&scan.shortcuts, false, &scan.not_running(), false).iter().any(|c| c.kind == Kind::Blocks));
+    }
+
+    #[test]
     fn double_tap_and_hold_of_one_modifier() {
         let list = [
             sc("Zethos", "Quick entry", Trigger::ModTap { mods: OPT, taps: 2 }, Scope::Global),
@@ -385,12 +492,12 @@ mod tests {
             sc("Tool B", "Action B", trigger.clone(), Scope::Global),
             sc("Editor", "Action", trigger, Scope::App),
         ];
-        let clash = find(&list).remove(0);
-        assert!(!clash.is_active(&list, &|s| s.app == "Tool A"));
-        assert!(clash.is_active(&list, &|_| false));
-        let block_list = &list[1..];
-        let block = find(block_list).remove(0);
-        assert!(!block.is_active(block_list, &|s| s.app == "Tool B"));
-        assert!(block.is_active(block_list, &|_| false));
+        let closed = HashSet::from(["Tool A".into()]);
+        let all = for_view(&list, false, &closed, true);
+        assert!(all.iter().any(|c| c.kind == Kind::Clash && !c.active_now));
+        let live = for_view(&list, false, &closed, false);
+        assert_eq!(live.len(), 1);
+        assert_eq!((live[0].kind, live[0].members.as_slice(), live[0].active_now), (Kind::Blocks, &[1, 2][..], true));
+        assert!(for_view(&list, false, &HashSet::new(), false).iter().any(|c| c.kind == Kind::Clash));
     }
 }

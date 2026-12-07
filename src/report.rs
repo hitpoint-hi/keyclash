@@ -45,7 +45,7 @@ pub fn text(scan: &ScanResult, dump: bool, custom_only: bool) -> String {
         }
         return out;
     }
-    let conflicts = conflicts::find(&list);
+    let conflicts = conflicts::for_view(&list, false, &scan.not_running(), true);
     for c in conflicts.iter().filter(|c| c.kind != Kind::Shared) {
         writeln!(out, "\n{} — {}", c.label, c.kind.title()).unwrap();
         for &i in &c.members {
@@ -58,16 +58,20 @@ pub fn text(scan: &ScanResult, dump: bool, custom_only: bool) -> String {
     out
 }
 
-pub fn markdown(full_list: &[Shortcut], custom_only: bool) -> String {
-    let (name, id) = crate::layout::report_identity();
-    markdown_with_layout(full_list, custom_only, &name, id.as_deref())
+pub fn markdown(scan: &ScanResult, custom_only: bool) -> String {
+    let conflicts = conflicts::for_view(&scan.shortcuts, custom_only, &scan.not_running(), true);
+    markdown_groups(&scan.shortcuts, custom_only, &conflicts.iter().collect::<Vec<_>>())
 }
 
-fn markdown_with_layout(full_list: &[Shortcut], custom_only: bool, name: &str, id: Option<&str>) -> String {
-    let list = shortcut_rows(full_list, custom_only);
-    let conflicts = conflicts::find(&list);
-    let used = used_triggers(full_list);
-    let apps: std::collections::HashSet<String> = list.iter().map(|s| s.owner()).collect();
+pub fn markdown_groups(list: &[Shortcut], custom_only: bool, conflicts: &[&Conflict]) -> String {
+    let (name, id) = crate::layout::report_identity();
+    markdown_with_layout(list, custom_only, conflicts, &name, id.as_deref())
+}
+
+fn markdown_with_layout(list: &[Shortcut], custom_only: bool, conflicts: &[&Conflict], name: &str, id: Option<&str>) -> String {
+    let used = used_triggers(list);
+    let rows = || list.iter().filter(|s| !custom_only || s.is_custom());
+    let apps: std::collections::HashSet<String> = rows().map(|s| s.owner()).collect();
     let mut out = String::new();
     out.push_str("# Keyclash: keyboard shortcut clashes\n\n");
     out.push_str(&format!("Keyboard layout: {name}"));
@@ -76,14 +80,14 @@ fn markdown_with_layout(full_list: &[Shortcut], custom_only: bool, name: &str, i
     }
     out.push_str("\n\n");
     let scope = if custom_only { "custom " } else { "" };
-    out.push_str(&format!("{} {scope}shortcuts from {} apps and tools on this Mac.\n\n", list.iter().filter(|s| s.enabled).count(), apps.len()));
+    out.push_str(&format!("{} {scope}shortcuts from {} apps and tools on this Mac.\n\n", rows().filter(|s| s.enabled).count(), apps.len()));
     out.push_str("| Kind | Count | Meaning |\n|---|---|---|\n");
     for k in [Kind::Clash, Kind::Blocks, Kind::SameModifier, Kind::InsideApp, Kind::Shared] {
         let n = conflicts.iter().filter(|c| c.kind == k).count();
         out.push_str(&format!("| {} | {n} | {} |\n", k.title(), k.explain()));
     }
     for k in [Kind::Clash, Kind::Blocks, Kind::SameModifier, Kind::InsideApp] {
-        let group: Vec<&Conflict> = conflicts.iter().filter(|c| c.kind == k).collect();
+        let group: Vec<&Conflict> = conflicts.iter().copied().filter(|c| c.kind == k).collect();
         if group.is_empty() {
             continue;
         }
@@ -124,13 +128,13 @@ mod tests {
 
     #[test]
     fn header_includes_the_layout_name_and_input_source_id() {
-        let md = markdown_with_layout(&[], true, "German", Some("com.apple.keylayout.German"));
+        let md = markdown_with_layout(&[], true, &[], "German", Some("com.apple.keylayout.German"));
         assert!(md.starts_with("# Keyclash: keyboard shortcut clashes\n\nKeyboard layout: German (com.apple.keylayout.German)\n\n"));
     }
 
     #[test]
     fn header_uses_the_layout_name_when_the_id_is_unavailable() {
-        let md = markdown_with_layout(&[], false, "German", None);
+        let md = markdown_with_layout(&[], false, &[], "German", None);
         assert!(md.starts_with("# Keyclash: keyboard shortcut clashes\n\nKeyboard layout: German\n\n"));
     }
 
@@ -141,11 +145,29 @@ mod tests {
             Shortcut::new("Rectangle", "Center Third", t.clone(), Scope::Global, Origin::BuiltInDefault).bundle(Some("com.knollsoft.Rectangle")),
             Shortcut::new("OmniWM", "Expand", t.clone(), Scope::Global, Origin::ConfigFile).bundle(Some("com.barut.OmniWM")).detail("/Users/me/.config/omniwm/settings.toml · expand = \"Control+Option+F\""),
         ];
-        let md = markdown(&list, false);
+        let md = markdown(&ScanResult { shortcuts: list, ..Default::default() }, false);
         assert!(md.contains("## Clash (1)"));
         assert!(md.contains("### ⌃⌥F"));
         assert!(md.contains("| OmniWM | Expand | System-wide | Config file | Change the keys in /Users/me/.config/omniwm/settings.toml."));
         assert!(md.contains("Free with the same modifier keys: ⌃⌥"));
+    }
+
+    #[test]
+    fn markdown_uses_the_live_custom_conflict_members_from_the_view() {
+        let key = Trigger::combo(OPT, "K");
+        let list = [
+            Shortcut::new("Tool", "Open tool", key.clone(), Scope::Global, Origin::ConfigFile),
+            Shortcut::new("Closed", "Closed tool", key.clone(), Scope::Global, Origin::ConfigFile).bundle(Some("closed")),
+            Shortcut::new("Editor", "Configured menu", key.clone(), Scope::App, Origin::AppSettings),
+            Shortcut::new("Default", "Default menu", key, Scope::App, Origin::MenuFile),
+        ];
+        let closed = std::collections::HashSet::from(["closed".into()]);
+        let groups = conflicts::for_view(&list, true, &closed, false);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].members, [0, 2]);
+        let md = markdown_groups(&list, true, &[&groups[0]]);
+        assert!(md.contains("## Blocks an app (1)") && md.contains("Configured menu"));
+        assert!(!md.contains("Closed tool") && !md.contains("Default menu"));
     }
 
     #[test]
@@ -159,13 +181,13 @@ mod tests {
             ],
             ..Default::default()
         };
-        for default in [text(&scan, false, false), text(&scan, true, false), markdown(&scan.shortcuts, false)] {
+        for default in [text(&scan, false, false), text(&scan, true, false), markdown(&scan, false)] {
             assert!(default.contains("Default action"));
             assert!(default.contains("Configured action"));
         }
         let custom_text = text(&scan, false, true);
         let custom_dump = text(&scan, true, true);
-        let custom_markdown = markdown(&scan.shortcuts, true);
+        let custom_markdown = markdown(&scan, true);
         for custom in [&custom_text, &custom_dump, &custom_markdown] {
             assert!(!custom.contains("Default action"));
             assert!(custom.contains("Configured action"));

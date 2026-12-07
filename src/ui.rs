@@ -182,6 +182,8 @@ pub struct AtlasApp {
     deep: Option<ScanResult>,
     data: ScanResult,
     conflicts: Vec<Conflict>,
+    filtered_conflicts: Vec<Conflict>,
+    conflict_filters: Option<(bool, bool)>,
     rx: Option<mpsc::Receiver<Msg>>,
     loaded: bool,
     scanning: bool,
@@ -280,13 +282,15 @@ impl AtlasApp {
         let conflicts = conflicts::find(&data.shortcuts);
         let mut show_kind = HashMap::new();
         for k in KINDS {
-            show_kind.insert(k, matches!(k, Kind::Clash | Kind::Blocks | Kind::SameModifier));
+            show_kind.insert(k, k != Kind::Shared);
         }
         let mut app = AtlasApp {
             quick,
             deep: None,
             data,
             conflicts,
+            filtered_conflicts: Vec::new(),
+            conflict_filters: None,
             rx: None,
             loaded,
             scanning: false,
@@ -391,7 +395,7 @@ impl AtlasApp {
         }
         if let Some(b) = args.iter().position(|a| a == "--panel").and_then(|i| args.get(i + 1)) {
             let front = crate::hotkey::FrontApp { bundle: b.clone(), pid: 0, name: String::new(), path: None };
-            let mut p = crate::panel::Panel::open(front, &app.data.shortcuts, false, &HashSet::new());
+            let mut p = crate::panel::Panel::open(front, &app.data.shortcuts, false, &app.not_running);
             // `--hold "cmd shift"` and `--query <text>`: photograph Peek with keys held or a filter typed.
             if let Some(h) = args.iter().position(|a| a == "--hold").and_then(|i| args.get(i + 1)) {
                 p.fake_held = h.split_whitespace().filter_map(crate::keys::modifier_word).fold(0, |a, b| a | b);
@@ -474,6 +478,7 @@ impl AtlasApp {
         for m in msgs {
             match m {
                 crate::learn::LearnMsg::Running(open) => {
+                    self.quick.running_helpers = open.clone();
                     for a in &mut self.quick.apps {
                         a.running = a.bundle.as_ref().is_some_and(|b| open.contains(b));
                     }
@@ -493,7 +498,16 @@ impl AtlasApp {
         self.scan_gen += 1;
         crate::icons::set_apps(&self.data.apps);
         self.used = crate::fix::used_triggers(&self.data.shortcuts);
-        self.not_running = self.data.apps.iter().filter(|a| !a.running).filter_map(|a| a.bundle.clone()).collect();
+        self.not_running = self.data.not_running();
+        self.conflict_filters = None;
+    }
+
+    fn refresh_conflict_filters(&mut self) {
+        let filters = (self.custom_only, self.include_inactive);
+        if self.conflict_filters != Some(filters) {
+            self.filtered_conflicts = conflicts::for_view(&self.data.shortcuts, self.custom_only, &self.not_running, self.include_inactive);
+            self.conflict_filters = Some(filters);
+        }
     }
 
     /// True when this system-wide shortcut belongs to an app that is not open now.
@@ -504,7 +518,7 @@ impl AtlasApp {
     /// Write the clash list to the Downloads folder and show it in Finder.
     fn export_markdown(&mut self) {
         let path = crate::sources::home().join("Downloads/Keyclash report.md");
-        let md = crate::report::markdown(&self.data.shortcuts, false);
+        let md = crate::report::markdown_groups(&self.data.shortcuts, self.custom_only, &self.visible_conflicts());
         self.export_msg = Some(match std::fs::write(&path, md) {
             Ok(()) => {
                 let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(&path).spawn();
@@ -515,9 +529,7 @@ impl AtlasApp {
     }
 
     fn count(&self, k: Kind) -> usize {
-        self.conflicts
-            .iter()
-            .filter(|c| self.include_inactive || c.is_active(&self.data.shortcuts, &|s| self.is_idle(s)))
+        self.filtered_conflicts.iter()
             .filter(|c| c.kind == k && !(k == Kind::Shared && self.hide_standard && conflicts::is_standard(&c.trigger)))
             .count()
     }
@@ -759,9 +771,26 @@ impl AtlasApp {
 
     // ------------------------------------------------------------ conflicts
 
+    fn visible_conflicts(&self) -> Vec<&Conflict> {
+        let list = &self.data.shortcuts;
+        // Conflict labels match the full query, including spaces.
+        let search_text = self.search.to_lowercase();
+        let search = ShortcutSearch::new(&search_text);
+        let mut visible: Vec<&Conflict> = self
+            .filtered_conflicts
+            .iter()
+            .filter(|c| self.show_kind[&c.kind])
+            .filter(|c| !(c.kind == Kind::Shared && self.hide_standard && conflicts::is_standard(&c.trigger)))
+            .filter(|c| c.members.iter().any(|&i| search.matches(&list[i])) || c.label.to_lowercase().contains(&search_text))
+            .collect();
+        visible.sort_by_key(|c| !c.active_now);
+        visible
+    }
+
     fn conflicts_tab(&mut self, ui: &mut egui::Ui) {
         let t = th();
         ui.horizontal_wrapped(|ui| {
+            custom_only_checkbox(ui, &mut self.custom_only);
             ui.checkbox(&mut self.include_inactive, "Include inactive conflicts")
                 .on_hover_text("Show potential clashes involving tools that are not open. Active conflicts appear first.");
             if !self.include_inactive {
@@ -769,6 +798,7 @@ impl AtlasApp {
             }
         });
         ui.horizontal_wrapped(|ui| {
+            self.refresh_conflict_filters();
             for k in KINDS {
                 let on = self.show_kind[&k];
                 if chip(ui, on, &format!("{}  {}", k.title(), self.count(k)), t.kind(k)).on_hover_text(k.explain()).clicked() {
@@ -788,28 +818,18 @@ impl AtlasApp {
         });
         ui.add_space(8.0);
         let list = &self.data.shortcuts;
-        // Conflict labels match the full query, including spaces.
-        let search_text = self.search.to_lowercase();
-        let search = ShortcutSearch::new(&search_text);
-        let mut visible: Vec<&Conflict> = self
-            .conflicts
-            .iter()
-            .filter(|c| self.include_inactive || c.is_active(list, &|s| self.is_idle(s)))
-            .filter(|c| self.show_kind[&c.kind])
-            .filter(|c| !(c.kind == Kind::Shared && self.hide_standard && conflicts::is_standard(&c.trigger)))
-            .filter(|c| c.members.iter().any(|&i| search.matches(&list[i])) || c.label.to_lowercase().contains(&search_text))
-            .collect();
-        visible.sort_by_key(|c| !c.is_active(list, &|s| self.is_idle(s)));
+        let visible = self.visible_conflicts();
         if visible.is_empty() {
             empty(ui, "No conflicts match these filters.", "Include inactive conflicts to inspect closed tools, choose another kind, or clear the filter box.");
             return;
         }
         let mut toggle = None;
+        let mut action = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for c in visible {
                 let color = t.kind(c.kind);
                 let blocker = if c.kind == Kind::Blocks {
-                    c.members.iter().map(|&i| &list[i]).find(|s| s.enabled && s.scope == Scope::Global)
+                    c.members.iter().map(|&i| &list[i]).find(|s| s.enabled && !s.passthrough && s.scope == Scope::Global)
                 } else {
                     None
                 };
@@ -834,7 +854,7 @@ impl AtlasApp {
                         }
                         ui.add_space(4.0);
                         pill(ui, &title, color);
-                        if !c.is_active(list, &|s| self.is_idle(s)) {
+                        if !c.active_now {
                             pill(ui, "not active now", t.muted)
                                 .on_hover_text("The required tools are not open together. This is a potential conflict.");
                         }
@@ -861,7 +881,7 @@ impl AtlasApp {
                     members.sort_by_key(|&i| (list[i].scope != Scope::Global, list[i].app.to_lowercase()));
                     egui::Grid::new(&key).num_columns(6).spacing([MEMBER_GAP, 2.0]).show(ui, |ui| {
                         for &i in members.iter().take(limit) {
-                            member_row(ui, &list[i], c.kind == Kind::SameModifier, self.is_idle(&list[i]), action_w);
+                            if let Some(a) = member_row(ui, &list[i], c.kind == Kind::SameModifier, self.is_idle(&list[i]), action_w) { action = Some(a); }
                             ui.end_row();
                         }
                     });
@@ -889,6 +909,7 @@ impl AtlasApp {
                 ui.add_space(4.0);
             }
         });
+        if let Some(a) = action { self.row_act(a, ui.ctx()); }
         if let Some(k) = toggle {
             if !self.expanded.remove(&k) {
                 self.expanded.insert(k);
@@ -1145,7 +1166,7 @@ impl AtlasApp {
         }
         self.apply_lookup(new_lookup);
         if let Some(a) = act {
-            self.row_act(a);
+            self.row_act(a, ui.ctx());
         }
     }
 
@@ -1159,8 +1180,9 @@ impl AtlasApp {
     }
 
     /// Do what a list row asked for.
-    fn row_act(&mut self, a: RowAct) {
+    fn row_act(&mut self, a: RowAct, ctx: &egui::Context) {
         match a {
+            RowAct::Fix(action) => crate::fix::run(&action, || self.open_settings(ctx)),
             RowAct::ShowApp(owner) => {
                 self.selected_app = Some(owner);
                 self.app_filter.clear();
@@ -1281,7 +1303,7 @@ impl AtlasApp {
             self.export_msg = Some(save_download(name, &text));
         }
         if let Some(a) = act {
-            self.row_act(a);
+            self.row_act(a, ui.ctx());
         }
     }
 
@@ -1454,16 +1476,13 @@ impl AtlasApp {
             ui.allocate_ui_with_layout(room, egui::Layout::top_down(egui::Align::Min), |ui| {
                 card().show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
-                    if custom_only && visible.is_empty() {
-                        empty(ui, "No matching apps with custom shortcuts.", "Clear Find an app or turn off Custom only.");
-                        return;
-                    }
-                    let Some(b) = self.selected_app.clone() else { return };
+                    let Some(b) = app_pane_owner(ui, &visible, self.selected_app.as_deref(), custom_only) else { return };
+                    let b = b.to_owned();
                     let mut items = crate::panel::owner_items(&self.data.shortcuts, &b);
                     if custom_only {
                         items.retain(Shortcut::is_custom);
                     }
-                    let taken = crate::panel::taken_by(&self.data.shortcuts, &b);
+                    let taken = crate::panel::taken_by(&self.data.shortcuts, &b, &self.not_running);
                     let name = items.first().map(|s| s.app.clone()).unwrap_or(b.clone());
                     let running = open(&b);
                     // Row 1: who, how many, filter, Peek.
@@ -1612,6 +1631,16 @@ fn empty(ui: &mut egui::Ui, title: &str, hint: &str) {
     });
 }
 
+fn app_pane_owner<'a>(ui: &mut egui::Ui, visible: &[&AppEntry], selected: Option<&'a str>, custom_only: bool) -> Option<&'a str> {
+    if !visible.is_empty() { return selected; }
+    if custom_only {
+        empty(ui, "No matching apps with custom shortcuts.", "Clear Find an app or turn off Custom only.");
+    } else {
+        empty(ui, "No matching apps.", "Clear Find an app to see available shortcuts.");
+    }
+    None
+}
+
 /// One app in the list of the By app tab.
 fn app_row(ui: &mut egui::Ui, name: &str, n: usize, running: bool, selected: bool) -> egui::Response {
     let t = th();
@@ -1664,7 +1693,7 @@ fn scope_tag(ui: &mut egui::Ui, s: &Shortcut) {
     }
 }
 
-fn member_row(ui: &mut egui::Ui, s: &Shortcut, show_keys: bool, idle: bool, action_w: f32) {
+fn member_row(ui: &mut egui::Ui, s: &Shortcut, show_keys: bool, idle: bool, action_w: f32) -> Option<RowAct> {
     let t = th();
     let fg = if s.enabled { t.text } else { t.muted };
     fixed(ui, 170.0, |ui| {
@@ -1697,8 +1726,9 @@ fn member_row(ui: &mut egui::Ui, s: &Shortcut, show_keys: bool, idle: bool, acti
     if fix.action == crate::fix::FixAction::Nothing {
         ui.label("");
     } else if ui.link(RichText::new(format!("{} ›", fix.label)).color(t.accent).size(12.0)).on_hover_text(&fix.how).clicked() {
-        crate::fix::run(&fix.action);
+        return Some(RowAct::Fix(fix.action));
     }
+    None
 }
 
 /// A left-aligned cell of a fixed width.
@@ -1863,6 +1893,7 @@ fn save_download(name: &str, text: &str) -> String {
 
 /// What a list row asks the tab to do.
 enum RowAct {
+    Fix(crate::fix::FixAction),
     ShowApp(String),
     LookUp(Trigger),
 }
@@ -1988,14 +2019,14 @@ fn shortcut_list(ui: &mut egui::Ui, v: &ListView, sel: &mut Option<usize>) -> Op
     }
     let mut reveal = false;
     if !v.rows.is_empty() {
-        let typing = ui.ctx().egui_wants_keyboard_input();
+        let typing = ui.memory(|m| m.focused()).is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
         let last = v.rows.len() - 1;
         ui.input_mut(|i| {
-            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+            if !typing && i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
                 *sel = Some(sel.map_or(0, |s| (s + 1).min(last)));
                 reveal = true;
             }
-            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+            if !typing && i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
                 *sel = Some(sel.map_or(0, |s| s.saturating_sub(1)));
                 reveal = true;
             }
@@ -2090,7 +2121,7 @@ fn row_actions(ui: &mut egui::Ui, s: &Shortcut, in_menu: bool, reversed: bool) -
                 2 => ui.ctx().copy_text(trigger_text(&s.trigger)),
                 3 => act = Some(RowAct::ShowApp(s.owner())),
                 4 => act = Some(RowAct::LookUp(s.trigger.clone())),
-                _ => crate::fix::run(&fix.action),
+                _ => act = Some(RowAct::Fix(fix.action.clone())),
             }
             if in_menu {
                 ui.close();
@@ -2210,7 +2241,7 @@ fn list_row(ui: &mut egui::Ui, v: &ListView, i: usize, row_h: f32, sel: &mut Opt
             if fix.action != crate::fix::FixAction::Nothing
                 && ui.link(RichText::new(format!("{} ›", fix.label)).color(t.accent).size(12.0)).on_hover_text(&fix.how).clicked()
             {
-                crate::fix::run(&fix.action);
+                act = Some(RowAct::Fix(fix.action));
             }
         }
     });
@@ -2457,6 +2488,7 @@ impl AtlasApp {
                 }
             });
         }
+        self.refresh_conflict_filters();
         egui::Panel::top("header")
             .frame(egui::Frame::new().fill(t.surface).inner_margin(egui::Margin { left: 20, right: 20, top: 0, bottom: 0 }))
             .show(ui, |ui| self.header(ui));
@@ -2871,6 +2903,55 @@ mod tests {
         let near = near_matches(&Trigger::combo(CMD | SHIFT, "T"), &all);
         assert_eq!(near, vec![(Trigger::combo(CMD, "T"), 2), (Trigger::combo(OPT | CMD, "T"), 1)]);
         assert!(near_matches(&Trigger::ModTap { mods: OPT, taps: 2 }, &all).is_empty());
+    }
+
+    #[test]
+    fn by_app_search_without_matches_hides_the_previous_selection() {
+        for custom_only in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                assert_eq!(app_pane_owner(ui, &[], Some("previous.app"), custom_only), None);
+            });
+            output.textures_delta.clear();
+            let tree = output.platform_output.accesskit_update.unwrap();
+            let label = if custom_only { "No matching apps with custom shortcuts." } else { "No matching apps." };
+            assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some(label) || n.value() == Some(label)));
+        }
+    }
+
+    #[test]
+    fn shortcut_list_arrows_navigate_outside_text_fields() {
+        let key = Trigger::combo(CMD, "A");
+        let rows = [sc("First", "One", key.clone(), Scope::App), sc("Second", "Two", key, Scope::App)];
+        let rows = rows.iter().collect::<Vec<_>>();
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("test-filter");
+        let nr = HashSet::new();
+        let view = ListView { rows: &rows, cols: ListCols::fit(900.0, true, true, 13.5), font: 13.5, not_running: &nr, id: "test-list" };
+        let mut selected = Some(0);
+        let mut text = String::new();
+        let mut frame = |focus: bool, key: Option<egui::Key>| {
+            let events = key.into_iter().map(|key| egui::Event::Key {
+                key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+            }).collect();
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                // Draw the list first so a preceding TextEdit cannot consume the event for it.
+                shortcut_list(ui, &view, &mut selected);
+                let edit = ui.add(egui::TextEdit::singleline(&mut text).id(id));
+                if focus { edit.request_focus(); } else { edit.surrender_focus(); }
+            });
+            output.textures_delta.clear();
+            selected
+        };
+        frame(true, None);
+        assert_eq!(frame(true, Some(egui::Key::ArrowDown)), Some(0));
+        frame(false, None);
+        assert_eq!(frame(false, Some(egui::Key::ArrowDown)), Some(1));
+        frame(true, None);
+        assert_eq!(frame(true, Some(egui::Key::ArrowUp)), Some(1));
+        frame(false, None);
+        assert_eq!(frame(false, Some(egui::Key::ArrowUp)), Some(0));
     }
 
     #[test]
