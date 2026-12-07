@@ -42,7 +42,7 @@ impl ScanResult {
             (crate::remap::OMNIWM, "com.barut.OmniWM.dev")] {
             if has_app(&self.apps, owner) || has_app(&self.apps, variant) {
                 let owner = owner.to_ascii_lowercase();
-                if open.contains(&owner) || open.contains(variant) {
+                if open.contains(&owner) || open.contains(&variant.to_ascii_lowercase()) {
                     closed.remove(&owner);
                 } else {
                     closed.insert(owner);
@@ -388,6 +388,21 @@ pub fn merge(quick: &ScanResult, deep: Option<&ScanResult>) -> ScanResult {
 #[cfg(test)]
 mod learn_tests {
     use super::*;
+
+    #[test]
+    fn running_omniwm_dev_keeps_the_stable_owner_active() {
+        let mut scan = ScanResult {
+            apps: vec![AppInfo {
+                bundle: Some("com.barut.OmniWM.dev".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(scan.not_running().contains("com.barut.omniwm"));
+
+        scan.apps[0].running = true;
+        assert!(!scan.not_running().contains("com.barut.omniwm"));
+    }
 
     #[test]
     fn quick_settings_reads_container_when_flat_plist_has_no_shortcuts() {

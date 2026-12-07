@@ -575,7 +575,7 @@ impl AtlasApp {
                 }
                 if self.scanning {
                     ui.add_space(4.0);
-                    ui.label(RichText::new("Reading app code, app settings and live menus…").size(12.5).color(t.muted));
+                    ui.label(RichText::new("Reading app code and live menus…").size(12.5).color(t.muted));
                     ui.spinner();
                 } else if let Some((note, when)) = &self.learned {
                     // Show for a short time what the background watcher read.
