@@ -12,7 +12,7 @@ pub enum LearnMsg {
     /// Bundle ids of the apps that are open now. Sent when the set changes.
     Running(HashSet<String>),
     /// Menus read from an app that started a moment ago.
-    Learned { name: String, bundle: String, shortcuts: Vec<Shortcut>, complete: bool },
+    Learned { name: String, bundle: String, shortcuts: Vec<Shortcut>, complete: bool, titles: Option<crate::ax::MenuTitles> },
 }
 
 /// How often the list of running apps is read.
@@ -178,12 +178,13 @@ pub fn start(tx: mpsc::Sender<LearnMsg>, ctx: eframe::egui::Context) {
                 let Some(read) = crate::ax::read_app_menus(*pid, sources::MAX_LIVE_ITEMS, limit) else { continue };
                 let complete = read.complete && f.tries == READ_AT.len();
                 let list = sources::live_items_to_shortcuts(&f.name, &f.bundle, read.items);
-                if list.is_empty() {
-                    continue;
+                let titles = read.titles.filter(|_| f.tries == READ_AT.len());
+                if list.is_empty() && titles.is_none() { continue; }
+                if !list.is_empty() {
+                    crate::hotkey::log(&format!("learn: read {} shortcuts from {} (read {})", list.len(), f.name, f.tries));
+                    sources::remember_menus(&f.bundle, list.clone(), complete);
                 }
-                crate::hotkey::log(&format!("learn: read {} shortcuts from {} (read {})", list.len(), f.name, f.tries));
-                sources::remember_menus(&f.bundle, list.clone(), complete);
-                changed |= tx.send(LearnMsg::Learned { name: f.name.clone(), bundle: f.bundle.clone(), shortcuts: list, complete }).is_ok();
+                changed |= tx.send(LearnMsg::Learned { name: f.name.clone(), bundle: f.bundle.clone(), shortcuts: list, complete, titles }).is_ok();
             }
             if changed {
                 ctx.request_repaint();

@@ -134,7 +134,7 @@ pub fn not_held(held: u8) -> String {
 /// All of one app's shortcuts (menus, settings, config files), turned on.
 pub fn app_items(all: &[Shortcut], bundle: &str) -> Vec<Shortcut> {
     all.iter()
-        .filter(|s| s.enabled && s.scope != Scope::Mode && s.bundle.as_deref() == Some(bundle))
+        .filter(|s| s.enabled && s.scope != Scope::Mode && (s.bundle.as_deref() == Some(bundle) || s.bundle.as_deref() == Some("*")))
         .cloned()
         .collect()
 }
@@ -798,7 +798,7 @@ pub struct Panel {
     pub extra: Vec<Shortcut>,
     pub source: String,
     pub taken_by: HashMap<Trigger, Vec<Taker>>,
-    pub live_rx: Option<mpsc::Receiver<(Vec<Shortcut>, bool)>>,
+    pub live_rx: Option<mpsc::Receiver<(Vec<Shortcut>, bool, Option<crate::ax::MenuTitles>)>>,
     pub first_frame: bool,
     /// Opened by holding ⌘: closes when all modifier keys are released.
     pub held: bool,
@@ -839,7 +839,8 @@ impl Panel {
     pub fn open(app: FrontApp, all: &[Shortcut], ax_trusted: bool, not_running: &HashSet<String>) -> Panel {
         let items = app_items(all, &app.bundle);
         let extra = also_active(all, &app.bundle, not_running);
-        let source = items.first().map(|s| s.origin.label().to_string()).unwrap_or_else(|| "nothing read yet".into());
+        let source = items.iter().find(|s| s.bundle.as_deref() == Some(&app.bundle)).or_else(|| items.first())
+            .map(|s| s.origin.label().to_string()).unwrap_or_else(|| "nothing read yet".into());
         let taken_by = taken_by(all, &app.bundle, not_running);
         if let Some(p) = &app.path {
             crate::icons::register(&app.bundle, p);
@@ -848,7 +849,7 @@ impl Panel {
         let used = all
             .iter()
             .filter(|s| s.enabled && s.applies_in(&app.bundle))
-            .map(|s| s.trigger.clone())
+            .flat_map(|s| s.modifiers.chords(&s.trigger))
             .collect();
         // Presses in the last 30 days (empty when the use counter was never on).
         let mut uses: HashMap<Trigger, u32> = HashMap::new();
@@ -865,7 +866,7 @@ impl Panel {
                 if let Some(read) = read {
                     let name = if a.name.is_empty() { &a.bundle } else { &a.name };
                     let rows = crate::sources::live_items_to_shortcuts(name, &a.bundle, read.items);
-                    let _ = tx.send((rows, read.complete));
+                    let _ = tx.send((rows, read.complete, read.titles));
                 }
             });
             rx
@@ -906,8 +907,11 @@ impl Panel {
     pub fn poll_live(&mut self) {
         if let Some(rx) = &self.live_rx {
             match rx.try_recv() {
-                Ok((live, complete)) => {
+                Ok((live, complete, titles)) => {
                     self.live_rx = None;
+                    if let Some(titles) = titles {
+                        self.items.retain(|s| crate::scan::observed_override(s, &titles));
+                    }
                     if live.is_empty() {
                         return;
                     }
@@ -967,8 +971,8 @@ impl Panel {
     }
 
     fn title(&self) -> String {
-        self.items
-            .first()
+        self.items.iter()
+            .find(|s| s.bundle.as_deref() == Some(&self.app.bundle))
             .map(|s| s.app.clone())
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| if self.app.name.is_empty() { self.app.bundle.clone() } else { self.app.name.clone() })
@@ -1378,6 +1382,21 @@ mod tests {
         // Holding ⇧⌘: only ⌃ and ⌥ can still narrow.
         assert_eq!(not_held(SHIFT | CMD), "⌃ ⌥");
         assert_eq!(not_held(0), "⌃ ⌥ ⇧ ⌘");
+    }
+
+    #[test]
+    fn a_wildcard_shortcut_does_not_name_the_peek_window() {
+        let app = FrontApp { bundle: "fixture.app".into(), name: "Fixture".into(), path: None, pid: 0 };
+        let every = Shortcut::new("Every app", "Capture", Trigger::combo(CTRL | SHIFT, "G"), Scope::App, Origin::AppSettings).bundle(Some("*"));
+        let mut panel = Panel::open(app, &[every], false, &HashSet::new());
+        assert_eq!(panel.title(), "Fixture");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| { panel.draw(ui); });
+        output.textures_delta.clear();
+        let tree = output.platform_output.accesskit_update.unwrap();
+        assert!(tree.nodes.iter().any(|(_, node)| node.role() == egui::Role::Button
+            && node.label().is_some_and(|text| text.starts_with("Capture,") && text.contains("shift g"))));
     }
 
     #[test]

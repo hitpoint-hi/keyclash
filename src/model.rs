@@ -85,6 +85,44 @@ impl Origin {
     }
 }
 
+/// Restrictions in the source binding. The public Trigger stays the layout-normalized chord.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModifierConstraints {
+    pub left: u8,
+    pub right: u8,
+    pub optional_left: u8,
+    pub optional_right: u8,
+}
+
+impl ModifierConstraints {
+    pub fn is_empty(&self) -> bool { *self == Self::default() }
+
+    /// Accept a physical state for one modifier family. 1 = left, 2 = right, 3 = both.
+    pub fn accepts_side(self, required: u8, bit: u8, state: u8) -> bool {
+        let sides = u8::from(self.left & bit != 0) | (u8::from(self.right & bit != 0) << 1);
+        let optional = u8::from(self.optional_left & bit != 0) | (u8::from(self.optional_right & bit != 0) << 1);
+        if required & bit == 0 {
+            state & !optional == 0
+        } else if sides == 0 {
+            state != 0
+        } else {
+            state & sides == sides && state & !(sides | optional) == 0
+        }
+    }
+
+    pub fn chords(self, trigger: &Trigger) -> impl Iterator<Item = Trigger> + '_ {
+        let required = trigger.mods();
+        let optional = (self.optional_left | self.optional_right) & !required;
+        // Enumerate subsets of the optional mask, including zero.
+        std::iter::successors(Some(optional), move |&mask| (mask != 0).then(|| (mask - 1) & optional))
+            .map(move |extra| match trigger {
+                Trigger::Combo { key, .. } => Trigger::combo(required | extra, key.clone()),
+                Trigger::ModHold { .. } => Trigger::ModHold { mods: required | extra },
+                Trigger::ModTap { taps, .. } => Trigger::ModTap { mods: required | extra, taps: *taps },
+            })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Shortcut {
     pub app: String,
@@ -95,6 +133,8 @@ pub struct Shortcut {
     pub origin: Origin,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_context: Option<AppContext>,
+    #[serde(default, skip_serializing_if = "ModifierConstraints::is_empty")]
+    pub modifiers: ModifierConstraints,
     /// Where exactly it came from (file, menu path, settings key).
     pub detail: String,
     pub enabled: bool,
@@ -122,6 +162,7 @@ impl Shortcut {
             scope,
             origin,
             app_context: None,
+            modifiers: ModifierConstraints::default(),
             detail: String::new(),
             enabled: true,
             estimated: false,
@@ -133,6 +174,10 @@ impl Shortcut {
     }
     pub fn bundle(mut self, b: Option<&str>) -> Self {
         self.bundle = b.map(|s| s.to_string());
+        self
+    }
+    pub fn with_modifiers(mut self, modifiers: ModifierConstraints) -> Self {
+        self.modifiers = modifiers;
         self
     }
     pub fn registered_by(mut self, runtime_owner: &str) -> Self {

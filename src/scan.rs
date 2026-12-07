@@ -11,6 +11,7 @@ pub struct ScanResult {
     pub notes: Vec<SourceNote>,
     /// Bundle ids whose menus were read live in this scan.
     pub live_bundles: Vec<String>,
+    pub menu_titles: HashMap<String, crate::ax::MenuTitles>,
     /// Bundle ids with a partial or unavailable live read.
     pub incomplete_live_bundles: HashSet<String>,
     /// Bundle ids with remembered menus, and when (seconds since 1970).
@@ -88,7 +89,8 @@ pub fn quick_scan() -> ScanResult {
         let h_set = sc.spawn(|| quick_settings(apps_ref, &home().join("Library")));
         let h_launchers = sc.spawn(|| crate::launchers::read(&home(), apps_ref));
         let h_cfg = sc.spawn(|| {
-            let mut cfg = tool_config_shortcuts(apps_ref, &home());
+            let h = home();
+            let mut cfg = tool_config_shortcuts(apps_ref, &h, &xdg_config(&h));
             cfg.extend(skhd());
             cfg.extend(builtin_app_hotkeys(apps_ref));
             cfg
@@ -176,7 +178,8 @@ pub fn deep_scan(base: &ScanResult) -> ScanResult {
     r.shortcuts.extend(el);
     r.notes.push(n);
 
-    let (live, bundles, incomplete, n) = live_menu_shortcuts(&r.apps);
+    let (LiveMenus { rows: live, complete: bundles, incomplete, titles }, n) = live_menu_shortcuts(&r.apps);
+    r.menu_titles = titles;
     r.notes.push(n);
     if !bundles.is_empty() || !live.is_empty() {
         let now = now_secs();
@@ -340,6 +343,29 @@ pub fn reconcile_menus(
     });
 }
 
+pub fn menu_override(s: &Shortcut) -> bool {
+    s.origin == Origin::AppSettings && s.scope == Scope::App && s.detail.starts_with("Custom menu shortcut")
+}
+
+/// App Shortcuts accepts both a leaf title and a sequence of menu titles.
+fn override_path(action: &str) -> String {
+    action.replace('\u{1b}', "->").split("->").map(str::trim)
+        .filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" › ")
+}
+
+pub fn override_matches(binding: &Shortcut, menu: &Shortcut) -> bool {
+    if binding.action == menu.action { return true; }
+    let path = override_path(&binding.action);
+    if !path.contains(" › ") { return path == menu.action.trim(); }
+    let menu_path = menu.detail.split(" · ").next().unwrap_or_default();
+    path == menu_path || (menu.origin == Origin::MenuFile && menu_path.contains(" › ")
+        && path.ends_with(&format!(" › {menu_path}")))
+}
+
+pub fn observed_override(row: &Shortcut, titles: &crate::ax::MenuTitles) -> bool {
+    !menu_override(row) || row.bundle.as_deref() == Some("*") || titles.contains(&override_path(&row.action))
+}
+
 /// Complete live reads replace older menu evidence. A partial read may only
 /// replace a binding it has seen at the same menu location or with the same keys.
 pub fn merge(quick: &ScanResult, deep: Option<&ScanResult>) -> ScanResult {
@@ -348,6 +374,7 @@ pub fn merge(quick: &ScanResult, deep: Option<&ScanResult>) -> ScanResult {
         r.shortcuts.extend(d.shortcuts.iter().cloned());
         r.notes.extend(d.notes.iter().cloned());
         r.live_bundles = d.live_bundles.clone();
+        r.menu_titles.extend(d.menu_titles.clone());
         r.incomplete_live_bundles = d.incomplete_live_bundles.clone();
         r.ax_trusted = d.ax_trusted;
     }
@@ -358,7 +385,23 @@ pub fn merge(quick: &ScanResult, deep: Option<&ScanResult>) -> ScanResult {
     let recent = MenuObservations::from_rows(
         quick.shortcuts.iter().filter(|s| s.origin == Origin::RememberedMenu).chain(live_rows()),
     );
+    let mut overrides: HashMap<String, Vec<&Shortcut>> = HashMap::new();
+    for s in quick.shortcuts.iter().filter(|s| menu_override(s)) {
+        if let Some(bundle) = &s.bundle {
+            overrides.entry(bundle.to_ascii_lowercase()).or_default().push(s);
+        }
+    }
     r.shortcuts.retain_mut(|s| {
+        if let Some(bundle) = s.bundle.as_deref() {
+            let id = bundle.to_ascii_lowercase();
+            if menu_override(s) && r.menu_titles.get(&id).is_some_and(|titles| !observed_override(s, titles)) {
+                return false;
+            }
+            if matches!(s.origin, Origin::MenuFile | Origin::ElectronBundle)
+                && overrides.get(&id).is_some_and(|bindings| bindings.iter().any(|b| b.trigger != s.trigger && override_matches(b, s))) {
+                return false;
+            }
+        }
         if !is_app_menu(s) || s.origin == Origin::LiveMenu {
             return true;
         }
@@ -447,6 +490,36 @@ mod learn_tests {
 
     fn actions(r: &ScanResult) -> Vec<(String, Origin)> {
         r.shortcuts.iter().map(|s| (s.action.clone(), s.origin)).collect()
+    }
+
+    #[test]
+    fn per_app_overrides_replace_only_the_target_menu_and_require_a_live_title() {
+        let binding = |title: &str| item(title, Origin::AppSettings)
+            .detail("Custom menu shortcut (System Settings › Keyboard › App Shortcuts)");
+        let menu = |path: &str| Shortcut::new("Word", "Save", Trigger::combo(CMD, "S"), Scope::App, Origin::MenuFile)
+            .bundle(Some("com.microsoft.Word")).detail(format!("{path} › Save · MainMenu.nib"));
+        let quick = ScanResult { shortcuts: vec![binding("File->Save"), binding("Gone"), menu("File"), menu("Tools")],
+            ..Default::default() };
+        let quick_rows = merge(&quick, None).shortcuts;
+        assert_eq!(quick_rows.len(), 3);
+        assert!(quick_rows.iter().any(|s| s.detail.starts_with("Tools › Save")));
+        assert!(!quick_rows.iter().any(|s| s.detail.starts_with("File › Save")));
+        let mut deep = ScanResult::default();
+        deep.incomplete_live_bundles.insert("com.microsoft.Word".into());
+        assert!(merge(&quick, Some(&deep)).shortcuts.iter().any(|s| s.action == "Gone"));
+        deep.incomplete_live_bundles.clear();
+        deep.live_bundles.push("com.microsoft.Word".into());
+        // AX saw this title without a key equivalent. It still validates the override.
+        deep.menu_titles.insert("com.microsoft.word".into(), HashSet::from(["Save".into(), "File › Save".into()]));
+        let rows = merge(&quick, Some(&deep)).shortcuts;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action, "File->Save");
+        let mut live = menu("File");
+        live.trigger = rows[0].trigger.clone();
+        live.origin = Origin::LiveMenu;
+        assert!(crate::conflicts::find(&[rows[0].clone(), live]).is_empty());
+        assert!(override_matches(&binding("Save"), &menu("File")));
+        assert!(override_matches(&binding("\u{1b}File\u{1b}Save"), &menu("File")));
     }
 
     #[test]

@@ -113,13 +113,32 @@ fn sort_groups(groups: &mut [Conflict]) {
     groups.sort_by(|a, b| a.kind.cmp(&b.kind).then(b.owners.cmp(&a.owners)).then(a.label.cmp(&b.label)));
 }
 
+/// Each group can respond to the same combination of physical left/right keys.
+/// Only split a group on modifier families for which a source distinguishes sides.
+fn physical_groups(list: &[Shortcut], indices: &[usize], mods: u8) -> BTreeSet<Vec<usize>> {
+    let mut groups = BTreeSet::from([indices.to_vec()]);
+    for bit in [CMD, OPT, CTRL, SHIFT] {
+        if mods & bit == 0 || !indices.iter().any(|&i| {
+            let c = list[i].modifiers;
+            (c.left | c.right | (c.optional_left ^ c.optional_right)) & bit != 0
+        }) { continue; }
+        groups = groups.into_iter().flat_map(|group| {
+            (1..=3).map(move |side| group.iter().copied().filter(|&i|
+                list[i].modifiers.accepts_side(list[i].trigger.mods(), bit, side)).collect::<Vec<_>>())
+        }).filter(|group| group.len() >= 2).collect();
+    }
+    groups
+}
+
 fn find_filtered(list: &[Shortcut], custom_only: bool, closed: Option<&HashSet<String>>) -> Vec<Conflict> {
     let included = |s: &Shortcut| active(s) && (!custom_only || s.is_custom())
         && !closed.is_some_and(|nr| idle_tool(s, nr));
     let mut by_trigger: BTreeMap<Trigger, Vec<usize>> = BTreeMap::new();
     for (i, s) in list.iter().enumerate() {
         if included(s) {
-            by_trigger.entry(s.trigger.clone()).or_default().push(i);
+            for chord in s.modifiers.chords(&s.trigger) {
+                by_trigger.entry(chord).or_default().push(i);
+            }
         }
     }
     let mut out = Vec::new();
@@ -127,25 +146,8 @@ fn find_filtered(list: &[Shortcut], custom_only: bool, closed: Option<&HashSet<S
         if idx.len() < 2 {
             continue;
         }
-        let start = out.len();
-        if idx.iter().any(|&i| list[i].app_context.is_some()) {
-            contextual_conflicts(list, t, idx, closed, &mut out);
-        } else if let Some(conflict) = classify(list, t, idx, false, closed) {
-            out.push(conflict);
-        }
-        let mut menus_by_owner = BTreeMap::new();
-        for &i in idx {
-            let row = &list[i];
-            if row.scope == Scope::App && row.app_context.is_none() {
-                menus_by_owner.entry(row.owner()).or_insert_with(Vec::new).push(i);
-            }
-        }
-        for members in menus_by_owner.values().filter(|m| m.len() >= 2) {
-            if let Some(duplicate) = classify(list, t, members, true, closed)
-                && !out[start..].iter().any(|c| c.owners == 1 && c.covers(&duplicate))
-            {
-                out.push(duplicate);
-            }
+        for members in physical_groups(list, idx, t.mods()) {
+            classify_chord(list, t, &members, closed, &mut out);
         }
     }
 
@@ -164,24 +166,63 @@ fn find_filtered(list: &[Shortcut], custom_only: bool, closed: Option<&HashSet<S
         }
     }
     for (bit, idx) in by_mod {
-        let owners = owner_set(list, &idx);
-        let triggers: HashSet<&Trigger> = idx.iter().map(|&i| &list[i].trigger).collect();
-        // Exact same trigger is already listed above.
-        let global_owners = || idx.iter().map(|&i| &list[i]).filter(|s| s.scope == Scope::Global)
-            .map(Shortcut::owner).collect::<HashSet<_>>().len();
-        if owners.len() >= 2 && triggers.len() >= 2 && (closed.is_none() || global_owners() >= 2) {
-            out.push(Conflict {
-                kind: Kind::SameModifier,
-                trigger: Trigger::ModTap { mods: bit, taps: 1 },
-                label: format!("{} key by itself", crate::keys::mod_words(bit)),
-                members: idx,
-                owners: owners.len(),
-                active_now: false,
-            });
+        for idx in physical_groups(list, &idx, bit) {
+            let owners = owner_set(list, &idx);
+            let triggers: HashSet<&Trigger> = idx.iter().map(|&i| &list[i].trigger).collect();
+            // Exact same trigger is already listed above.
+            let global_owners = || idx.iter().map(|&i| &list[i]).filter(|s| s.scope == Scope::Global)
+                .map(Shortcut::owner).collect::<HashSet<_>>().len();
+            if owners.len() >= 2 && triggers.len() >= 2 && (closed.is_none() || global_owners() >= 2) {
+                out.push(Conflict {
+                    kind: Kind::SameModifier,
+                    trigger: Trigger::ModTap { mods: bit, taps: 1 },
+                    label: format!("{} key by itself", crate::keys::mod_words(bit)),
+                    members: idx,
+                    owners: owners.len(),
+                    active_now: false,
+                });
+            }
         }
     }
+    // Several optional-modifier states can witness the exact same conflict.
+    let mut seen = BTreeSet::new();
+    out.retain(|c| seen.insert((c.kind, c.members.clone(), c.trigger.bare_modifier().filter(|_| c.kind == Kind::SameModifier))));
     sort_groups(&mut out);
     out
+}
+
+fn classify_chord(list: &[Shortcut], t: &Trigger, idx: &[usize], closed: Option<&HashSet<String>>, out: &mut Vec<Conflict>) {
+    let start = out.len();
+    let every: Vec<_> = idx.iter().copied().filter(|&i| list[i].bundle.as_deref() == Some("*")).collect();
+    if idx.iter().any(|&i| list[i].app_context.is_some()) {
+        contextual_conflicts(list, t, idx, closed, out);
+    } else if let Some(conflict) = classify(list, t, idx, false, closed) {
+        if conflict.kind == Kind::Shared && !every.is_empty() {
+            let ordinary: Vec<_> = idx.iter().copied().filter(|i| !every.contains(i)).collect();
+            out.extend(classify(list, t, &ordinary, false, closed));
+        } else {
+            out.push(conflict);
+        }
+    }
+    let mut menus_by_owner = BTreeMap::new();
+    for &i in idx {
+        let row = &list[i];
+        if row.scope == Scope::App && row.app_context.is_none() && row.bundle.as_deref() != Some("*") {
+            menus_by_owner.entry(row.owner()).or_insert_with(Vec::new).push(i);
+        }
+    }
+    for (owner, mut members) in menus_by_owner {
+        if closed.is_some_and(|nr| bundle_is_closed(nr, &owner)) { continue; }
+        let overrides: Vec<_> = every.iter().copied().filter(|&i| members.iter().any(|&j|
+            !crate::scan::override_matches(&list[i], &list[j]))).collect();
+        members.extend(overrides);
+        members.sort_unstable();
+        if let Some(duplicate) = classify(list, t, &members, true, closed)
+            && !out[start..].iter().any(|c| c.covers(&duplicate))
+        {
+            out.push(duplicate);
+        }
+    }
 }
 
 fn classify(list: &[Shortcut], t: &Trigger, idx: &[usize], same_app: bool, closed: Option<&HashSet<String>>) -> Option<Conflict> {
@@ -217,10 +258,14 @@ fn classify(list: &[Shortcut], t: &Trigger, idx: &[usize], same_app: bool, close
         }
         // An incomplete read can retain an older title for the same item.
         members.retain(|&i| !list[i].retained_menu);
-        let actions: HashSet<_> = members.iter().map(|&i| (list[i].owner(), list[i].action.to_lowercase())).collect();
-        if actions.len() < 2 {
-            return None;
-        }
+        let distinct_actions = members.iter().enumerate().any(|(at, &i)| members[at + 1..].iter().any(|&j| {
+            let (a, b) = (&list[i], &list[j]);
+            if a.owner() != b.owner() { return true; }
+            !a.action.eq_ignore_ascii_case(&b.action)
+                && !(crate::scan::menu_override(a) && crate::scan::override_matches(a, b))
+                && !(crate::scan::menu_override(b) && crate::scan::override_matches(b, a))
+        }));
+        if !distinct_actions { return None; }
     }
     let owners = owner_set(list, &members).len();
     Some(Conflict { kind, trigger: t.clone(), label: trigger_text(t), members, owners, active_now: false })
@@ -347,6 +392,30 @@ mod tests {
 
     fn kind_of(list: &[Shortcut], t: &Trigger) -> Option<Kind> {
         find(list).into_iter().find(|c| &c.trigger == t).map(|c| c.kind)
+    }
+
+    #[test]
+    fn every_app_menu_is_a_duplicate_only_for_different_titles_in_that_app() {
+        let chord = Trigger::combo(CTRL | SHIFT, "G");
+        let row = |owner: &str, title: &str| sc(owner, title, chord.clone(), Scope::App).bundle(Some(owner));
+        let rows = [row("*", "Select Next Tab"), row("Screenshot", "Capture"), row("Finder", "Select Next Tab")];
+        let groups = for_view(&rows, false, &HashSet::from(["Screenshot".into()]), true);
+        let twice: Vec<_> = groups.iter().filter(|c| c.kind == Kind::InsideApp).collect();
+        assert_eq!(twice.len(), 1);
+        assert_eq!(twice[0].members, [0, 1]);
+        assert!(!twice[0].active_now);
+        assert!(for_view(&rows, false, &HashSet::new(), false).iter().any(|c| c.kind == Kind::InsideApp && c.active_now));
+        let peek = crate::panel::app_items(&rows, "Screenshot");
+        assert_eq!(peek.iter().map(|s| s.owner()).collect::<Vec<_>>(), ["*", "Screenshot"]);
+    }
+
+    #[test]
+    fn an_either_side_binding_does_not_join_disjoint_sides_in_one_group() {
+        let chord = Trigger::combo(CMD, "J");
+        let rows = [("Left", CMD, 0), ("Either", 0, 0), ("Right", 0, CMD)].map(|(name, left, right)|
+            sc(name, name, chord.clone(), Scope::Global).with_modifiers(ModifierConstraints { left, right, ..Default::default() }));
+        let members: BTreeSet<_> = find(&rows).into_iter().map(|g| g.members).collect();
+        assert_eq!(members, BTreeSet::from([vec![0, 1], vec![1, 2]]));
     }
 
     #[test]

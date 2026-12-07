@@ -4,7 +4,7 @@
 //! `apply_change` writes it (with a backup) and `undo_last` puts the last change back.
 
 use crate::conflicts::{self, Conflict, Kind};
-use crate::fix::{available_for_suggestion, fix_for, free_keys_near, used_triggers};
+use crate::fix::{fix_for, free_keys_near, used_triggers};
 use crate::keys::{LookupQuery, check_lookup, check_typed, mod_symbols, modifier_text, modifier_word, trigger_text, typed_text};
 use crate::model::*;
 use crate::remap;
@@ -24,6 +24,10 @@ pub fn shortcut_id(s: &Shortcut) -> String {
     let source = match s.origin {
         Origin::LiveMenu | Origin::RememberedMenu | Origin::MenuFile => "menu".to_string(),
         o => format!("{o:?}|{}", s.detail),
+    };
+    let source = if s.modifiers.is_empty() || s.origin == Origin::AppSettings { source } else {
+        let c = s.modifiers;
+        format!("{source}|sides:{},{},{},{}", c.left, c.right, c.optional_left, c.optional_right)
     };
     remap::short_id("k", &format!("{}|{}|{}|{:?}|{source}", s.owner(), s.action, crate::usage::code(&s.trigger), s.scope))
 }
@@ -63,6 +67,9 @@ fn shortcut_json(s: &Shortcut, presses: Option<u32>, menus: &remap::MenuAccess<'
         "detail": s.detail,
     });
     let o = v.as_object_mut().expect("object");
+    if !s.modifiers.is_empty() {
+        o.insert("modifier_constraints".into(), json!(s.modifiers));
+    }
     match &s.app_context {
         Some(AppContext::Only(bundles)) => { o.insert("only_in_apps".into(), json!(bundles)); }
         Some(AppContext::Except(bundles)) => { o.insert("except_in_apps".into(), json!(bundles)); }
@@ -194,12 +201,7 @@ pub fn parse_mods(text: &str) -> Result<u8, String> {
 /// Every free combination with these modifier keys on the letter, digit and punctuation keys.
 pub fn free_with(mods: u8, used: &HashSet<Trigger>, near: Option<&str>) -> Vec<Trigger> {
     let from = Trigger::combo(mods, near.unwrap_or("G").to_uppercase());
-    let mut out = free_keys_near(&from, used, 60);
-    let key = near.unwrap_or("G").to_uppercase();
-    if mods & !SHIFT != 0 && "`1234567890-=QWERTYUIOP[]\\ASDFGHJKL;'ZXCVBNM,./".contains(&key) && key.chars().count() == 1 && available_for_suggestion(&from, used) {
-        out.insert(0, from);
-    }
-    out
+    crate::layout::with_active(|layout| crate::fix::free_keys_in_layout(&from, used, 60, layout, true))
 }
 
 fn press_counts(list: &[Shortcut]) -> Option<Vec<u32>> {
@@ -296,7 +298,7 @@ impl Session {
                         let s = &list[i];
                         app.as_ref().is_none_or(|a| s.app.to_lowercase().contains(a) || s.bundle.as_deref().is_some_and(|b| b.to_lowercase() == *a))
                             && text.as_ref().is_none_or(|t| s.action.to_lowercase().contains(t))
-                            && keys.as_ref().is_none_or(|query| query.matches(&s.trigger))
+                            && keys.as_ref().is_none_or(|query| query.matches_shortcut(s))
                             && scope.is_none_or(|w| works(s) == w)
                     })
                     .collect();
@@ -306,7 +308,7 @@ impl Session {
             "lookup" => {
                 let query = check_lookup(need_str(args, "keys")?)?;
                 let used = used_triggers(list);
-                let users: Vec<Value> = list.iter().filter(|s| query.matches(&s.trigger)).map(|s| shortcut_json(s, None, &menus)).collect();
+                let users: Vec<Value> = list.iter().filter(|s| query.matches_shortcut(s)).map(|s| shortcut_json(s, None, &menus)).collect();
                 let also: Vec<Value> = match &query {
                     LookupQuery::Shortcut(Trigger::Combo { key, mods }) => {
                         let mut seen = HashSet::new();
@@ -377,7 +379,7 @@ impl Session {
                 let mut sim = list.clone();
                 sim[idx].trigger = new.clone();
                 let after = Self::conflicts_of(&sim, idx);
-                let other_users: Vec<String> = list.iter().filter(|x| x.trigger == new).map(|x| format!("{} ({}): {}", x.app, works(x), x.action)).collect();
+                let other_users: Vec<String> = list.iter().filter(|x| x.modifiers.chords(&x.trigger).any(|t| t == new)).map(|x| format!("{} ({}): {}", x.app, works(x), x.action)).collect();
                 Ok(json!({
                     "plan_id": plan.plan_id,
                     "shortcut": format!("{}: {}", plan.app, plan.action),

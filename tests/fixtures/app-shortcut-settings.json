@@ -1,0 +1,24 @@
+{
+  "1Password": {
+    "keybinds.quickAccess": "Cmd+Alt+\\",
+    "keybinds.lock": "Cmd+Alt+L",
+    "keybinds.disabled": "",
+    "keybinds.invalid": "Cmd+FixturePrivateValue",
+    "vaultLabel": "FixturePrivateLabel",
+    "unrelated": "Cmd+A"
+  },
+  "Claude": {
+    "preferences": {
+      "quickEntryDictationShortcut": {
+        "accelerator": "Ctrl+Shift+Space"
+      }
+    },
+    "mcpServers": {
+      "fixture-hotkey": {
+        "env": {
+          "fixturePrivateSetting": "Cmd+K"
+        }
+      }
+    }
+  }
+}

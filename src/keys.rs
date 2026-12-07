@@ -157,13 +157,17 @@ pub fn clean_trigger_us(mods: u8, key: String) -> Trigger {
 /// The layout in use decides which characters need Shift. Use it for keys named by character.
 /// Also removes the function-key flag that arrows and F-keys carry anyway.
 pub fn clean_trigger(mods: u8, key: String) -> Trigger {
+    crate::layout::with_active(|layout| clean_trigger_in(mods, key, layout))
+}
+
+pub fn clean_trigger_in(mods: u8, key: String, layout: Option<&crate::layout::Layout>) -> Trigger {
     let mods = if is_function_key(&key) { mods & !FN } else { mods };
-    character_trigger(mods, key)
+    character_trigger_in(mods, key, layout)
 }
 
 /// Normalize shifted characters while retaining modifiers the person explicitly named.
-fn character_trigger(mods: u8, key: String) -> Trigger {
-    let (mods, key) = match shifted_base(&key) {
+fn character_trigger_in(mods: u8, key: String, layout: Option<&crate::layout::Layout>) -> Trigger {
+    let (mods, key) = match shifted_base_in(&key, layout) {
         Some(base) => (mods | SHIFT, base),
         None => (mods, key),
     };
@@ -344,6 +348,18 @@ pub fn modifier_word(w: &str) -> Option<u8> {
         "hyper" => Some(CMD | SHIFT | OPT | CTRL),
         "meh" => Some(SHIFT | OPT | CTRL),
         _ => None,
+    }
+}
+
+/// Return the named left/right sides; a generic modifier accepts either side.
+pub fn modifier_sides(word: &str, bit: u8) -> (u8, u8) {
+    let word = word.trim().to_ascii_lowercase();
+    if word.starts_with("left") || matches!(word.as_str(), "lcmd" | "lctrl" | "lalt" | "lshift") {
+        (bit, 0)
+    } else if word.starts_with("right") || matches!(word.as_str(), "rcmd" | "rctrl" | "ralt" | "rshift") {
+        (0, bit)
+    } else {
+        (0, 0)
     }
 }
 
@@ -538,7 +554,7 @@ fn scan_typed(input: &str) -> Typed {
     }
     out.modifiers_only = key.is_none() && mods != 0 && !hold && taps == 0;
     out.trigger = if let Some(k) = key {
-        Some(character_trigger(mods, k))
+        Some(crate::layout::with_active(|layout| character_trigger_in(mods, k, layout)))
     } else if mods == 0 {
         None
     } else if hold {
@@ -567,6 +583,11 @@ pub enum LookupQuery {
 }
 
 impl LookupQuery {
+    pub fn matches_shortcut(&self, shortcut: &Shortcut) -> bool {
+        self.matches(&shortcut.trigger) || ((shortcut.modifiers.optional_left | shortcut.modifiers.optional_right) != 0
+            && shortcut.modifiers.chords(&shortcut.trigger).any(|t| self.matches(&t)))
+    }
+
     pub fn matches(&self, trigger: &Trigger) -> bool {
         match self {
             Self::Shortcut(exact) => exact == trigger,

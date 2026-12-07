@@ -153,7 +153,11 @@ pub struct LiveItem {
     pub glyph: Option<i64>,
 }
 
+pub type MenuTitles = std::collections::HashSet<String>;
+
 pub struct MenuRead {
+    /// Leaf names and full paths from an exhaustive traversal, including items without shortcuts.
+    pub titles: Option<MenuTitles>,
     pub items: Vec<LiveItem>,
     /// True when the read found shortcuts and no AX failure or unexpected truncation.
     /// The expected browser menu limits do not make a read incomplete.
@@ -180,6 +184,8 @@ struct Walker {
     a_children: Cf,
     multi: Cf,
     items: Vec<LiveItem>,
+    titles: MenuTitles,
+    titles_truncated: bool,
     app_budget: usize,
     complete: bool,
 }
@@ -200,11 +206,12 @@ impl Walker {
         let attr_strings: Vec<Cf> = ATTRS.iter().map(|a| cfstr(a)).collect();
         let raw: Vec<CFTypeRef> = attr_strings.iter().map(|c| c.0).collect();
         let multi = Cf(unsafe { CFArrayCreate(ptr::null(), raw.as_ptr(), raw.len() as CFIndex, &kCFTypeArrayCallBacks) });
-        Self { a_children: cfstr("AXChildren"), multi, items: Vec::new(), app_budget: max_items, complete: true }
+        Self { a_children: cfstr("AXChildren"), multi, items: Vec::new(), titles: MenuTitles::new(), titles_truncated: false, app_budget: max_items, complete: true }
     }
 
     fn finish(self) -> MenuRead {
-        MenuRead { complete: self.complete && !self.items.is_empty(), items: self.items }
+        let titles = (self.complete && !self.titles_truncated && !self.titles.is_empty()).then_some(self.titles);
+        MenuRead { complete: self.complete && !self.items.is_empty(), items: self.items, titles }
     }
 
     fn record_children(&mut self, result: Result<Option<Cf>, ()>) -> Option<Cf> {
@@ -221,6 +228,7 @@ impl Walker {
         if depth <= MAX_MENU_DEPTH {
             return true;
         }
+        self.titles_truncated = true;
         if !browser {
             self.complete = false;
         }
@@ -230,6 +238,7 @@ impl Walker {
     fn take_item(&mut self, menu_budget: &mut Option<usize>) -> bool {
         // An item outside the browser's per-menu budget does not need an app-wide slot.
         if *menu_budget == Some(0) {
+            self.titles_truncated = true;
             return false;
         }
         if self.app_budget == 0 {
@@ -269,6 +278,10 @@ impl Walker {
                     self.complete = false;
                 }
                 let title = to_string(g(0)).unwrap_or_default();
+                if !title.trim().is_empty() {
+                    self.titles.insert(title.trim().to_owned());
+                    self.titles.insert(format!("{path} › {}", title.trim()));
+                }
                 let cmd_char = to_string(g(1)).filter(|s| !s.is_empty());
                 let modifiers = to_i64(g(2));
                 let virtual_key = to_i64(g(3));
