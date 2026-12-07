@@ -557,7 +557,7 @@ pub fn tool_specs() -> Value {
         {
             "name": "rescan",
             "title": "Scan again",
-            "description": "Read every source again. deep: true also reads app code, sandboxed settings and the live menus of open apps (slower; live menus need Accessibility permission for the program that runs Keyclash).",
+            "description": "Refresh shortcuts from files, including sandboxed settings. Set deep to true to also read app code and live menus. Live menus require Accessibility permission.",
             "inputSchema": { "type": "object", "properties": { "deep": { "type": "boolean" } } },
             "annotations": read,
         }

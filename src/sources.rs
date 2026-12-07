@@ -969,7 +969,7 @@ pub fn tool_config_shortcuts(apps: &[AppInfo], home: &Path) -> Vec<Shortcut> {
         id.eq_ignore_ascii_case(crate::remap::AEROSPACE) || id.eq_ignore_ascii_case("bobko.aerospace.debug")));
     if aerospace_apps().next().is_some() {
         let mut bindings = aerospace(home);
-        if !bindings.is_empty() && aerospace_apps().any(|app| app.running) && aerospace_disabled() {
+        if !bindings.is_empty() && aerospace_apps().any(|app| app.running) && aerospace_disabled(home) {
             for binding in &mut bindings { binding.enabled = false; }
         }
         rows.extend(bindings);
@@ -990,32 +990,35 @@ pub fn tool_config_shortcuts(apps: &[AppInfo], home: &Path) -> Vec<Shortcut> {
 pub fn skhd() -> Vec<Shortcut> {
     let h = home();
     let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| h.join(".config"));
+    skhd_at(&h, &xdg, tool_bin_dirs(&h))
+}
+
+fn tool_bin_dirs(home: &Path) -> impl Iterator<Item = PathBuf> {
     // Finder-launched apps may not inherit package-manager and user bin directories in PATH.
     let path = std::env::var_os("PATH").unwrap_or_default();
     let user_profile = std::env::var_os("USER")
         .filter(|user| !user.is_empty())
         .map(|user| Path::new("/etc/profiles/per-user").join(user).join("bin"));
-    let bins = std::env::split_paths(&path)
+    std::env::split_paths(&path).collect::<Vec<_>>().into_iter()
         .chain(["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/run/current-system/sw/bin"].map(PathBuf::from))
-        .chain([".nix-profile/bin", ".local/bin", "bin", ".cargo/bin"].map(|dir| h.join(dir)))
-        .chain(user_profile);
-    skhd_at(&h, &xdg, bins)
+        .chain([".nix-profile/bin", ".local/bin", "bin", ".cargo/bin"].map(|dir| home.join(dir)))
+        .chain(user_profile)
+        .filter(|dir| dir.is_absolute())
+}
+
+fn executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 fn skhd_installed(bins: impl Iterator<Item = PathBuf>) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    bins.filter(|bin| bin.is_absolute()).any(|bin| {
-        bin.join("skhd").metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    })
+    bins.filter(|bin| bin.is_absolute()).any(|bin| executable(&bin.join("skhd")))
 }
 
 /// AeroSpace's enable command changes server state. A disabled server explicitly
 /// rejects read-only commands; missing, old or slow CLIs provide no such evidence.
-fn aerospace_disabled() -> bool {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let cli = [PathBuf::from("/opt/homebrew/bin"), "/usr/local/bin".into()].into_iter()
-        .chain(std::env::split_paths(&path).filter(|p| p.is_absolute()))
-        .map(|dir| dir.join("aerospace")).find(|bin| bin.is_file());
+fn aerospace_disabled(home: &Path) -> bool {
+    let cli = tool_bin_dirs(home).map(|dir| dir.join("aerospace")).find(|bin| executable(bin));
     cli.is_some_and(|cli| aerospace_disabled_at(&cli, std::time::Duration::from_millis(250)))
 }
 

@@ -66,12 +66,17 @@ fn active(s: &Shortcut) -> bool {
     s.enabled && s.scope != Scope::Mode
 }
 
+fn bundle_is_closed(closed: &HashSet<String>, bundle: &str) -> bool {
+    closed.contains(bundle) || closed.iter().any(|id| id.eq_ignore_ascii_case(bundle))
+}
+
 /// A system-wide app shortcut can be idle while its app is closed. macOS handles Services.
 pub fn idle_tool(s: &Shortcut, not_running: &HashSet<String>) -> bool {
     if s.origin == Origin::SystemSettings { return false; }
     let owner = s.runtime_owner.as_deref().or(s.bundle.as_deref());
-    owner.is_some_and(|b| not_running.contains(b))
-        || matches!(&s.app_context, Some(AppContext::Only(targets)) if targets.iter().all(|b| not_running.contains(b)))
+    ((s.scope == Scope::Global || s.app_context.is_some())
+        && owner.is_some_and(|b| bundle_is_closed(not_running, b)))
+        || matches!(&s.app_context, Some(AppContext::Only(targets)) if targets.iter().all(|b| bundle_is_closed(not_running, b)))
 }
 
 pub fn find(list: &[Shortcut]) -> Vec<Conflict> {
@@ -125,7 +130,7 @@ fn find_filtered(list: &[Shortcut], custom_only: bool, closed: Option<&HashSet<S
         let start = out.len();
         if idx.iter().any(|&i| list[i].app_context.is_some()) {
             contextual_conflicts(list, t, idx, closed, &mut out);
-        } else if let Some(conflict) = classify(list, t, idx, false) {
+        } else if let Some(conflict) = classify(list, t, idx, false, closed) {
             out.push(conflict);
         }
         let mut menus_by_owner = BTreeMap::new();
@@ -136,7 +141,7 @@ fn find_filtered(list: &[Shortcut], custom_only: bool, closed: Option<&HashSet<S
             }
         }
         for members in menus_by_owner.values().filter(|m| m.len() >= 2) {
-            if let Some(duplicate) = classify(list, t, members, true)
+            if let Some(duplicate) = classify(list, t, members, true, closed)
                 && !out[start..].iter().any(|c| c.owners == 1 && c.covers(&duplicate))
             {
                 out.push(duplicate);
@@ -179,7 +184,7 @@ fn find_filtered(list: &[Shortcut], custom_only: bool, closed: Option<&HashSet<S
     out
 }
 
-fn classify(list: &[Shortcut], t: &Trigger, idx: &[usize], same_app: bool) -> Option<Conflict> {
+fn classify(list: &[Shortcut], t: &Trigger, idx: &[usize], same_app: bool, closed: Option<&HashSet<String>>) -> Option<Conflict> {
     if idx.len() < 2 {
         return None;
     }
@@ -207,6 +212,9 @@ fn classify(list: &[Shortcut], t: &Trigger, idx: &[usize], same_app: bool) -> Op
         Kind::InsideApp
     };
     if kind == Kind::InsideApp {
+        if all_owners.len() == 1 && closed.is_some_and(|nr| all_owners.iter().any(|id| bundle_is_closed(nr, id))) {
+            return None;
+        }
         // An incomplete read can retain an older title for the same item.
         members.retain(|&i| !list[i].retained_menu);
         let actions: HashSet<_> = members.iter().map(|&i| (list[i].owner(), list[i].action.to_lowercase())).collect();
@@ -222,11 +230,11 @@ fn classify(list: &[Shortcut], t: &Trigger, idx: &[usize], same_app: bool) -> Op
 fn contextual_conflicts(list: &[Shortcut], trigger: &Trigger, indices: &[usize], closed: Option<&HashSet<String>>, out: &mut Vec<Conflict>) {
     let mut groups = Vec::new();
     let ordinary: Vec<_> = indices.iter().copied().filter(|&i| list[i].app_context.is_none()).collect();
-    groups.extend(classify(list, trigger, &ordinary, false));
+    groups.extend(classify(list, trigger, &ordinary, false, closed));
 
     // Even a global shortcut with exclusions can run in any app outside that finite list.
     let globals: Vec<_> = indices.iter().copied().filter(|&i| list[i].scope == Scope::Global).collect();
-    groups.extend(classify(list, trigger, &globals, false));
+    groups.extend(classify(list, trigger, &globals, false, closed));
 
     let mut bundles = BTreeSet::new();
     for &i in indices {
@@ -241,12 +249,15 @@ fn contextual_conflicts(list: &[Shortcut], trigger: &Trigger, indices: &[usize],
     // An all-apps menu override also applies outside the apps named in this group.
     bundles.insert(String::new());
     for bundle in bundles {
-        if closed.is_some_and(|nr| nr.iter().any(|b| b.eq_ignore_ascii_case(&bundle))) { continue; }
-        let matches: Vec<_> = indices.iter().copied().filter(|&i| list[i].applies_in(&bundle)).collect();
+        let target_closed = closed.is_some_and(|nr| bundle_is_closed(nr, &bundle));
+        let matches: Vec<_> = indices.iter().copied().filter(|&i| {
+            let row = &list[i];
+            row.applies_in(&bundle) && !(target_closed && matches!(row.app_context, Some(AppContext::Only(_))))
+        }).collect();
         if matches.iter().any(|&i| list[i].scope == Scope::App)
             && matches.iter().any(|&i| list[i].app_context.is_some())
         {
-            groups.extend(classify(list, trigger, &matches, true));
+            groups.extend(classify(list, trigger, &matches, true, closed));
         }
     }
 
@@ -286,17 +297,30 @@ fn contextual_conflicts(list: &[Shortcut], trigger: &Trigger, indices: &[usize],
 /// macOS and the app do the same thing with them, so they do not block anything.
 pub fn mirrored_by_menus(system: &str, menu: &str) -> bool {
     let menu = menu.to_ascii_lowercase();
-    match system.to_ascii_lowercase().as_str() {
-        "move focus to next window" => matches!(menu.as_str(), "cycle through windows" | "next window" | "move focus to next window"),
-        "show help menu" => matches!(menu.as_str(), "help" | "show help menu"),
-        "zoom (window management)" => menu == "zoom",
-        name @ ("minimize" | "fill" | "center" | "return to previous size" | "tile left half" | "tile right half"
-            | "tile top half" | "tile bottom half" | "tile top left quarter" | "tile top right quarter"
-            | "tile bottom left quarter" | "tile bottom right quarter" | "arrange left and right" | "arrange right and left"
-            | "arrange top and bottom" | "arrange bottom and top" | "arrange in quarters" | "full screen tile left"
-            | "full screen tile right") => name == menu,
-        _ => false,
-    }
+    let system = system.to_ascii_lowercase();
+    let alias = match system.as_str() {
+        "move focus to next window" => return matches!(menu.as_str(), "cycle through windows" | "next window" | "move focus to next window"),
+        "show help menu" => return menu == "help" || menu == "show help menu" || menu.ends_with(" help"),
+        "zoom (window management)" => return menu == "zoom",
+        "minimize" | "fill" | "center" | "return to previous size" | "quarters" => return menu == system,
+        "tile left half" => "left",
+        "tile right half" => "right",
+        "tile top half" => "top",
+        "tile bottom half" => "bottom",
+        "tile top left quarter" => "top left",
+        "tile top right quarter" => "top right",
+        "tile bottom left quarter" => "bottom left",
+        "tile bottom right quarter" => "bottom right",
+        "arrange left and right" => "left & right",
+        "arrange right and left" => "right & left",
+        "arrange top and bottom" => "top & bottom",
+        "arrange bottom and top" => "bottom & top",
+        "arrange in quarters" => "quarters",
+        "full screen tile left" => "left of screen",
+        "full screen tile right" => "right of screen",
+        _ => return false,
+    };
+    menu == system || menu == alias
 }
 
 /// Shortcuts every Mac app shares; hidden from the "Shared by apps" list unless asked.
@@ -428,6 +452,50 @@ mod tests {
     }
 
     #[test]
+    fn macos_help_matches_the_app_help_item() {
+        let key = Trigger::combo(CMD | SHIFT, "/");
+        let mut list = [
+            sc(crate::sources::MACOS, "Show Help menu", key.clone(), Scope::Global),
+            sc("Safari", "Safari Help", key.clone(), Scope::App),
+        ];
+        assert_eq!(kind_of(&list, &key), Some(Kind::Shared));
+        list[1].action = "Custom Action".into();
+        assert_eq!(kind_of(&list, &key), Some(Kind::Blocks));
+    }
+
+    #[test]
+    fn macos_window_tiling_matches_the_corresponding_menu_item() {
+        for (system, menu) in [
+            ("Tile Left Half", "Left"),
+            ("Tile Right Half", "Right"),
+            ("Tile Top Half", "Top"),
+            ("Tile Bottom Half", "Bottom"),
+            ("Tile Top Left Quarter", "Top Left"),
+            ("Tile Top Right Quarter", "Top Right"),
+            ("Tile Bottom Left Quarter", "Bottom Left"),
+            ("Tile Bottom Right Quarter", "Bottom Right"),
+            ("Arrange Left and Right", "Left & Right"),
+            ("Arrange Right and Left", "Right & Left"),
+            ("Arrange Top and Bottom", "Top & Bottom"),
+            ("Arrange Bottom and Top", "Bottom & Top"),
+            ("Arrange in Quarters", "Quarters"),
+            ("Full Screen Tile Left", "Left of Screen"),
+            ("Full Screen Tile Right", "Right of Screen"),
+            ("Fill", "Fill"),
+            ("Center", "Center"),
+            ("Return to Previous Size", "Return to Previous Size"),
+        ] {
+            assert!(mirrored_by_menus(system, menu), "{system} should mirror {menu}");
+        }
+        let key = Trigger::combo(CTRL | FN, "Left");
+        let list = [
+            sc(crate::sources::MACOS, "Tile Left Half", key.clone(), Scope::Global),
+            sc("Safari", "Right", key.clone(), Scope::App),
+        ];
+        assert_eq!(kind_of(&list, &key), Some(Kind::Blocks));
+    }
+
+    #[test]
     fn same_app_duplicates_survive_sharing_and_follow_the_owners_running_state() {
         let key = Trigger::combo(CMD, "A");
         let list = [
@@ -440,8 +508,9 @@ mod tests {
         let inside = all.iter().find(|c| c.kind == Kind::InsideApp).unwrap();
         assert_eq!(inside.members, [0, 2]);
         assert!(!inside.active_now);
-        assert!(all.iter().any(|c| c.kind == Kind::Shared));
-        assert!(for_view(&list, false, &closed, false).is_empty());
+        let live = for_view(&list, false, &closed, false);
+        assert_eq!(live.len(), 1);
+        assert_eq!((live[0].kind, live[0].owners, live[0].active_now), (Kind::Shared, 2, true));
         assert!(for_view(&list, false, &HashSet::new(), false).iter().any(|c| c.kind == Kind::InsideApp));
     }
 
@@ -492,12 +561,41 @@ mod tests {
             sc("Tool B", "Action B", trigger.clone(), Scope::Global),
             sc("Editor", "Action", trigger, Scope::App),
         ];
-        let closed = HashSet::from(["Tool A".into()]);
+        let closed = HashSet::from(["Tool A".into(), "Editor".into()]);
         let all = for_view(&list, false, &closed, true);
         assert!(all.iter().any(|c| c.kind == Kind::Clash && !c.active_now));
         let live = for_view(&list, false, &closed, false);
         assert_eq!(live.len(), 1);
         assert_eq!((live[0].kind, live[0].members.as_slice(), live[0].active_now), (Kind::Blocks, &[1, 2][..], true));
         assert!(for_view(&list, false, &HashSet::new(), false).iter().any(|c| c.kind == Kind::Clash));
+    }
+
+    #[test]
+    fn a_running_global_blocks_a_closed_apps_menu() {
+        let key = Trigger::combo(OPT, "K");
+        let global = sc("Tool", "Run", key.clone(), Scope::Global);
+        let menu = sc("com.apple.Mail", "Flag", key, Scope::App);
+        let closed = HashSet::from(["com.apple.Mail".into()]);
+        assert!(!idle_tool(&menu, &closed));
+        for tool in [global.clone(), global.in_apps(AppContext::Except(vec!["com.apple.Safari".into()]))] {
+            let live = for_view(&[tool, menu.clone()], false, &closed, false);
+            assert_eq!(live.len(), 1);
+            assert_eq!((live[0].kind, live[0].members.as_slice(), live[0].active_now), (Kind::Blocks, &[0, 1][..], true));
+        }
+    }
+
+    #[test]
+    fn closed_bundle_ids_match_case_insensitively() {
+        let key = Trigger::combo(OPT, "P");
+        let closed = HashSet::from(["COM.EXAMPLE.Tool".into(), "com.example.HOPPER".into()]);
+        let global = sc("com.example.tool", "Run", key.clone(), Scope::Global);
+        assert!(idle_tool(&global, &closed));
+        let list = [
+            sc("com.example.Hopper", "First action", key.clone(), Scope::App),
+            sc("com.example.Hopper", "Second action", key, Scope::App),
+        ];
+        let all = for_view(&list, false, &closed, true);
+        assert_eq!(all.len(), 1);
+        assert_eq!((all[0].kind, all[0].active_now), (Kind::InsideApp, false));
     }
 }

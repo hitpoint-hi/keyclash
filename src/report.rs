@@ -11,6 +11,10 @@ use std::fmt::Write;
 /// Rows shown per group before the rest is counted.
 const MAX_ROWS: usize = 12;
 
+fn inactive_note(conflict: &Conflict) -> &'static str {
+    if conflict.active_now { "" } else { " (not active now)" }
+}
+
 fn cell(s: &str) -> String {
     s.replace('|', "\\|").replace('\n', " ")
 }
@@ -47,7 +51,7 @@ pub fn text(scan: &ScanResult, dump: bool, custom_only: bool) -> String {
     }
     let conflicts = conflicts::for_view(&list, false, &scan.not_running(), true);
     for c in conflicts.iter().filter(|c| c.kind != Kind::Shared) {
-        writeln!(out, "\n{} — {}", c.label, c.kind.title()).unwrap();
+        writeln!(out, "\n{} — {}{}", c.label, c.kind.title(), inactive_note(c)).unwrap();
         for &i in &c.members {
             let s = &list[i];
             writeln!(out, "    {:<22} {:<40} {:?} {:?}", s.app, s.action, s.scope, s.origin).unwrap();
@@ -93,7 +97,7 @@ fn markdown_with_layout(list: &[Shortcut], custom_only: bool, conflicts: &[&Conf
         }
         out.push_str(&format!("\n## {} ({})\n\n{}\n", k.title(), group.len(), k.explain()));
         for c in group {
-            out.push_str(&format!("\n### {}\n\n", c.label));
+            out.push_str(&format!("\n### {}{}\n\n", c.label, inactive_note(c)));
             out.push_str("| App | Action | Works | Found in | How to change |\n|---|---|---|---|---|\n");
             let mut members: Vec<&Shortcut> = c.members.iter().map(|&i| &list[i]).collect();
             members.sort_by_key(|s| (s.scope != Scope::Global, s.app.to_lowercase()));
@@ -150,6 +154,26 @@ mod tests {
         assert!(md.contains("### ⌃⌥F"));
         assert!(md.contains("| OmniWM | Expand | System-wide | Config file | Change the keys in /Users/me/.config/omniwm/settings.toml."));
         assert!(md.contains("Free with the same modifier keys: ⌃⌥"));
+    }
+
+    #[test]
+    fn reports_label_the_inactive_clash_alongside_the_active_block() {
+        let key = Trigger::combo(OPT, "K");
+        let scan = ScanResult {
+            shortcuts: vec![
+                Shortcut::new("Tool", "Run", key.clone(), Scope::Global, Origin::ConfigFile),
+                Shortcut::new("Closed", "Run", key.clone(), Scope::Global, Origin::ConfigFile).bundle(Some("closed")),
+                Shortcut::new("Editor", "Open", key, Scope::App, Origin::MenuFile),
+            ],
+            apps: vec![AppInfo { bundle: Some("closed".into()), ..Default::default() }],
+            ..Default::default()
+        };
+        let plain = text(&scan, false, false);
+        assert!(plain.contains("⌥K — Clash (not active now)\n"));
+        assert!(plain.contains("⌥K — Blocks an app\n"));
+        let md = markdown(&scan, false);
+        assert!(md.contains("### ⌥K (not active now)\n"));
+        assert!(md.contains("### ⌥K\n"));
     }
 
     #[test]

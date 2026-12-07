@@ -26,25 +26,26 @@ impl ScanResult {
         let open: HashSet<_> = self.apps.iter().filter(|a| a.running)
             .filter_map(|a| a.bundle.as_ref().map(|b| b.to_ascii_lowercase())).collect();
         let mut closed: HashSet<_> = self.apps.iter().filter_map(|a| a.bundle.as_ref())
-            .filter(|b| !open.contains(&b.to_ascii_lowercase())).cloned().collect();
+            .map(|b| b.to_ascii_lowercase()).filter(|b| !open.contains(b)).collect();
         for id in [crate::launchers::KM_ENGINE, KARABINER_DAEMON, "skhd"] {
             if !self.running_helpers.contains(id) {
-                closed.insert(id.to_owned());
+                closed.insert(id.to_ascii_lowercase());
             }
         }
         for s in &self.shortcuts {
             if let Some(AppContext::Only(targets)) = &s.app_context {
-                closed.extend(targets.iter().filter(|b| !open.contains(&b.to_ascii_lowercase())).cloned());
+                closed.extend(targets.iter().map(|b| b.to_ascii_lowercase()).filter(|b| !open.contains(b)));
             }
         }
         // Config readers use stable owner IDs for the debug/development variants too.
         for (owner, variant) in [(crate::remap::AEROSPACE, "bobko.aerospace.debug"),
             (crate::remap::OMNIWM, "com.barut.OmniWM.dev")] {
             if has_app(&self.apps, owner) || has_app(&self.apps, variant) {
-                if open.contains(&owner.to_ascii_lowercase()) || open.contains(&variant.to_ascii_lowercase()) {
-                    closed.remove(owner);
+                let owner = owner.to_ascii_lowercase();
+                if open.contains(&owner) || open.contains(variant) {
+                    closed.remove(&owner);
                 } else {
-                    closed.insert(owner.to_owned());
+                    closed.insert(owner);
                 }
             }
         }
@@ -54,7 +55,9 @@ impl ScanResult {
 
 fn quick_settings(apps: &[AppInfo], library: &std::path::Path) -> [(Vec<Shortcut>, SourceNote); 2] {
     let flat = settings_shortcuts_at(apps, &library.join("Preferences"));
-    let already = flat.0.iter().filter_map(|s| s.bundle.as_ref().map(|b| b.to_ascii_lowercase())).collect();
+    // A custom menu shortcut can be in the flat plist while the app stores hotkeys in its container.
+    let already = flat.0.iter().filter(|s| s.scope != Scope::App)
+        .filter_map(|s| s.bundle.as_ref().map(|b| b.to_ascii_lowercase())).collect();
     let sandbox = container_settings_at(apps, &already, &library.join("Containers"));
     [flat, sandbox]
 }
@@ -408,6 +411,15 @@ mod learn_tests {
             assert_eq!(sandbox.len(), 1);
             assert_eq!(sandbox[0].owner(), id);
         }
+        let mut menus = plist::Dictionary::new();
+        menus.insert("Print".into(), "@p".into());
+        let mut flat_override = plist::Dictionary::new();
+        flat_override.insert("NSUserKeyEquivalents".into(), plist::Value::Dictionary(menus));
+        plist::Value::Dictionary(flat_override).to_file_xml(prefs.join(&file)).unwrap();
+        let [(flat, _), (sandbox, _)] = quick_settings(std::slice::from_ref(&app), root.path());
+        assert_eq!(flat[0].action, "Print");
+        assert_eq!(sandbox.len(), 1, "the flat menu override masked the container hotkey");
+
         values.to_file_xml(prefs.join(&file)).unwrap();
         let [(flat, _), (sandbox, _)] = quick_settings(&[app], root.path());
         assert_eq!(flat.len(), 1);

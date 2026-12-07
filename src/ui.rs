@@ -211,7 +211,7 @@ pub struct AtlasApp {
     sort_desc: bool,
     /// All shortcuts: only apps that are open or had presses in 30 days.
     only_mine: bool,
-    /// Shared by the three shortcut browsing tabs.
+    /// Shared by the four shortcut browsing tabs.
     custom_only: bool,
     all_sel: Option<usize>,
     all_sel_key: Option<String>,
@@ -1555,7 +1555,7 @@ impl AtlasApp {
                     }
                     if self.scanning {
                         ui.spinner();
-                        ui.label(medium("App code, sandboxed settings, live menus").color(t.text));
+                        ui.label(medium("App code and live menus").color(t.text));
                         ui.label("");
                         ui.label(RichText::new("still reading…").color(t.muted));
                         ui.end_row();
@@ -2019,18 +2019,21 @@ fn shortcut_list(ui: &mut egui::Ui, v: &ListView, sel: &mut Option<usize>) -> Op
     }
     let mut reveal = false;
     if !v.rows.is_empty() {
+        let popup_open = egui::Popup::is_any_open(ui.ctx());
         let typing = ui.memory(|m| m.focused()).is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
+        let navigate_rows = !typing && !popup_open;
+        let activate_row = !ui.ctx().egui_wants_keyboard_input() && !popup_open;
         let last = v.rows.len() - 1;
         ui.input_mut(|i| {
-            if !typing && i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+            if navigate_rows && i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
                 *sel = Some(sel.map_or(0, |s| (s + 1).min(last)));
                 reveal = true;
             }
-            if !typing && i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+            if navigate_rows && i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
                 *sel = Some(sel.map_or(0, |s| s.saturating_sub(1)));
                 reveal = true;
             }
-            if !typing {
+            if activate_row {
                 if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
                     *sel = None;
                 }
@@ -2952,6 +2955,39 @@ mod tests {
         assert_eq!(frame(true, Some(egui::Key::ArrowUp)), Some(1));
         frame(false, None);
         assert_eq!(frame(false, Some(egui::Key::ArrowUp)), Some(0));
+    }
+
+    #[test]
+    fn shortcut_list_enter_clicks_the_focused_row_action() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+
+        let row = sc("Editor", "Select All", Trigger::combo(CMD, "A"), Scope::App);
+        let rows = [&row];
+        let nr = HashSet::new();
+        let view = ListView { rows: &rows, cols: ListCols::fit(900.0, true, true, 13.5), font: 13.5, not_running: &nr, id: "test-list" };
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut selected = Some(0);
+        let mut frame = |events| {
+            let mut action = None;
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                action = shortcut_list(ui, &view, &mut selected);
+            });
+            output.textures_delta.clear();
+            (action, output.platform_output)
+        };
+        let tree = frame(vec![]).1.accesskit_update.unwrap();
+        let (copy, _) = tree.nodes.iter().find(|(_, node)| node.label() == Some("Copy keys")).unwrap();
+        let (_, focused) = frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Focus, target_tree: TreeId::ROOT, target_node: *copy, data: None,
+        })]);
+        assert_eq!(focused.accesskit_update.unwrap().focus, *copy);
+
+        let (action, output) = frame(vec![egui::Event::Key {
+            key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(!matches!(action, Some(RowAct::ShowApp(_))), "Enter opened By app with Copy keys focused");
+        assert!(output.commands.iter().any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(text) if text == "⌘A")));
     }
 
     #[test]
