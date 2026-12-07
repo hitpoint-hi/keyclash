@@ -175,7 +175,7 @@ pub fn app_name_for(apps: &[AppInfo], bundle: &str) -> String {
         })
 }
 
-fn has_app(apps: &[AppInfo], bundle: &str) -> bool {
+pub(crate) fn has_app(apps: &[AppInfo], bundle: &str) -> bool {
     apps.iter().any(|a| a.bundle.as_deref() == Some(bundle))
 }
 
@@ -713,8 +713,11 @@ pub fn window_only_key(domain: &str, key: &str) -> bool {
 }
 
 pub fn settings_shortcuts(apps: &[AppInfo]) -> (Vec<Shortcut>, SourceNote) {
-    let dir = home().join("Library/Preferences");
-    let files: Vec<PathBuf> = std::fs::read_dir(&dir)
+    settings_shortcuts_at(apps, &home().join("Library/Preferences"))
+}
+
+fn settings_shortcuts_at(apps: &[AppInfo], dir: &Path) -> (Vec<Shortcut>, SourceNote) {
+    let files: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|rd| {
             rd.flatten()
                 .filter(|e| e.path().extension().is_some_and(|x| x == "plist"))
@@ -727,6 +730,9 @@ pub fn settings_shortcuts(apps: &[AppInfo]) -> (Vec<Shortcut>, SourceNote) {
         .unwrap_or_default();
     let per_file = par_map(&files, 6, |p| {
         let domain = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
+        if domain != ".GlobalPreferences" && !domain.starts_with("com.apple.") && !has_app(apps, &domain) {
+            return None;
+        }
         read_plist(p).map(|v| shortcuts_in_domain(apps, &domain, &v, &format!("~/Library/Preferences/{domain}.plist")))
     });
     let read = per_file.iter().filter(|x| x.is_some()).count();
@@ -740,18 +746,16 @@ pub fn settings_shortcuts(apps: &[AppInfo]) -> (Vec<Shortcut>, SourceNote) {
 /// apps"). `defaults export` does not ask. For an app without that permission it gives back an
 /// empty list with no error, so the file is read first.
 pub fn container_settings_shortcuts(apps: &[AppInfo], already: &HashSet<String>) -> (Vec<Shortcut>, SourceNote) {
-    let dir = home().join("Library/Containers");
+    container_settings_at(apps, already, &home().join("Library/Containers"))
+}
+
+fn container_settings_at(apps: &[AppInfo], already: &HashSet<String>, dir: &Path) -> (Vec<Shortcut>, SourceNote) {
     let mut out = Vec::new();
     let mut read = 0;
     let mut blocked = 0;
     // Installed apps among the blocked ones, to name them: (not open now, name).
     let mut blocked_apps: Vec<(bool, String)> = Vec::new();
     let mut domains: Vec<String> = apps.iter().filter_map(|a| a.bundle.clone()).collect();
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        for e in rd.flatten() {
-            domains.push(e.file_name().to_string_lossy().to_string());
-        }
-    }
     domains.sort();
     domains.dedup();
     for domain in domains {
@@ -930,8 +934,44 @@ fn dash_parts(s: &str) -> Option<(u8, String)> {
     Some((mods, key))
 }
 
-pub fn aerospace() -> Vec<Shortcut> {
+const KARABINER: &str = "org.pqrs.Karabiner-Elements.Settings";
+const WISPR_FLOW: &str = "com.electron.wispr-flow";
+
+pub fn tool_config_shortcuts(apps: &[AppInfo], home: &Path) -> Vec<Shortcut> {
+    let mut rows = Vec::new();
+    if has_app(apps, crate::remap::AEROSPACE) {
+        rows.extend(aerospace(home));
+    }
+    if has_app(apps, crate::remap::OMNIWM) {
+        rows.extend(omniwm(home));
+    }
+    if has_app(apps, KARABINER) {
+        rows.extend(karabiner(home));
+    }
+    if has_app(apps, WISPR_FLOW) {
+        rows.extend(wispr_flow(home));
+    }
+    rows.extend(editor_keybindings(apps, home));
+    rows
+}
+
+pub fn skhd() -> Vec<Shortcut> {
     let h = home();
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| h.join(".config"));
+    // Finder-launched apps may not inherit Homebrew's bin directory in PATH.
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let bins = std::env::split_paths(&path).chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    skhd_at(&h, &xdg, bins)
+}
+
+fn skhd_installed(bins: impl Iterator<Item = PathBuf>) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    bins.filter(|bin| bin.is_absolute()).any(|bin| {
+        bin.join("skhd").metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
+}
+
+fn aerospace(h: &Path) -> Vec<Shortcut> {
     let Some(p) = first_existing(&[h.join(".aerospace.toml"), h.join(".config/aerospace/aerospace.toml")]) else { return vec![] };
     let Ok(text) = std::fs::read_to_string(&p) else { return vec![] };
     let Ok(v) = text.parse::<toml::Table>() else { return vec![] };
@@ -952,7 +992,7 @@ pub fn aerospace() -> Vec<Shortcut> {
             let scope = if mode == "main" { Scope::Global } else { Scope::Mode };
             out.push(
                 Shortcut::new("AeroSpace", &action, t, scope, Origin::ConfigFile)
-                    .bundle(Some("bobko.aerospace"))
+                    .bundle(Some(crate::remap::AEROSPACE))
                     .detail(format!("{} · [mode.{mode}.binding] {k}", p.display())),
             );
         }
@@ -974,8 +1014,8 @@ pub(crate) fn parse_plus_binding(s: &str) -> Option<Trigger> {
     Some(clean_trigger(mods, key))
 }
 
-pub fn omniwm() -> Vec<Shortcut> {
-    let p = home().join(".config/omniwm/settings.toml");
+fn omniwm(home: &Path) -> Vec<Shortcut> {
+    let p = home.join(".config/omniwm/settings.toml");
     let Ok(text) = std::fs::read_to_string(&p) else { return vec![] };
     let Ok(v) = text.parse::<toml::Table>() else { return vec![] };
     let mut out = Vec::new();
@@ -988,21 +1028,18 @@ pub fn omniwm() -> Vec<Shortcut> {
         let Some(t) = parse_plus_binding(b) else { continue };
         out.push(
             Shortcut::new("OmniWM", &pretty_key_name(id), t, Scope::Global, Origin::ConfigFile)
-                .bundle(Some("com.barut.OmniWM"))
+                .bundle(Some(crate::remap::OMNIWM))
                 .detail(format!("{} · {id} = \"{b}\"", p.display())),
         );
     }
     out
 }
 
-pub fn skhd(extra_paths: &[String]) -> Vec<Shortcut> {
-    let h = home();
-    let xdg = std::env::var("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or(h.join(".config"));
-    let mut paths: Vec<PathBuf> = extra_paths
-        .iter()
-        .map(|s| PathBuf::from(s.replace("$HOME", &h.to_string_lossy()).replace("$XDG_CONFIG_HOME", &xdg.to_string_lossy())))
-        .collect();
-    paths.extend([xdg.join("skhd/skhdrc"), h.join(".config/skhd/skhdrc"), h.join(".skhdrc")]);
+fn skhd_at(h: &Path, xdg: &Path, bins: impl Iterator<Item = PathBuf>) -> Vec<Shortcut> {
+    if !skhd_installed(bins) {
+        return Vec::new();
+    }
+    let paths = [xdg.join("skhd/skhdrc"), h.join(".config/skhd/skhdrc"), h.join(".skhdrc")];
     let Some(p) = first_existing(&paths) else { return vec![] };
     let Ok(text) = std::fs::read_to_string(&p) else { return vec![] };
     skhd_config(&text, &p)
@@ -1068,8 +1105,8 @@ fn skhd_special_bindings_require_a_manual_edit() {
     assert!(crate::remap::writer_for(&rows[2]).is_ok());
 }
 
-pub fn karabiner() -> Vec<Shortcut> {
-    let p = home().join(".config/karabiner/karabiner.json");
+fn karabiner(home: &Path) -> Vec<Shortcut> {
+    let p = home.join(".config/karabiner/karabiner.json");
     let Ok(text) = std::fs::read_to_string(&p) else { return vec![] };
     let Ok(j) = serde_json::from_str::<serde_json::Value>(&text) else { return vec![] };
     let mut out = Vec::new();
@@ -1098,7 +1135,7 @@ pub fn karabiner() -> Vec<Shortcut> {
             let Some(t) = m.get("from").and_then(from_trigger) else { continue };
             out.push(
                 Shortcut::new("Karabiner-Elements", desc, t, Scope::Global, Origin::KeyRemap)
-                    .bundle(Some("org.pqrs.Karabiner-Elements.Settings"))
+                    .bundle(Some(KARABINER))
                     .detail(p.display().to_string()),
             );
         }
@@ -1108,7 +1145,7 @@ pub fn karabiner() -> Vec<Shortcut> {
         let to = sm.pointer("/to/0/key_code").and_then(|x| x.as_str()).unwrap_or("?");
         out.push(
             Shortcut::new("Karabiner-Elements", &format!("Remap {from} → {to}"), physical(Trigger::combo(0, normalize_key(from))), Scope::Global, Origin::KeyRemap)
-                .bundle(Some("org.pqrs.Karabiner-Elements.Settings"))
+                .bundle(Some(KARABINER))
                 .detail(p.display().to_string()),
         );
     }
@@ -1128,8 +1165,8 @@ fn pretty_action(a: &str) -> String {
 }
 
 /// Wispr Flow stores shortcuts as key codes joined by "+" (55+59+9 = ⌘⌃V); codes from 4096 are mouse buttons.
-pub fn wispr_flow() -> Vec<Shortcut> {
-    let p = home().join("Library/Application Support/Wispr Flow/config.json");
+fn wispr_flow(home: &Path) -> Vec<Shortcut> {
+    let p = home.join("Library/Application Support/Wispr Flow/config.json");
     let Ok(text) = std::fs::read_to_string(&p) else { return vec![] };
     let Ok(j) = serde_json::from_str::<serde_json::Value>(&text) else { return vec![] };
     let Some(map) = j.pointer("/prefs/user/shortcuts").and_then(|x| x.as_object()) else { return vec![] };
@@ -1161,7 +1198,7 @@ pub fn wispr_flow() -> Vec<Shortcut> {
         }
         out.push(
             Shortcut::new("Wispr Flow", &pretty_action(action), trigger, Scope::Global, Origin::AppSettings)
-                .bundle(Some("com.electron.wispr-flow"))
+                .bundle(Some(WISPR_FLOW))
                 .detail(format!("config.json › prefs.user.shortcuts \"{codes}\""))
                 .estimated(mouse),
         );
@@ -1494,26 +1531,26 @@ pub fn builtin_app_hotkeys(apps: &[AppInfo]) -> Vec<Shortcut> {
 }
 
 /// VS Code-style editors keep user key bindings in keybindings.json.
-pub fn editor_keybindings(apps: &[AppInfo]) -> Vec<Shortcut> {
+fn editor_keybindings(apps: &[AppInfo], home: &Path) -> Vec<Shortcut> {
     let mut out = Vec::new();
-    for (folder, app, bundle) in [
-        ("Cursor", "Cursor", "com.todesktop.230313mzl4w4u92"),
-        ("Code", "Visual Studio Code", "com.microsoft.VSCode"),
-        ("Windsurf", "Windsurf", "com.exafunction.windsurf"),
+    for (folder, bundle) in [
+        ("Cursor", "com.todesktop.230313mzl4w4u92"),
+        ("Code", "com.microsoft.VSCode"),
+        ("Windsurf", "com.exafunction.windsurf"),
     ] {
-        let p = home().join(format!("Library/Application Support/{folder}/User/keybindings.json"));
+        let Some(app) = apps.iter().find(|a| a.bundle.as_deref() == Some(bundle)) else { continue };
+        let p = home.join(format!("Library/Application Support/{folder}/User/keybindings.json"));
         let Ok(text) = std::fs::read_to_string(&p) else { continue };
         let clean: String = text.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
         let clean = clean.replace(",\n]", "\n]").replace(",\n}", "\n}");
         let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(&clean) else { continue };
-        let name = apps.iter().find(|a| a.name == app).map(|a| a.name.clone()).unwrap_or(app.into());
         for b in arr {
             let (Some(k), Some(cmd)) = (b.get("key").and_then(|x| x.as_str()), b.get("command").and_then(|x| x.as_str())) else { continue };
             if cmd.starts_with('-') || k.contains(' ') {
                 continue;
             }
             let Some(t) = parse_plus_binding(k) else { continue };
-            out.push(Shortcut::new(&name, cmd, t, Scope::App, Origin::ConfigFile).bundle(Some(bundle)).detail(p.display().to_string()));
+            out.push(Shortcut::new(&app.name, cmd, t, Scope::App, Origin::ConfigFile).bundle(Some(bundle)).detail(p.display().to_string()));
         }
     }
     out
@@ -1983,6 +2020,78 @@ mod menu_cache_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_configs_only_contribute_shortcuts_for_their_installed_owner() {
+        let home = tempfile::tempdir().unwrap();
+        let bindings = r#"[{"key":"cmd+f","command":"find"}]"#;
+        let fixtures = [
+            (crate::remap::AEROSPACE, ".config/aerospace/aerospace.toml", "[mode.main.binding]\nalt-left = 'focus left'"),
+            (crate::remap::OMNIWM, ".config/omniwm/settings.toml", "[[hotkeys]]\nid = 'focusLeft'\nbinding = 'Option+Left Arrow'"),
+            (KARABINER, ".config/karabiner/karabiner.json", r#"{"profiles":[{"selected":true,"simple_modifications":[{"from":{"key_code":"a"},"to":[{"key_code":"b"}]}]}]}"#),
+            (WISPR_FLOW, "Library/Application Support/Wispr Flow/config.json", r#"{"prefs":{"user":{"shortcuts":{"55+59":"ptt"}}}}"#),
+            ("com.todesktop.230313mzl4w4u92", "Library/Application Support/Cursor/User/keybindings.json", bindings),
+            ("com.microsoft.VSCode", "Library/Application Support/Code/User/keybindings.json", bindings),
+            ("com.exafunction.windsurf", "Library/Application Support/Windsurf/User/keybindings.json", bindings),
+        ];
+        for (_, file, contents) in fixtures {
+            let path = home.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        // A similarly named helper is not the owner.
+        let helper = AppInfo { name: "AeroSpace Helper".into(), bundle: Some("example.helper".into()), ..Default::default() };
+        assert!(tool_config_shortcuts(&[helper], home.path()).is_empty());
+        for (owner, _, _) in fixtures {
+            let app = AppInfo { name: "Renamed app".into(), bundle: Some(owner.into()), ..Default::default() };
+            let rows = tool_config_shortcuts(&[app], home.path());
+            assert_eq!(rows.len(), 1, "{owner}");
+            assert_eq!(rows[0].owner(), owner);
+        }
+    }
+
+    #[test]
+    fn skhd_config_requires_an_executable_even_with_a_leftover_link() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        std::fs::write(dir.join(".skhdrc"), "alt - h : focus_left").unwrap();
+        let scan = || skhd_at(dir, &dir.join(".config"), std::iter::once(dir.to_owned()));
+        symlink(dir.join("daemon"), dir.join("skhd")).unwrap();
+        assert!(scan().is_empty());
+        std::fs::write(dir.join("daemon"), "").unwrap();
+        std::fs::set_permissions(dir.join("daemon"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(scan().is_empty());
+        std::fs::set_permissions(dir.join("daemon"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(scan()[0].action, "focus_left");
+    }
+
+    #[test]
+    fn preferences_and_containers_need_an_owner_but_global_menu_overrides_do_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let domain = "org.example.KeyclashFixture";
+        let app = AppInfo { name: "Fixture".into(), bundle: Some(domain.into()), ..Default::default() };
+        let filename = format!("{domain}.plist");
+        let container = root.join(domain).join("Data/Library/Preferences");
+        std::fs::create_dir_all(&container).unwrap();
+        let prefs = plist::Value::Dictionary(dict(vec![
+            ("hotkeyKeyCode", 5.into()), ("hotkeyModifiers", 768.into()),
+        ]));
+        prefs.to_file_xml(root.join(&filename)).unwrap();
+        prefs.to_file_xml(container.join(&filename)).unwrap();
+        let global = plist::Value::Dictionary(dict(vec![("NSUserKeyEquivalents",
+            plist::Value::Dictionary(dict(vec![("Print", "@p".into())])))]));
+        global.to_file_xml(root.join(".GlobalPreferences.plist")).unwrap();
+
+        let flat = |apps: &[AppInfo]| settings_shortcuts_at(apps, root).0;
+        let sandbox = |apps: &[AppInfo]| container_settings_at(apps, &HashSet::new(), root).0;
+        assert_eq!(flat(&[]).iter().map(Shortcut::owner).collect::<Vec<_>>(), ["*"]);
+        assert!(sandbox(&[]).is_empty());
+        for rows in [flat(std::slice::from_ref(&app)), sandbox(&[app])] {
+            assert!(rows.iter().any(|row| row.owner() == domain && row.scope == Scope::Global));
+        }
+    }
 
     #[test]
     fn services_reader_reports_enabled_shortcuts_and_their_providers() {

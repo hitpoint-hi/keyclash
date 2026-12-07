@@ -44,15 +44,10 @@ pub fn quick_scan() -> ScanResult {
             (s, n)
         });
         let h_set = sc.spawn(|| settings_shortcuts(apps_ref));
-        let h_launchers = sc.spawn(|| crate::launchers::read(&home()));
+        let h_launchers = sc.spawn(|| crate::launchers::read(&home(), apps_ref));
         let h_cfg = sc.spawn(|| {
-            let mut cfg = Vec::new();
-            cfg.extend(aerospace());
-            cfg.extend(omniwm());
-            cfg.extend(skhd(&[]));
-            cfg.extend(karabiner());
-            cfg.extend(wispr_flow());
-            cfg.extend(editor_keybindings(apps_ref));
+            let mut cfg = tool_config_shortcuts(apps_ref, &home());
+            cfg.extend(skhd());
             cfg.extend(builtin_app_hotkeys(apps_ref));
             cfg
         });
@@ -71,14 +66,6 @@ pub fn quick_scan() -> ScanResult {
     r.shortcuts.extend(rect);
     if rn > 0 {
         r.notes.push(SourceNote { name: "Rectangle built-in defaults".into(), count: rn, status: "not stored in settings; taken from Rectangle's defaults (guess)".into(), ok: true });
-    }
-    let mut cfg = cfg;
-    for s in cfg.iter_mut() {
-        // Use the installed app's own name and id when we can match it.
-        if let Some(a) = apps.iter().find(|a| a.name.eq_ignore_ascii_case(&s.app) || a.name.starts_with(&s.app)) {
-            s.bundle = a.bundle.clone();
-            s.app = a.name.clone();
-        }
     }
     let nc = cfg.len();
     r.shortcuts.extend(cfg);

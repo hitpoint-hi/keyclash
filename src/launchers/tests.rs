@@ -38,14 +38,35 @@ fn create_store(home: &Path, wal: bool) -> Connection {
     db
 }
 
+fn installed_launchers() -> [AppInfo; 3] {
+    [KM, BTT, RAYCAST].map(|id| AppInfo { bundle: Some(id.into()), ..Default::default() })
+}
+
 fn one_source(home: &Path) -> (Vec<Shortcut>, SourceNote) {
-    let mut sources = read(home);
+    let mut sources = read(home, &installed_launchers());
     assert_eq!(sources.len(), 1);
     sources.pop().unwrap()
 }
 
 fn named<'a>(rows: &'a [Shortcut], name: &str) -> &'a Shortcut {
     rows.iter().find(|s| s.action == name).unwrap()
+}
+
+#[test]
+fn orphaned_launcher_settings_do_not_report_hotkeys_or_source_notes() {
+    let home = tempfile::tempdir().unwrap();
+    put(home.path(), KM_FILE, KM_PLIST);
+    put(home.path(), RAYCAST_FILE, RAYCAST_PLIST);
+    put(home.path(), &format!("{BTT_DIR}/work.bttpreset"), BTT_EXPORT);
+    assert!(read(home.path(), &[]).is_empty());
+    for app in installed_launchers() {
+        let owner = app.bundle.clone().unwrap();
+        let sources = read(home.path(), &[app]);
+        assert_eq!(sources.len(), 1, "{owner}");
+        let (rows, note) = &sources[0];
+        assert!(note.ok && !rows.is_empty());
+        assert!(rows.iter().all(|row| row.owner() == owner));
+    }
 }
 
 #[test]
@@ -188,16 +209,16 @@ fn btt_reports_an_inaccessible_configuration_directory() {
 #[test]
 fn missing_unreadable_and_malformed_sources_fail_soft() {
     let home = tempfile::tempdir().unwrap();
-    assert!(read(home.path()).is_empty());
+    assert!(read(home.path(), &installed_launchers()).is_empty());
     put(home.path(), KM_FILE, b"not a plist");
     put(home.path(), &format!("{BTT_DIR}/{STORE}"), b"not SQLite");
     put(home.path(), "Library/Application Support/com.raycast.macos/main.db", b"opaque");
-    let sources = read(home.path());
+    let sources = read(home.path(), &installed_launchers());
     assert_eq!(sources.len(), 3);
     assert!(sources.iter().all(|(rows, note)| rows.is_empty() && !note.ok));
     for malformed in ["", "NoSuchModifier-49", "Command--49", "Option-999", "Command-Command-49"] {
         put(home.path(), RAYCAST_FILE, format!("<plist version=\"1.0\"><dict><key>raycastGlobalHotkey</key><string>{malformed}</string></dict></plist>").as_bytes());
-        let (_, note) = read(home.path()).pop().unwrap();
+        let (_, note) = read(home.path(), &installed_launchers()).pop().unwrap();
         assert!(!note.ok, "{malformed}");
         assert_eq!(note.count, 0);
     }
@@ -209,7 +230,7 @@ fn launcher_rows_conflict_only_where_foreground_rules_overlap() {
     put(home.path(), KM_FILE, KM_PLIST);
     put(home.path(), RAYCAST_FILE, RAYCAST_PLIST);
     drop(create_store(home.path(), false));
-    let shortcuts: Vec<_> = read(home.path()).into_iter().flat_map(|(rows, _)| rows).collect();
+    let shortcuts: Vec<_> = read(home.path(), &installed_launchers()).into_iter().flat_map(|(rows, _)| rows).collect();
     let all = conflicts::find(&shortcuts);
     let space: Vec<_> = all.iter().filter(|c| c.trigger == Trigger::combo(OPT, "Space") && c.kind == Kind::Clash).collect();
     assert_eq!(space.len(), 1);

@@ -2,6 +2,7 @@ use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::os::unix::fs::symlink;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct Fixture(PathBuf);
@@ -17,6 +18,7 @@ impl Fixture {
         );
         fs::create_dir_all(fixture.0.join("config/skhd")).unwrap();
         fs::create_dir_all(fixture.0.join("data")).unwrap();
+        symlink("/usr/bin/true", fixture.0.join("skhd")).unwrap();
         fixture.set_peek_key("command");
         fs::write(
             fixture.0.join("config/skhd/skhdrc"),
@@ -36,7 +38,10 @@ impl Fixture {
 
     fn json_report(&self, custom_only: bool) -> Value {
         let mut cli = Command::new(env!("CARGO_BIN_EXE_keyclash"));
-        cli.env("KEYCLASH_DATA_DIR", self.0.join("data"))
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::iter::once(self.0.clone()).chain(std::env::split_paths(&path));
+        cli.env("PATH", std::env::join_paths(path).unwrap())
+            .env("KEYCLASH_DATA_DIR", self.0.join("data"))
             .env("XDG_CONFIG_HOME", self.0.join("config"))
             .args(["--report", "--json"]);
         if custom_only {
