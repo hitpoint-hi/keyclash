@@ -2501,7 +2501,11 @@ impl AtlasApp {
         egui::Panel::top("header")
             .frame(egui::Frame::new().fill(t.surface).inner_margin(egui::Margin { left: 20, right: 20, top: 0, bottom: 0 }))
             .show(ui, |ui| self.header(ui));
-        self.update_notice(ui);
+        if let Some(release) = self.updates.banner(&crate::settings::get())
+            && update_notice(ui, release, self.updates.install_method)
+        {
+            crate::settings::update(|s| s.dismissed_update = Some(release.version.to_string()));
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(t.bg).inner_margin(egui::Margin::symmetric(20, 14)))
             .show(ui, |ui| {
@@ -2543,31 +2547,24 @@ impl AtlasApp {
     }
 }
 
-impl AtlasApp {
-    fn update_notice(&self, ui: &mut egui::Ui) {
-        let Some(version) = self.updates.available else { return };
-        let s = crate::settings::get();
-        let label = version.to_string();
-        if !s.automatic_update_checks || s.dismissed_update.as_deref() == Some(label.as_str()) {
-            return;
-        }
-        let t = th();
-        egui::Panel::top("update_notice")
-            .frame(egui::Frame::new().fill(t.raised).inner_margin(egui::Margin::symmetric(20, 7)))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let notice = ui.label(medium(format!("Keyclash {version} is available")).color(t.text));
-                    ui.ctx().accesskit_node_builder(notice.id, |node| {
-                        node.set_live(egui::accesskit::Live::Polite);
-                    });
-                    ui.hyperlink_to("View release", version.release_url());
-                    if ui.small_button("Dismiss").clicked() {
-                        crate::settings::update(|s| s.dismissed_update = Some(label));
-                    }
-                });
-            });
-    }
+fn update_notice(ui: &mut egui::Ui, release: &crate::updates::Manifest, method: crate::updates::InstallMethod) -> bool {
+    let t = th();
+    egui::Panel::top("update_notice")
+        .frame(egui::Frame::new().fill(t.raised).inner_margin(egui::Margin::symmetric(20, 7)))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let notice = ui.label(medium(format!("Keyclash v{} is available", release.version)).color(t.text));
+                ui.ctx().accesskit_node_builder(notice.id, |node| node.set_live(egui::accesskit::Live::Polite));
+                if let Some(highlight) = release.short_highlight() {
+                    ui.label(RichText::new(highlight).color(t.text2));
+                }
+                crate::welcome::release_actions(ui, release, method);
+                ui.small_button("Skip this version").clicked()
+            }).inner
+        }).inner
+}
 
+impl AtlasApp {
     fn open_settings(&mut self, ctx: &egui::Context) {
         self.settings_open = true;
         ctx.send_viewport_cmd_to(settings_viewport(), egui::ViewportCommand::Focus);
@@ -2597,7 +2594,7 @@ impl AtlasApp {
                 .show(ui, |ui| change = crate::welcome::settings_content(ui, self.screenshot.is_none(), &self.updates));
         });
         match change {
-            crate::welcome::Change::CheckForUpdates => self.updates.start(ctx, settings_viewport()),
+            crate::welcome::Change::CheckForUpdates => self.updates.check(crate::updates::Check::Manual, ctx, settings_viewport()),
             crate::welcome::Change::ScanAgain if !self.scanning => self.start_scan(ctx),
             crate::welcome::Change::ShowWelcome => {
                 self.welcome_count = crate::settings::get().count_keys;
@@ -2675,15 +2672,11 @@ impl eframe::App for AtlasApp {
         self.poll_learn();
         self.poll_hotkey(ctx);
         self.updates.receive();
-        if self.screenshot.is_none() && !self.show_welcome
-            && crate::settings::get().automatic_update_checks
-            && let Some(wait) = self.updates.time_until_check()
-        {
-            if wait.is_zero() {
-                self.updates.start(ctx, settings_viewport());
+        if self.screenshot.is_none() && !self.show_welcome {
+            if ctx.cumulative_frame_nr() > 0 {
+                self.updates.check(crate::updates::Check::Automatic, ctx, settings_viewport());
             } else {
-                // Recheck the wall clock periodically because Mac sleep can pause the repaint timer.
-                ctx.request_repaint_after(wait.min(std::time::Duration::from_secs(15 * 60)));
+                ctx.request_repaint();
             }
         }
         let Some(path) = self.screenshot.clone() else { return };
@@ -2766,6 +2759,50 @@ fn save_png(img: &egui::ColorImage, path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_banner_exposes_the_release_and_responds_to_accessible_actions() {
+        use crate::updates::{InstallMethod, parse_manifest};
+        use egui::accesskit::{Action, ActionRequest, Live, Role, TreeId};
+
+        let release = parse_manifest(br#"{
+            "version":"0.1.6","dmg_url":"https://keyclash.app/Keyclash.dmg",
+            "release_notes_url":"https://keyclash.app/notes","highlights":["New shortcuts"]
+        }"#).unwrap();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let frame = |method, time, target: Option<egui::accesskit::NodeId>| {
+            let events = target.into_iter().map(|id| egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Click, target_tree: TreeId::ROOT, target_node: id, data: None,
+            })).collect();
+            let mut skip = false;
+            let mut output = ctx.run_ui(egui::RawInput { events, time: Some(time), ..Default::default() }, |ui| {
+                skip = update_notice(ui, &release, method);
+            });
+            output.textures_delta.clear();
+            assert!(!output.shapes.is_empty());
+            (output.platform_output, skip)
+        };
+
+        let (output, _) = frame(InstallMethod::Direct, 0.0, None);
+        let nodes = output.accesskit_update.unwrap().nodes;
+        let has_text = |node: &egui::accesskit::Node, text| node.label() == Some(text) || node.value() == Some(text);
+        assert!(nodes.iter().any(|(_, n)| has_text(n, "Keyclash v0.1.6 is available") && n.live() == Some(Live::Polite)));
+        assert!(nodes.iter().any(|(_, n)| has_text(n, "New shortcuts")));
+        for name in ["Download v0.1.6 DMG", "Release notes"] {
+            assert!(nodes.iter().any(|(_, n)| n.role() == Role::Link && has_text(n, name)));
+        }
+        let (skip, _) = nodes.iter().find(|(_, n)| n.label() == Some("Skip this version")).unwrap();
+        assert!(frame(InstallMethod::Direct, 0.1, Some(*skip)).1);
+
+        let nodes = frame(InstallMethod::Homebrew, 1.0, None).0.accesskit_update.unwrap().nodes;
+        let (copy, _) = nodes.iter().find(|(_, n)| n.label() == Some("Copy brew upgrade --cask keyclash")).unwrap();
+        let copied = frame(InstallMethod::Homebrew, 1.1, Some(*copy)).0;
+        assert!(copied.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == "brew upgrade --cask keyclash")));
+        assert!(copied.accesskit_update.unwrap().nodes.iter().any(|(_, n)| has_text(n, "Copied") && n.live() == Some(Live::Polite)));
+        let expired = frame(InstallMethod::Homebrew, 3.2, None).0;
+        assert!(!expired.accesskit_update.unwrap().nodes.iter().any(|(_, n)| has_text(n, "Copied")));
+    }
 
     fn sc(app: &str, action: &str, t: Trigger, scope: Scope) -> Shortcut {
         Shortcut::new(app, action, t, scope, Origin::LiveMenu).bundle(Some(&format!("test.{}", app.to_lowercase())))

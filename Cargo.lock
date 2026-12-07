@@ -1721,6 +1721,7 @@ dependencies = [
  "serde_json_lenient",
  "tempfile",
  "toml",
+ "url",
 ]
 
 [[package]]

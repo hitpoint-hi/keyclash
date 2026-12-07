@@ -51,6 +51,8 @@ else
   codesign --verify --deep --strict dist/Keyclash.app
 fi
 
-(cd dist && ditto -c -k --keepParent Keyclash.app "Keyclash-$version.zip" && cp "Keyclash-$version.zip" Keyclash.zip)
+archive="Keyclash-$version.zip"
+(cd dist && ditto -c -k --keepParent Keyclash.app "$archive" && cp "$archive" Keyclash.zip)
+python3 scripts/write-version-manifest.py "$version" "dist/$archive" site/version.json
 echo "Made dist/Keyclash-$version.zip and dist/Keyclash.zip; upload both to the release (the site links to Keyclash.zip)"
 echo "Built ($(lipo -archs dist/Keyclash.app/Contents/MacOS/keyclash))"
