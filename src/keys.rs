@@ -157,11 +157,16 @@ pub fn clean_trigger_us(mods: u8, key: String) -> Trigger {
 /// The layout in use decides which characters need Shift. Use it for keys named by character.
 /// Also removes the function-key flag that arrows and F-keys carry anyway.
 pub fn clean_trigger(mods: u8, key: String) -> Trigger {
+    let mods = if is_function_key(&key) { mods & !FN } else { mods };
+    character_trigger(mods, key)
+}
+
+/// Normalize shifted characters while retaining modifiers the person explicitly named.
+fn character_trigger(mods: u8, key: String) -> Trigger {
     let (mods, key) = match shifted_base(&key) {
         Some(base) => (mods | SHIFT, base),
         None => (mods, key),
     };
-    let mods = if is_function_key(&key) { mods & !FN } else { mods };
     Trigger::Combo { mods, key }
 }
 
@@ -345,6 +350,13 @@ pub fn modifier_word(w: &str) -> Option<u8> {
 /// Modifier symbols in macOS menu order: ⌃ ⌥ ⇧ ⌘, then 🌐 for fn.
 pub const FN_SYMBOL: &str = "🌐";
 
+pub fn modifier_symbol(c: char) -> Option<u8> {
+    match c {
+        '⌃' => Some(CTRL), '⌥' => Some(OPT), '⇧' => Some(SHIFT), '⌘' => Some(CMD), '🌐' => Some(FN),
+        _ => None,
+    }
+}
+
 pub fn mod_symbols(m: u8) -> Vec<&'static str> {
     let mut v = Vec::new();
     if m & CTRL != 0 { v.push("⌃"); }
@@ -366,24 +378,15 @@ pub fn mod_words(m: u8) -> &'static str {
     }
 }
 
+const KEY_SYMBOLS: &[(char, &str)] = &[
+    ('←', "Left"), ('→', "Right"), ('↑', "Up"), ('↓', "Down"), ('↩', "Return"), ('⌤', "Enter"),
+    ('⇥', "Tab"), ('⌫', "Delete"), ('⌦', "Forward Delete"), ('⎋', "Escape"), ('⇞', "Page Up"),
+    ('⇟', "Page Down"), ('↖', "Home"), ('↘', "End"),
+];
+
 pub fn key_symbol(key: &str) -> String {
-    match key {
-        "Left" => "←".into(),
-        "Right" => "→".into(),
-        "Up" => "↑".into(),
-        "Down" => "↓".into(),
-        "Return" => "↩".into(),
-        "Enter" => "⌤".into(),
-        "Tab" => "⇥".into(),
-        "Delete" => "⌫".into(),
-        "Forward Delete" => "⌦".into(),
-        "Escape" => "⎋".into(),
-        "Page Up" => "⇞".into(),
-        "Page Down" => "⇟".into(),
-        "Home" => "↖".into(),
-        "End" => "↘".into(),
-        _ => key.to_string(),
-    }
+    KEY_SYMBOLS.iter().find(|(_, name)| *name == key)
+        .map_or_else(|| key.to_string(), |(symbol, _)| symbol.to_string())
 }
 
 /// The text on a key cap. Page Up, Page Down, Home and End read as words: their macOS symbols
@@ -490,39 +493,13 @@ fn scan_typed(input: &str) -> Typed {
     // Symbols first.
     let mut rest = String::new();
     for c in s.chars() {
-        let sym = match c {
-            '⌘' => {
-                mods |= CMD;
-                None
-            }
-            '⇧' => {
-                mods |= SHIFT;
-                None
-            }
-            '⌥' => {
-                mods |= OPT;
-                None
-            }
-            '⌃' => {
-                mods |= CTRL;
-                None
-            }
-            '←' => Some("Left"),
-            '→' => Some("Right"),
-            '↑' => Some("Up"),
-            '↓' => Some("Down"),
-            '↩' => Some("Return"),
-            '⇥' => Some("Tab"),
-            '⌫' => Some("Delete"),
-            '⎋' => Some("Escape"),
-            _ => {
-                rest.push(c);
-                None
-            }
-        };
-        if let Some(k) = sym {
-            key = Some(k.into());
-            out.keys.push(k.into());
+        if let Some(bit) = modifier_symbol(c) {
+            mods |= bit;
+        } else if let Some(&(_, name)) = KEY_SYMBOLS.iter().find(|(symbol, _)| *symbol == c) {
+            key = Some(name.into());
+            out.keys.push(name.into());
+        } else {
+            rest.push(c);
         }
     }
     // "ctrl+alt+left" and "ctrl-alt-left" join words; a "+" or "-" that stands by itself or ends a word is the key.
@@ -561,7 +538,7 @@ fn scan_typed(input: &str) -> Typed {
     }
     out.modifiers_only = key.is_none() && mods != 0 && !hold && taps == 0;
     out.trigger = if let Some(k) = key {
-        Some(clean_trigger(mods, k))
+        Some(character_trigger(mods, k))
     } else if mods == 0 {
         None
     } else if hold {
@@ -705,6 +682,18 @@ mod tests {
         ] {
             assert_eq!(check_typed(&typed_text(&t)), Ok(t.clone()), "{}", typed_text(&t));
         }
+    }
+
+    #[test]
+    fn displayed_key_symbols_round_trip_with_explicit_globe() {
+        for key in ["Forward Delete", "Page Up", "Page Down", "Home", "End", "Enter", "Up", "F1", "Q"] {
+            for mods in [0, CMD, FN, FN | CTRL] {
+                let t = Trigger::combo(mods, key);
+                assert_eq!(check_lookup(&trigger_text(&t)), Ok(LookupQuery::Shortcut(t)));
+            }
+        }
+        assert_eq!(check_typed("🌐↑"), Ok(Trigger::combo(FN, "Up")));
+        assert_eq!(check_typed("🌐F1"), Ok(Trigger::combo(FN, "F1")));
     }
 
     #[test]

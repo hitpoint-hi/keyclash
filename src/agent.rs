@@ -4,7 +4,7 @@
 //! `apply_change` writes it (with a backup) and `undo_last` puts the last change back.
 
 use crate::conflicts::{self, Conflict, Kind};
-use crate::fix::{fix_for, free_keys_near, used_triggers};
+use crate::fix::{available_for_suggestion, fix_for, free_keys_near, used_triggers};
 use crate::keys::{LookupQuery, check_lookup, check_typed, mod_symbols, modifier_text, modifier_word, trigger_text, typed_text};
 use crate::model::*;
 use crate::remap;
@@ -49,7 +49,7 @@ fn keys_json(t: &Trigger) -> Value {
     json!({ "keys": trigger_text(t), "typed": typed_text(t) })
 }
 
-pub fn shortcut_json(s: &Shortcut, presses: Option<u32>) -> Value {
+fn shortcut_json(s: &Shortcut, presses: Option<u32>, menus: &remap::MenuAccess<'_>) -> Value {
     let mut v = json!({
         "id": shortcut_id(s),
         "keys": trigger_text(&s.trigger),
@@ -76,7 +76,7 @@ pub fn shortcut_json(s: &Shortcut, presses: Option<u32>) -> Value {
     if s.retained_menu {
         o.insert("retained_menu".into(), json!(true));
     }
-    match remap::writer_for(s) {
+    match remap::writer_for(s, menus) {
         Ok(w) => {
             o.insert("keyclash_can_change".into(), json!(w.label()));
         }
@@ -95,7 +95,7 @@ fn not_running(r: &ScanResult) -> HashSet<String> {
     r.apps.iter().filter(|a| !a.running).filter_map(|a| a.bundle.clone()).collect()
 }
 
-fn conflict_json(c: &Conflict, list: &[Shortcut], used: &HashSet<Trigger>, nr: &HashSet<String>) -> Value {
+fn conflict_json(c: &Conflict, list: &[Shortcut], used: &HashSet<Trigger>, nr: &HashSet<String>, menus: &remap::MenuAccess<'_>) -> Value {
     let mut members: Vec<&Shortcut> = c.members.iter().map(|&i| &list[i]).collect();
     members.sort_by_key(|s| (s.scope != Scope::Global, s.app.to_lowercase()));
     let free: Vec<Value> = if matches!(c.kind, Kind::Clash | Kind::Blocks) { free_keys_near(&c.trigger, used, 5).iter().map(keys_json).collect() } else { vec![] };
@@ -105,7 +105,7 @@ fn conflict_json(c: &Conflict, list: &[Shortcut], used: &HashSet<Trigger>, nr: &
         "typed": typed_text(&c.trigger),
         "meaning": c.kind.explain(),
         "active_now": c.is_active(list, &|s| conflicts::idle_tool(s, nr)),
-        "members": members.iter().map(|s| shortcut_json(s, None)).collect::<Vec<_>>(),
+        "members": members.iter().map(|s| shortcut_json(s, None, menus)).collect::<Vec<_>>(),
         "free_nearby": free,
     })
 }
@@ -150,6 +150,7 @@ fn summary_for_rows(
 
 /// The inventory and conflicts for `--report --json`.
 pub fn report_json(r: &ScanResult, deep: bool, custom_only: bool) -> Value {
+    let menus = remap::MenuAccess::new(&r.apps);
     let rows = crate::report::shortcut_rows(&r.shortcuts, custom_only);
     let c = conflicts::find(&rows);
     let (name, id) = crate::layout::report_identity();
@@ -157,7 +158,7 @@ pub fn report_json(r: &ScanResult, deep: bool, custom_only: bool) -> Value {
     // Hidden defaults can still use a chord. Only offer keys free in the full scan.
     let used = used_triggers(&r.shortcuts);
     let nr = not_running(r);
-    let list: Vec<Value> = c.iter().filter(|x| x.kind != Kind::Shared).map(|x| conflict_json(x, &rows, &used, &nr)).collect();
+    let list: Vec<Value> = c.iter().filter(|x| x.kind != Kind::Shared).map(|x| conflict_json(x, &rows, &used, &nr, &menus)).collect();
     let o = v.as_object_mut().expect("object");
     o.insert("conflict_list".into(), json!(list));
     let mut modifiers = vec![CMD, CMD | SHIFT, CTRL | OPT, CTRL | OPT | CMD, CTRL | OPT | CMD | SHIFT];
@@ -170,7 +171,7 @@ pub fn report_json(r: &ScanResult, deep: bool, custom_only: bool) -> Value {
     })).collect::<Vec<_>>()));
     o.insert("schema_version".into(), json!(1));
     o.insert("limits".into(), json!("Free means no enabled shortcut outside special modes in this scan uses these keys. Unread sources and runtime behavior can differ. Config writes need the reported reload or restart before the app uses them."));
-    o.insert("all_shortcuts".into(), json!(rows.iter().map(|s| shortcut_json(s, None)).collect::<Vec<_>>()));
+    o.insert("all_shortcuts".into(), json!(rows.iter().map(|s| shortcut_json(s, None, &menus)).collect::<Vec<_>>()));
     if custom_only {
         o.insert("custom_only".into(), json!(true));
     }
@@ -182,13 +183,7 @@ pub fn parse_mods(text: &str) -> Result<u8, String> {
     let mut m = 0;
     let mut rest = String::new();
     for c in text.chars() {
-        let bit = match c {
-            '⌘' => CMD,
-            '⇧' => SHIFT,
-            '⌥' => OPT,
-            '⌃' => CTRL,
-            _ => 0,
-        };
+        let bit = crate::keys::modifier_symbol(c).unwrap_or(0);
         m |= bit;
         rest.push(if bit == 0 { c } else { ' ' });
     }
@@ -206,7 +201,7 @@ pub fn free_with(mods: u8, used: &HashSet<Trigger>, near: Option<&str>) -> Vec<T
     let from = Trigger::combo(mods, near.unwrap_or("G").to_uppercase());
     let mut out = free_keys_near(&from, used, 60);
     let key = near.unwrap_or("G").to_uppercase();
-    if mods & !SHIFT != 0 && "`1234567890-=QWERTYUIOP[]\\ASDFGHJKL;'ZXCVBNM,./".contains(&key) && key.chars().count() == 1 && !used.contains(&from) {
+    if mods & !SHIFT != 0 && "`1234567890-=QWERTYUIOP[]\\ASDFGHJKL;'ZXCVBNM,./".contains(&key) && key.chars().count() == 1 && available_for_suggestion(&from, used) {
         out.insert(0, from);
     }
     out
@@ -271,6 +266,7 @@ impl Session {
     pub fn call(&mut self, tool: &str, args: &Value) -> Result<Value, String> {
         validate_args(tool, args)?;
         let list = &self.scan.shortcuts;
+        let menus = remap::MenuAccess::new(&self.scan.apps);
         match tool {
             "summary" => Ok(summary_json(&self.scan, self.deep)),
             "conflicts" => {
@@ -284,7 +280,7 @@ impl Session {
                     .filter(|c| shared || c.kind != Kind::Shared)
                     .filter(|c| !active_only || c.is_active(list, &|s| conflicts::idle_tool(s, &nr)))
                     .collect();
-                let shown: Vec<Value> = all.iter().take(limit).map(|c| conflict_json(c, list, &used, &nr)).collect();
+                let shown: Vec<Value> = all.iter().take(limit).map(|c| conflict_json(c, list, &used, &nr, &menus)).collect();
                 Ok(json!({ "total": all.len(), "shown": shown.len(), "conflicts": shown }))
             }
             "list_shortcuts" => {
@@ -304,13 +300,13 @@ impl Session {
                             && scope.is_none_or(|w| works(s) == w)
                     })
                     .collect();
-                let rows: Vec<Value> = hits.iter().skip(offset).take(limit).map(|&i| shortcut_json(&list[i], presses.as_ref().map(|p| p[i]))).collect();
+                let rows: Vec<Value> = hits.iter().skip(offset).take(limit).map(|&i| shortcut_json(&list[i], presses.as_ref().map(|p| p[i]), &menus)).collect();
                 Ok(json!({ "total": hits.len(), "offset": offset, "shortcuts": rows }))
             }
             "lookup" => {
                 let query = check_lookup(need_str(args, "keys")?)?;
                 let used = used_triggers(list);
-                let users: Vec<Value> = list.iter().filter(|s| query.matches(&s.trigger)).map(|s| shortcut_json(s, None)).collect();
+                let users: Vec<Value> = list.iter().filter(|s| query.matches(&s.trigger)).map(|s| shortcut_json(s, None, &menus)).collect();
                 let also: Vec<Value> = match &query {
                     LookupQuery::Shortcut(Trigger::Combo { key, mods }) => {
                         let mut seen = HashSet::new();
@@ -353,11 +349,11 @@ impl Session {
                 let rep = crate::usage::attribute(list, &rows);
                 let mut idx: Vec<usize> = (0..list.len()).filter(|&i| rep.per_shortcut[i] > 0).collect();
                 idx.sort_by(|a, b| rep.per_shortcut[*b].cmp(&rep.per_shortcut[*a]));
-                let top: Vec<Value> = idx.iter().take(limit).map(|&i| shortcut_json(&list[i], Some(rep.per_shortcut[i]))).collect();
+                let top: Vec<Value> = idx.iter().take(limit).map(|&i| shortcut_json(&list[i], Some(rep.per_shortcut[i]), &menus)).collect();
                 let starred_unused: Vec<Value> = (0..list.len())
                     .filter(|&i| rep.per_shortcut[i] == 0 && crate::favorites::is_starred(&list[i]))
                     .take(limit)
-                    .map(|i| shortcut_json(&list[i], Some(0)))
+                    .map(|i| shortcut_json(&list[i], Some(0), &menus))
                     .collect();
                 let unknown: Vec<Value> = rep.unknown.iter().take(limit).map(|(t, b, n)| json!({ "keys": trigger_text(t), "app": b, "presses": n })).collect();
                 Ok(json!({
@@ -375,7 +371,7 @@ impl Session {
                 let new = check_typed(need_str(args, "new_keys")?)?;
                 let idx = list.iter().position(|s| shortcut_id(s) == id).ok_or_else(|| self.find(id).err().unwrap_or_default())?;
                 let s = &list[idx];
-                let plan = remap::propose(s, id, &new)?;
+                let plan = remap::propose(s, id, &new, &menus)?;
                 remap::save_plan(&plan)?;
                 let before = Self::conflicts_of(list, idx);
                 let mut sim = list.clone();
@@ -581,7 +577,7 @@ mod tests {
         vec![
             Shortcut::new("Rectangle", "Center Third", t.clone(), Scope::Global, Origin::BuiltInDefault).bundle(Some("com.knollsoft.Rectangle")),
             Shortcut::new("OmniWM", "Expand", t, Scope::Global, Origin::ConfigFile).bundle(Some(remap::OMNIWM)).detail("/Users/me/.config/omniwm/settings.toml · expand = \"Control+Option+F\""),
-            Shortcut::new("Mail", "Archive", Trigger::combo(CMD | CTRL, "A"), Scope::App, Origin::MenuFile).bundle(Some("com.apple.mail")),
+            Shortcut::new("Mail", "Archive", Trigger::combo(CMD | CTRL, "A"), Scope::App, Origin::MenuFile).bundle(Some("org.example.fixture.mail")),
         ]
     }
 
@@ -702,6 +698,7 @@ mod tests {
     fn modifier_text() {
         assert_eq!(parse_mods("ctrl opt").unwrap(), CTRL | OPT);
         assert_eq!(parse_mods("⌃⌥⌘").unwrap(), CTRL | OPT | CMD);
+        assert_eq!(parse_mods("🌐⌘").unwrap(), FN | CMD);
         assert_eq!(parse_mods("cmd+shift").unwrap(), CMD | SHIFT);
         assert!(parse_mods("").is_err());
         assert!(parse_mods("ctrl 🐈").is_err());
@@ -719,6 +716,7 @@ mod tests {
         assert!(report.get("custom_only").is_none());
         let free = free_with(CTRL | OPT, &HashSet::new(), Some("f"));
         assert!(free.contains(&Trigger::combo(CTRL | OPT, "F")));
+        assert!(!free_with(CTRL | CMD, &HashSet::new(), Some("Q")).contains(&Trigger::combo(CTRL | CMD, "Q")));
     }
 
     #[test]

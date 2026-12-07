@@ -31,7 +31,18 @@ mod use_tab;
 mod welcome;
 mod window;
 
+use std::io::{self, Write};
 use std::path::PathBuf;
+
+fn stdout_result(result: io::Result<()>) {
+    if let Err(error) = result {
+        if error.kind() == io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        eprintln!("Could not write CLI output: {error}");
+        std::process::exit(1);
+    }
+}
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
@@ -50,7 +61,7 @@ fn main() -> eframe::Result {
     if let Some(dir) = args.iter().position(|a| a == "--bundle").and_then(|i| args.get(i + 1)) {
         let app = PathBuf::from(dir).join(format!("{}.app", bundle::APP_NAME));
         match bundle::make_bundle(&app) {
-            Ok(()) => println!("Made {}", app.display()),
+            Ok(()) => stdout_result(writeln!(io::stdout(), "Made {}", app.display())),
             Err(e) => {
                 eprintln!("{e}");
                 std::process::exit(1);
@@ -62,7 +73,7 @@ fn main() -> eframe::Result {
     // `--install`: make ~/Applications/Keyclash.app from this program and open it.
     if args.iter().any(|a| a == "--install") {
         match bundle::install_and_open() {
-            Ok(p) => println!("Installed and opened {}", p.display()),
+            Ok(p) => stdout_result(writeln!(io::stdout(), "Installed and opened {}", p.display())),
             Err(e) => {
                 eprintln!("Install failed: {e}");
                 std::process::exit(1);
@@ -79,11 +90,11 @@ fn main() -> eframe::Result {
         };
         match found {
             Some(l) => {
-                println!("{} ({})", l.name, l.id);
+                stdout_result(writeln!(io::stdout(), "{} ({})", l.name, l.id));
                 for code in layout::CHARACTER_KEYS {
                     let us = keys::keycode_name(code).unwrap_or("?");
                     let now = l.keys.get(&code).map(String::as_str).unwrap_or("(none)");
-                    println!("{code:>3}  US {us:<3} -> {now}{}", if us == now { "" } else { "   *" });
+                    stdout_result(writeln!(io::stdout(), "{code:>3}  US {us:<3} -> {now}{}", if us == now { "" } else { "   *" }));
                 }
             }
             None => eprintln!("no such keyboard layout"),
@@ -118,7 +129,7 @@ fn main() -> eframe::Result {
             agent::Session::new(deep).call(name, &input)
         })();
         match result {
-            Ok(value) => println!("{}", serde_json::to_string_pretty(&value).expect("JSON value")),
+            Ok(value) => stdout_result(writeln!(io::stdout(), "{}", serde_json::to_string_pretty(&value).expect("JSON value"))),
             Err(message) => {
                 eprintln!("{}", serde_json::json!({ "error": message }));
                 std::process::exit(1);
@@ -131,9 +142,9 @@ fn main() -> eframe::Result {
     if args.iter().any(|a| a == "--report") {
         let result = agent::run_scan(deep);
         if args.iter().any(|a| a == "--json") {
-            println!("{}", serde_json::to_string_pretty(&agent::report_json(&result, deep, custom_only)).expect("JSON report"));
+            stdout_result(writeln!(io::stdout(), "{}", serde_json::to_string_pretty(&agent::report_json(&result, deep, custom_only)).expect("JSON report")));
         } else {
-            print!("{}", report::text(&result, args.iter().any(|a| a == "--dump"), custom_only));
+            stdout_result(write!(io::stdout(), "{}", report::text(&result, args.iter().any(|a| a == "--dump"), custom_only)));
         }
         return Ok(());
     }
@@ -143,7 +154,7 @@ fn main() -> eframe::Result {
         let r = agent::run_scan(deep);
         let md = report::markdown(&r.shortcuts, custom_only);
         match std::fs::write(path, md) {
-            Ok(()) => println!("Wrote {path}"),
+            Ok(()) => stdout_result(writeln!(io::stdout(), "Wrote {path}")),
             Err(e) => eprintln!("cannot write {path}: {e}"),
         }
         return Ok(());

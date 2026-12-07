@@ -124,6 +124,19 @@ pub fn used_triggers(list: &[Shortcut]) -> HashSet<Trigger> {
     list.iter().filter(|s| s.enabled && s.scope != Scope::Mode).map(|s| s.trigger.clone()).collect()
 }
 
+/// Session shortcuts and standard editing keys can be taken even on an empty scan.
+pub fn available_for_suggestion(t: &Trigger, used: &HashSet<Trigger>) -> bool {
+    let Trigger::Combo { mods, key } = t else { return false };
+    let reserved = match *mods {
+        m if m == (CTRL | CMD) => matches!(key.as_str(), "Q" | "Space" | "F"),
+        m if m == (SHIFT | CMD) => key == "Q",
+        m if m == (OPT | CMD) => matches!(key.as_str(), "Q" | "Escape"),
+        FN => matches!(key.as_str(), "H" | "A" | "C" | "N" | "M" | "F" | "Q" | "E"),
+        _ => false,
+    };
+    !reserved && crate::usage::standard_key(t).is_none() && !used.contains(t)
+}
+
 /// Up to `n` combinations with the same modifier keys that no app or tool uses, nearest keys first.
 pub fn free_keys_near(t: &Trigger, used: &HashSet<Trigger>, n: usize) -> Vec<Trigger> {
     let Trigger::Combo { mods, key } = t else { return Vec::new() };
@@ -140,7 +153,7 @@ pub fn free_keys_near(t: &Trigger, used: &HashSet<Trigger>, n: usize) -> Vec<Tri
         .filter_map(|k| {
             let (x, y) = position(&k)?;
             let cand = Trigger::Combo { mods: *mods, key: k };
-            (!used.contains(&cand)).then(|| ((x - from.0).powi(2) + (y - from.1).powi(2), cand))
+            available_for_suggestion(&cand, used).then(|| ((x - from.0).powi(2) + (y - from.1).powi(2), cand))
         })
         .collect();
     free.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -196,5 +209,25 @@ mod tests {
         assert_eq!(free[0], Trigger::combo(CTRL | OPT, "R"));
         // A plain key is never suggested.
         assert!(free_keys_near(&Trigger::combo(0, "F"), &used, 4).is_empty());
+    }
+
+    #[test]
+    fn free_keys_exclude_session_and_editing_chords_even_on_an_empty_scan() {
+        let used = HashSet::new();
+        for (mods, near, excluded) in [
+            (CTRL | CMD, "T", "QF"),
+            (CTRL, "Up", "AEKDFBNPHTYOWU"),
+            (FN, "Left", "HACNMFQE"),
+            (CMD | SHIFT, "T", "QZ"),
+            (CMD | OPT, "T", "Q"),
+        ] {
+            let free = free_keys_near(&Trigger::combo(mods, near), &used, usize::MAX);
+            assert!(free.contains(&Trigger::combo(mods, "1")));
+            for key in excluded.chars() {
+                assert!(!free.contains(&Trigger::combo(mods, key.to_string())), "{mods} {key}");
+            }
+        }
+        assert!(!available_for_suggestion(&Trigger::combo(OPT | CMD, "Escape"), &used));
+        assert!(!available_for_suggestion(&Trigger::combo(CTRL | CMD, "Space"), &used));
     }
 }

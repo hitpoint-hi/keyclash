@@ -12,7 +12,8 @@ use crate::keys::{trigger_text, typed_text};
 use crate::sources::{parse_user_key_equivalent, parse_dash_binding as parse_dash, parse_dash_position, parse_plus_binding as parse_plus};
 use crate::model::*;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::io::Write;
@@ -42,8 +43,42 @@ impl Writer {
     }
 }
 
+/// Inspect an installed app's signature at most once per report or tool call.
+pub struct MenuAccess<'a> {
+    apps: &'a [AppInfo],
+    containers: PathBuf,
+    signed_sandbox: RefCell<HashMap<String, bool>>,
+}
+
+impl<'a> MenuAccess<'a> {
+    pub fn new(apps: &'a [AppInfo]) -> Self {
+        Self { apps, containers: crate::sources::home().join("Library/Containers"), signed_sandbox: RefCell::default() }
+    }
+
+    fn sandboxed(&self, domain: &str) -> bool {
+        if self.containers.join(domain).exists() {
+            return true;
+        }
+        let mut checked = self.signed_sandbox.borrow_mut();
+        if let Some(&sandboxed) = checked.get(domain) {
+            return sandboxed;
+        }
+        // macOS may not have created a container for an app that has never run.
+        let sandboxed = self.apps.iter().filter(|a| a.bundle.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(domain)))
+            .any(|a| sandbox_entitlement(&a.path));
+        checked.insert(domain.to_string(), sandboxed);
+        sandboxed
+    }
+}
+
+fn sandbox_entitlement(path: &str) -> bool {
+    let Ok(output) = Command::new("/usr/bin/codesign").args(["--display", "--entitlements", "-", "--xml", path]).output() else { return false };
+    output.status.success() && plist::Value::from_reader(std::io::Cursor::new(output.stdout)).ok()
+        .and_then(|v| v.as_dictionary()?.get("com.apple.security.app-sandbox")?.as_boolean()) == Some(true)
+}
+
 /// The writer for a shortcut, or the reason that Keyclash cannot change it.
-pub fn writer_for(s: &Shortcut) -> Result<Writer, String> {
+pub fn writer_for(s: &Shortcut, menus: &MenuAccess<'_>) -> Result<Writer, String> {
     if s.retained_menu {
         return Err("Verify this menu binding in the app and scan again before changing it.".into());
     }
@@ -73,14 +108,21 @@ pub fn writer_for(s: &Shortcut) -> Result<Writer, String> {
             Ok(Writer::Skhd { path: file.into() })
         }
         (Origin::LiveMenu | Origin::RememberedMenu | Origin::MenuFile, b) if s.scope == Scope::App && b.contains('.') => {
-            Ok(Writer::MenuKeys { domain: b.to_string(), title: s.action.clone() })
+            menu_writer(s, b, menus)
         }
         (Origin::AppSettings, b) if s.detail.starts_with("Custom menu shortcut") && !b.is_empty() => {
-            let domain = if b == "*" { "NSGlobalDomain".to_string() } else { b.to_string() };
-            Ok(Writer::MenuKeys { domain, title: s.action.clone() })
+            menu_writer(s, if b == "*" { "NSGlobalDomain" } else { b }, menus)
         }
         _ => Err(format!("Keyclash cannot change this shortcut itself. {}", crate::fix::fix_for(s).how)),
     }
+}
+
+fn menu_writer(s: &Shortcut, domain: &str, menus: &MenuAccess<'_>) -> Result<Writer, String> {
+    if menus.sandboxed(domain) {
+        return Err("This app has sandboxed preferences. Change its App Shortcuts in System Settings, then scan again.".into());
+    }
+    menu_equivalent(&s.trigger)?;
+    Ok(Writer::MenuKeys { domain: domain.to_string(), title: s.action.clone() })
 }
 
 // ------------------------------------------------------------------ key spelling per tool
@@ -207,6 +249,9 @@ pub fn menu_equivalent(t: &Trigger) -> Result<String, String> {
         }
     }
     out.push_str(&ch);
+    if parse_user_key_equivalent(&out).as_ref() != Some(t) {
+        return Err("Keyclash cannot write these keys as an App Shortcut.".into());
+    }
     Ok(out)
 }
 
@@ -465,14 +510,14 @@ pub fn short_id(prefix: &str, text: &str) -> String {
 }
 
 /// Make a plan. Nothing is written.
-pub fn propose(s: &Shortcut, shortcut_id: &str, new: &Trigger) -> Result<Plan, String> {
+pub fn propose(s: &Shortcut, shortcut_id: &str, new: &Trigger, menus: &MenuAccess<'_>) -> Result<Plan, String> {
     if !s.enabled || s.estimated {
         return Err("This shortcut is disabled or estimated. Check the actual binding before changing it.".into());
     }
     if &s.trigger == new {
         return Err("The new keys are the same as the old keys.".into());
     }
-    let w = writer_for(s)?;
+    let w = writer_for(s, menus)?;
     let (change, after_apply) = match &w {
         Writer::Aerospace { path, mode, key } => {
             let before = read_text(path)?;
@@ -531,13 +576,7 @@ pub fn propose(s: &Shortcut, shortcut_id: &str, new: &Trigger) -> Result<Plan, S
             (Change::File { path: path.display().to_string(), before, after }, "Run `skhd --reload` (or restart skhd) so it uses the new keys.".to_string())
         }
         Writer::MenuKeys { domain, title } => {
-            if crate::sources::home().join("Library/Containers").join(domain).exists() {
-                return Err("This app has sandboxed preferences. Change its App Shortcuts in System Settings, then scan again.".into());
-            }
             let equiv = menu_equivalent(new)?;
-            if parse_user_key_equivalent(&equiv).as_ref() != Some(new) {
-                return Err("Keyclash cannot write these keys as an App Shortcut.".into());
-            }
             let before = read_menu_keys(domain)?;
             let after = changed_menu_keys(before.as_ref(), title, equiv)?;
             let app = if domain == "NSGlobalDomain" { "each app".to_string() } else { s.app.clone() };
@@ -924,18 +963,47 @@ mod tests {
 
     #[test]
     fn writers_by_source() {
+        let containers = tempfile::tempdir().unwrap();
+        let menus = MenuAccess { containers: containers.path().into(), ..MenuAccess::new(&[]) };
         let s = Shortcut::new("AeroSpace", "focus left", Trigger::combo(OPT, "H"), Scope::Global, Origin::ConfigFile)
             .bundle(Some(AEROSPACE))
             .detail("/Users/me/.aerospace.toml · [mode.main.binding] alt-h");
-        assert_eq!(writer_for(&s).unwrap(), Writer::Aerospace { path: "/Users/me/.aerospace.toml".into(), mode: "main".into(), key: "alt-h".into() });
+        assert_eq!(writer_for(&s, &menus).unwrap(), Writer::Aerospace { path: "/Users/me/.aerospace.toml".into(), mode: "main".into(), key: "alt-h".into() });
         let s = Shortcut::new("OmniWM", "Focus Left", Trigger::combo(OPT, "H"), Scope::Global, Origin::ConfigFile)
             .bundle(Some(OMNIWM))
             .detail("/Users/me/.config/omniwm/settings.toml · focusLeft = \"Option+H\"");
-        assert_eq!(writer_for(&s).unwrap(), Writer::Omniwm { path: "/Users/me/.config/omniwm/settings.toml".into(), id: "focusLeft".into() });
+        assert_eq!(writer_for(&s, &menus).unwrap(), Writer::Omniwm { path: "/Users/me/.config/omniwm/settings.toml".into(), id: "focusLeft".into() });
         let s = Shortcut::new("Mail", "Archive", Trigger::combo(CMD | CTRL, "A"), Scope::App, Origin::MenuFile).bundle(Some("com.apple.mail"));
-        assert_eq!(writer_for(&s).unwrap(), Writer::MenuKeys { domain: "com.apple.mail".into(), title: "Archive".into() });
+        assert_eq!(writer_for(&s, &menus).unwrap(), Writer::MenuKeys { domain: "com.apple.mail".into(), title: "Archive".into() });
+        std::fs::create_dir(containers.path().join("com.apple.mail")).unwrap();
+        assert!(writer_for(&s, &menus).unwrap_err().contains("sandboxed"));
         let s = Shortcut::new("macOS", "Mission Control", Trigger::combo(CTRL, "Up"), Scope::Global, Origin::SystemSettings).bundle(Some(crate::sources::MACOS));
-        assert!(writer_for(&s).unwrap_err().contains("System Settings"));
+        assert!(writer_for(&s, &menus).unwrap_err().contains("System Settings"));
+    }
+
+    #[test]
+    fn signed_sandbox_needs_manual_steps_before_its_container_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("Editor");
+        std::fs::write(&binary, std::fs::read("/usr/bin/true").unwrap()).unwrap();
+        let entitlements = dir.path().join("entitlements.plist");
+        let flags = plist::Dictionary::from_iter([("com.apple.security.app-sandbox", true)]);
+        plist::Value::Dictionary(flags).to_file_xml(&entitlements).unwrap();
+        let signed = Command::new("/usr/bin/codesign").args(["--force", "--sign", "-", "--entitlements"])
+            .arg(entitlements).arg(&binary).output().unwrap();
+        assert!(signed.status.success(), "{}", String::from_utf8_lossy(&signed.stderr));
+
+        let domain = "org.example.fixture.editor";
+        let apps = [AppInfo { bundle: Some(domain.into()), path: binary.display().to_string(), ..Default::default() }];
+        let menus = MenuAccess { containers: dir.path().join("Containers"), ..MenuAccess::new(&apps) };
+        let menu = Shortcut::new("Editor", "Open", Trigger::combo(CMD, "O"), Scope::App, Origin::MenuFile).bundle(Some(domain));
+        assert!(writer_for(&menu, &menus).unwrap_err().contains("sandboxed"));
+    }
+
+    #[test]
+    fn modifierless_menu_binding_has_no_writer() {
+        let s = Shortcut::new("Editor", "Underline", Trigger::combo(0, "U"), Scope::App, Origin::MenuFile).bundle(Some("org.example.fixture"));
+        assert!(writer_for(&s, &MenuAccess::new(&[])).unwrap_err().contains("needs"));
     }
 
     #[test]
@@ -965,7 +1033,7 @@ mod tests {
         let s = Shortcut::new("AeroSpace", "focus left", Trigger::combo(OPT, "H"), Scope::Global, Origin::ConfigFile)
             .bundle(Some(AEROSPACE))
             .detail(format!("{} · [mode.main.binding] alt-h", cfg.display()));
-        let plan = propose(&s, "k1", &Trigger::combo(OPT | CMD, "J")).unwrap();
+        let plan = propose(&s, "k1", &Trigger::combo(OPT | CMD, "J"), &MenuAccess::new(&[])).unwrap();
         assert!(plan.diff().contains("- alt-h = 'focus left'"));
         assert!(plan.diff().contains("+ cmd-alt-j = 'focus left'"));
         storage.save_plan(&plan).unwrap();
@@ -988,7 +1056,7 @@ mod tests {
         std::fs::write(&cfg, AERO).unwrap();
         let s = Shortcut::new("AeroSpace", "focus left", Trigger::combo(OPT, "H"), Scope::Global, Origin::ConfigFile)
             .bundle(Some(AEROSPACE)).detail(format!("{} · [mode.main.binding] alt-h", cfg.display()));
-        let plan = propose(&s, "k1", &Trigger::combo(OPT | CMD, "J")).unwrap();
+        let plan = propose(&s, "k1", &Trigger::combo(OPT | CMD, "J"), &MenuAccess::new(&[])).unwrap();
         (Storage { dir: dir.join("data") }, cfg, plan)
     }
 

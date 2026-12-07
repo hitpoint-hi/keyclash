@@ -706,7 +706,7 @@ pub fn free_with(held: u8, used: &HashSet<Trigger>) -> Vec<String> {
     "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
         .chars()
         .map(|c| c.to_string())
-        .filter(|k| !used.contains(&Trigger::combo(held, k.clone())))
+        .filter(|k| crate::fix::available_for_suggestion(&Trigger::combo(held, k.as_str()), used))
         .collect()
 }
 
@@ -722,7 +722,7 @@ fn saved_place() -> Option<egui::Rect> {
 /// The shortcut that a key press inside Peek makes, or None. A modifier key by itself is not one:
 /// egui reports Shift, Control, Option and Command as key presses too, and holding ⌘ then adding ⇧
 /// to highlight must not count as a shortcut.
-pub fn shortcut_from_egui(key: egui::Key, modifiers: egui::Modifiers) -> Option<Trigger> {
+fn shortcut_from_egui(key: egui::Key, modifiers: egui::Modifiers, filter_focused: bool) -> Option<Trigger> {
     use egui::Key;
     if matches!(key, Key::ShiftLeft | Key::ShiftRight | Key::ControlLeft | Key::ControlRight | Key::AltLeft | Key::AltRight | Key::SuperLeft | Key::SuperRight) {
         return None;
@@ -750,9 +750,25 @@ pub fn shortcut_from_egui(key: egui::Key, modifiers: egui::Modifiers) -> Option<
         Key::ArrowDown => "Down".to_string(),
         Key::Enter => "Return".to_string(),
         Key::Backspace => "Delete".to_string(),
+        Key::Delete => "Forward Delete".to_string(),
         k => k.symbol_or_name().to_uppercase(),
     };
-    Some(Trigger::combo(m, name))
+    let trigger = Trigger::combo(m, name);
+    if filter_focused && crate::usage::text_editing_key(&trigger).is_some() {
+        return None;
+    }
+    Some(trigger)
+}
+
+fn consume_vertical_arrow(input: &mut egui::InputState, key: egui::Key, filter_focused: bool) -> bool {
+    if !filter_focused {
+        return input.consume_key(egui::Modifiers::NONE, key);
+    }
+    // consume_key ignores extra Shift or Option; the filter needs those selection events.
+    let before = input.events.len();
+    input.events.retain(|event| !matches!(event,
+        egui::Event::Key { key: pressed, modifiers, pressed: true, .. } if *pressed == key && modifiers.is_none()));
+    input.events.len() != before
 }
 
 /// What the window must do after a frame of the panel.
@@ -951,7 +967,7 @@ impl Panel {
     }
 
     /// Keys typed while Peek has focus. Runs before the search field sees them.
-    fn keys(&mut self, ui: &mut egui::Ui, items: &[Shortcut], list: &[Entry], cols: &[Vec<Line>]) -> Option<Outcome> {
+    fn keys(&mut self, ui: &mut egui::Ui, items: &[Shortcut], list: &[Entry], cols: &[Vec<Line>], filter_focused: bool) -> Option<Outcome> {
         use egui::{Key, Modifiers};
         let order: Vec<usize> = cols.iter().flatten().filter_map(|l| if let Line::Item(i) = l { Some(*i) } else { None }).collect();
         let pos = |i: usize| -> Option<(usize, usize)> {
@@ -977,21 +993,21 @@ impl Panel {
             if i.consume_key(Modifiers::NONE, Key::Tab) {
                 set_mode(mode().next());
             }
-            if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+            if consume_vertical_arrow(i, Key::ArrowDown, filter_focused) {
                 sel = match sel.and_then(|s| order.iter().position(|&x| x == s)) {
                     Some(p) => order.get(p + 1).copied().or(sel),
                     None => order.first().copied(),
                 };
                 moved = true;
             }
-            if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+            if consume_vertical_arrow(i, Key::ArrowUp, filter_focused) {
                 sel = match sel.and_then(|s| order.iter().position(|&x| x == s)) {
                     Some(p) => order.get(p.saturating_sub(1)).copied(),
                     None => order.last().copied(),
                 };
                 moved = true;
             }
-            if let Some((c, r)) = sel.and_then(pos) {
+            if !filter_focused && let Some((c, r)) = sel.and_then(pos) {
                 for (key, step) in [(Key::ArrowLeft, -1i32), (Key::ArrowRight, 1)] {
                     if i.consume_key(Modifiers::NONE, key) {
                         let to = c as i32 + step;
@@ -1031,7 +1047,7 @@ impl Panel {
                 let mut pressed = None;
                 for e in &i.events {
                     if let egui::Event::Key { key, pressed: true, modifiers, .. } = e {
-                        if let Some(t) = shortcut_from_egui(*key, *modifiers) {
+                        if let Some(t) = shortcut_from_egui(*key, *modifiers, filter_focused) {
                             pressed = Some(t);
                         }
                     }
@@ -1085,13 +1101,17 @@ impl Panel {
             cols.push(Vec::new());
         }
         let focused = ui.input(|i| i.focused);
+        let search_id = egui::Id::unique("peek-filter");
+        if (self.first_frame || focused) && self.wants_focus && ui.memory(|m| m.focused().is_none()) {
+            ui.memory_mut(|m| m.request_focus(search_id));
+        }
         if focused || self.wants_focus {
-            if let Some(o) = self.keys(ui, items, &list, &cols) {
+            let filter_focused = ui.memory(|m| m.has_focus(search_id));
+            if let Some(o) = self.keys(ui, items, &list, &cols, filter_focused) {
                 outcome = o;
             }
         }
         let hits = if held != 0 { list.iter().filter(|e| !e.other_tool && matches_held(&e.s.trigger, held)).count() } else { 0 };
-        let mut search_id = None;
         egui::Frame::new()
             .fill(t.bg)
             .stroke(Stroke::new(1.0, t.line_strong))
@@ -1139,6 +1159,7 @@ impl Panel {
                         }
                         ui.add_space(4.0);
                         let edit = egui::TextEdit::singleline(&mut self.query)
+                            .id(search_id)
                             .hint_text("Type to filter")
                             .desired_width(230.0)
                             .margin(egui::Margin::symmetric(8, 4));
@@ -1146,7 +1167,6 @@ impl Panel {
                         if r.changed() {
                             self.selected = None;
                         }
-                        search_id = Some(r.id);
                     });
                 });
                 ui.add_space(4.0);
@@ -1285,12 +1305,6 @@ impl Panel {
         // Remember the window's place, to keep it after a move.
         if let (Some(outer), Some(inner)) = ui.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect)) {
             self.last_rect = Some(egui::Rect::from_min_size(outer.min, inner.size()));
-        }
-        // Typing goes to the filter while Peek has focus.
-        if let Some(id) = search_id {
-            if (self.first_frame || focused) && self.wants_focus && !ui.memory(|m| m.has_focus(id)) && ui.memory(|m| m.focused().is_none()) {
-                ui.memory_mut(|m| m.request_focus(id));
-            }
         }
         self.first_frame = false;
         outcome
@@ -1487,12 +1501,52 @@ mod tests {
         let cmd_shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
         // Holding ⌘, then adding ⇧ to highlight: Peek stays open (Bobby's report, 2026-11-12).
         for k in [egui::Key::ShiftLeft, egui::Key::ShiftRight, egui::Key::AltLeft, egui::Key::ControlLeft, egui::Key::SuperLeft] {
-            assert_eq!(shortcut_from_egui(k, cmd), None, "{k:?}");
-            assert_eq!(shortcut_from_egui(k, cmd_shift), None, "{k:?}");
+            assert_eq!(shortcut_from_egui(k, cmd, false), None, "{k:?}");
+            assert_eq!(shortcut_from_egui(k, cmd_shift, false), None, "{k:?}");
         }
-        assert_eq!(shortcut_from_egui(egui::Key::Z, cmd_shift), Some(Trigger::combo(CMD | SHIFT, "Z")));
+        assert_eq!(shortcut_from_egui(egui::Key::Z, cmd_shift, false), Some(Trigger::combo(CMD | SHIFT, "Z")));
         // Typing without ⌘ or ⌃ goes to the filter.
-        assert_eq!(shortcut_from_egui(egui::Key::Z, egui::Modifiers::SHIFT), None);
+        assert_eq!(shortcut_from_egui(egui::Key::Z, egui::Modifiers::SHIFT, false), None);
+    }
+
+    #[test]
+    fn editing_chords_stay_in_the_focused_filter() {
+        use egui::{Key, Modifiers};
+        for (mods, keys) in [
+            (Modifiers::COMMAND, &[Key::A, Key::C, Key::V, Key::X, Key::Z, Key::Backspace, Key::ArrowLeft, Key::ArrowRight][..]),
+            (Modifiers::COMMAND | Modifiers::SHIFT, &[Key::Z][..]),
+            (Modifiers::ALT, &[Key::ArrowLeft, Key::ArrowRight][..]),
+            (Modifiers::CTRL, &[Key::A, Key::E, Key::K, Key::B, Key::F, Key::H, Key::D][..]),
+        ] {
+            for key in keys {
+                assert_eq!(shortcut_from_egui(*key, mods, true), None, "{mods:?} {key:?}");
+            }
+        }
+        assert_eq!(shortcut_from_egui(Key::A, Modifiers::COMMAND, false), Some(Trigger::combo(CMD, "A")));
+        assert_eq!(shortcut_from_egui(Key::T, Modifiers::COMMAND, true), Some(Trigger::combo(CMD, "T")));
+    }
+
+    #[test]
+    fn focused_peek_filter_handles_select_all_and_replacement_text() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let app = FrontApp { bundle: "org.example.fixture.editor".into(), name: "Editor".into(), path: None, pid: 0 };
+        let mut panel = Panel::open(app, &[], false, &HashSet::new());
+        panel.wants_focus = true;
+        panel.set_query("old filter");
+        let mut frame = |events| {
+            let input = egui::RawInput { events, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| assert!(matches!(panel.draw(ui), Outcome::Keep)));
+            output.textures_delta.clear();
+            output.platform_output.accesskit_update.unwrap()
+        };
+        let initial = frame(vec![]);
+        assert!(initial.nodes.iter().any(|(id, node)| *id == initial.focus && node.role() == egui::Role::TextInput));
+        frame(vec![egui::Event::Key {
+            key: egui::Key::A, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND,
+        }, egui::Event::Text("replacement".into())]);
+        assert_eq!(panel.query, "replacement");
     }
 
     #[test]
@@ -1503,5 +1557,8 @@ mod tests {
         assert!(free.contains(&"B".to_string()));
         // Shift alone types capitals: nothing is free to suggest.
         assert!(free_with(SHIFT, &used).is_empty());
+        let free = free_with(CMD | CTRL, &used);
+        assert!(free.contains(&"T".to_string()));
+        assert!(!free.iter().any(|k| matches!(k.as_str(), "Q" | "Space" | "F")));
     }
 }
