@@ -2,7 +2,6 @@
 //! so menus of apps that are not running can be listed.
 //! Supports the "NIBArchive" binary format and keyed-archive binary plists.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -188,8 +187,9 @@ fn items_from_nib_archive(b: &[u8]) -> Option<Vec<NibMenuItem>> {
         }
         let title = archive.text(archive.value(object, "NSTitle")).unwrap_or_default();
         let mask = match archive.value(object, "NSKeyEquivModMask") {
-            Some(Val::Int(mask)) => Some(*mask),
-            _ => None,
+            Some(Val::Int(mask)) => *mask,
+            None => 0, // NIBArchive elides zero-valued integers.
+            _ => continue,
         };
         let menu = match archive.value(object, "NSMenu") {
             Some(Val::Obj(index)) => archive.objects.get(*index)
@@ -204,7 +204,7 @@ fn items_from_nib_archive(b: &[u8]) -> Option<Vec<NibMenuItem>> {
             menu: String::from_utf8_lossy(menu).into_owned(),
             title: String::from_utf8_lossy(title).into_owned(),
             key_equiv: String::from_utf8_lossy(key).into_owned(),
-            mod_mask: mask,
+            mod_mask: Some(mask),
         });
     }
     Some(out)
@@ -344,6 +344,8 @@ fn bounded_keyed_archive_reads_a_valid_menu_item() {
     Value::Dictionary(root).to_writer_binary(&mut bytes).unwrap();
     let rows = items_from_keyed_archive(&bytes).unwrap();
     assert_eq!(rows[0].title, "Open");
+    assert_eq!(crate::sources::trigger_from_menu_equiv(&rows[0].key_equiv, rows[0].mod_mask),
+        Some(crate::model::Trigger::combo(crate::model::CMD, "O")));
     bytes.truncate(bytes.len() - 1);
     assert!(items_from_keyed_archive(&bytes).is_none());
 }
@@ -371,6 +373,28 @@ fn incomplete_object_range_is_rejected() {
     // One object refers to a missing value. The class table contains one class.
     bytes.extend([0x80, 0x80, 0x81, 0x81, 0x80, b'C']);
     assert!(parse_nib_archive(&bytes).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn nib_archive_omitting_the_modifier_mask_means_bare_f5() {
+    let mut bytes = b"NIBArchive".to_vec();
+    bytes.extend([0; 8]);
+    // One object, one key, one inline UTF-8 value, one class.
+    for field in [1u32, 50, 1, 53, 1, 64, 1, 70] {
+        bytes.extend(field.to_le_bytes());
+    }
+    bytes.extend([0x80, 0x80, 0x81]);
+    bytes.push(0x8a);
+    bytes.extend(b"NSKeyEquiv");
+    bytes.extend([0x80, 8, 0x83]);
+    bytes.extend("\u{f708}".as_bytes());
+    bytes.extend([0x8a, 0x80]);
+    bytes.extend(b"NSMenuItem");
+    let rows = items_from_nib_archive(&bytes).unwrap();
+    let row = &rows[0];
+    assert_eq!(crate::sources::trigger_from_menu_equiv(&row.key_equiv, row.mod_mask),
+        Some(crate::model::Trigger::combo(0, "F5")));
 }
 
 pub fn read_menu_items(path: &Path) -> Vec<NibMenuItem> {
@@ -408,34 +432,100 @@ pub fn read_menu_items(path: &Path) -> Vec<NibMenuItem> {
     out
 }
 
-/// Menu-like nib files in an app bundle (base or English localisation, storyboards).
+fn resource_filename(name: &str, extension: &str) -> String {
+    if Path::new(name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case(extension)) {
+        name.to_owned()
+    } else {
+        format!("{name}.{extension}")
+    }
+}
+
+fn named_resource(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    dirs.iter().find_map(|dir| {
+        std::fs::read_dir(dir).ok()?.flatten()
+            .find(|entry| entry.file_name().eq_ignore_ascii_case(name))
+            .map(|entry| entry.path())
+    })
+}
+
+/// Resolve the app's main interface once, preferring the base or English localization.
 pub fn find_menu_nibs(app: &Path) -> Vec<PathBuf> {
     let res = app.join("Contents/Resources");
-    let mut dirs = vec![res.clone()];
-    for l in ["Base.lproj", "en.lproj", "English.lproj", "res"] {
-        dirs.push(res.join(l));
-    }
+    let Ok(entries) = std::fs::read_dir(&res) else { return Vec::new() };
+    let mut dirs: Vec<_> = entries.flatten().map(|entry| entry.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lproj")))
+        .collect();
+    dirs.sort_by_cached_key(|p| {
+        let priority = match p.file_name().and_then(|n| n.to_str()) {
+            Some("Base.lproj") => 0, Some("en.lproj") => 1, Some("English.lproj") => 2, _ => 3,
+        };
+        (priority, p.clone())
+    });
+    dirs.insert(0, res);
+    let info = plist::Value::from_file(app.join("Contents/Info.plist")).ok();
+    let declared = |key: &str| info.as_ref()?.as_dictionary()?.get(key)?.as_string();
     let mut out = Vec::new();
-    let mut seen = HashMap::new();
-    for d in dirs {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
-            let p = e.path();
-            let name = e.file_name().to_string_lossy().to_string();
-            let lower = name.to_lowercase();
-            if lower.ends_with(".storyboardc") {
-                if let Ok(inner) = std::fs::read_dir(&p) {
-                    for ie in inner.flatten() {
-                        let n = ie.file_name().to_string_lossy().to_lowercase();
-                        if n.ends_with(".nib") && n.contains("menu") {
-                            out.push(ie.path());
-                        }
-                    }
-                }
-            } else if lower.ends_with(".nib") && lower.contains("menu") && seen.insert(lower.clone(), ()).is_none() {
-                out.push(p);
-            }
+    if let Some(name) = declared("NSMainNibFile")
+        && let Some(nib) = named_resource(&dirs, &resource_filename(name, "nib"))
+    {
+        out.push(nib);
+    }
+    if let Some(name) = declared("NSMainStoryboardFile") {
+        let name = match name.rsplit_once('.') {
+            Some((stem, extension)) if extension.eq_ignore_ascii_case("storyboard") => stem,
+            _ => name,
+        };
+        if let Some(board) = named_resource(&dirs, &resource_filename(name, "storyboardc")) {
+            let meta = plist::Value::from_file(board.join("Info.plist")).ok();
+            let meta = meta.as_ref().and_then(plist::Value::as_dictionary);
+            let menu = meta.and_then(|d| d.get("NSStoryboardMainMenu")).and_then(plist::Value::as_string)
+                .unwrap_or("MainMenu");
+            let nib = meta.and_then(|d| d.get("NSViewControllerIdentifiersToNibNames")).and_then(plist::Value::as_dictionary)
+                .and_then(|d| d.get(menu)).and_then(plist::Value::as_string).unwrap_or(menu);
+            out.extend(named_resource(&[board], &resource_filename(nib, "nib")));
         }
     }
+    if out.is_empty() {
+        out.extend(named_resource(&dirs, "MainMenu.nib"));
+    }
     out
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_main_interface_contributes_menu_nibs() {
+    use plist::{Dictionary, Value};
+    let app = tempfile::tempdir().unwrap();
+    let contents = app.path().join("Contents");
+    let localized = contents.join("Resources/fr.lproj");
+    std::fs::create_dir_all(&localized).unwrap();
+    for name in ["BBMenusAndShortcutsPreferenceModule", "DebugMenu", "SidebarMenus", "PreferencesMenuView"] {
+        std::fs::write(localized.join(format!("{name}.nib")), []).unwrap();
+    }
+    assert!(find_menu_nibs(app.path()).is_empty());
+    let fallback = localized.join("MAINMENU.nib");
+    std::fs::write(&fallback, []).unwrap();
+    assert_eq!(find_menu_nibs(app.path()), [fallback]);
+
+    let info = contents.join("Info.plist");
+    let declared = localized.join("AppShell.nib");
+    std::fs::create_dir(&declared).unwrap();
+    let mut dict = Dictionary::new();
+    dict.insert("NSMainNibFile".into(), "AppShell.nib".into());
+    Value::Dictionary(dict).to_file_binary(&info).unwrap();
+    assert_eq!(find_menu_nibs(app.path()), [declared]);
+
+    let board = localized.join("Main.storyboardc");
+    std::fs::create_dir(&board).unwrap();
+    let menu = board.join("ApplicationScene.nib");
+    std::fs::write(&menu, []).unwrap();
+    std::fs::write(board.join("DebugMenu.nib"), []).unwrap();
+    let mapping = Dictionary::from_iter([("MainMenu", Value::from("ApplicationScene"))]);
+    let meta = Dictionary::from_iter([("NSStoryboardMainMenu", "MainMenu".into()), ("NSViewControllerIdentifiersToNibNames", Value::Dictionary(mapping))]);
+    Value::Dictionary(meta).to_file_binary(board.join("Info.plist")).unwrap();
+    for name in ["Main", "Main.storyboard", "Main.StoryBoard", "Main.storyboardc"] {
+        let info_dict = Dictionary::from_iter([("NSMainStoryboardFile", Value::from(name))]);
+        Value::Dictionary(info_dict).to_file_xml(&info).unwrap();
+        assert_eq!(find_menu_nibs(app.path()), [menu.clone()], "{name}");
+    }
 }

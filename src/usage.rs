@@ -103,6 +103,25 @@ pub fn trigger_of(key_code: i64, flags: i64) -> Option<Trigger> {
 /// Keys that macOS itself gives a meaning in each app (text editing, app switch). They are not
 /// app shortcuts, so they are kept out of the "not in the scan" list.
 pub fn standard_key(t: &Trigger) -> Option<&'static str> {
+    standard_shortcut(t).or_else(|| option_character(t))
+}
+
+/// Built-in editing and app-switch shortcuts, excluding Option's character input.
+pub fn standard_shortcut(t: &Trigger) -> Option<&'static str> {
+    if let Trigger::Combo { mods, key } = t
+        && key == "Tab" && mods & !SHIFT == CMD
+    {
+        return Some("Switch app");
+    }
+    text_editing_shortcut(t)
+}
+
+/// Chords a focused text field needs to receive.
+pub fn text_editing_key(t: &Trigger) -> Option<&'static str> {
+    text_editing_shortcut(t).or_else(|| option_character(t))
+}
+
+fn text_editing_shortcut(t: &Trigger) -> Option<&'static str> {
     let Trigger::Combo { mods, key } = t else { return None };
     let (m, k) = (*mods, key.as_str());
     let no_shift = m & !SHIFT;
@@ -113,13 +132,19 @@ pub fn standard_key(t: &Trigger) -> Option<&'static str> {
     if matches!(k, "Delete" | "Forward Delete") && (m == CMD || m == OPT || m == FN) {
         return Some("Delete in text");
     }
-    if k == "Tab" && no_shift == CMD {
-        return Some("Switch app");
+    if (m == CMD && matches!(k, "A" | "C" | "V" | "X" | "Z")) || (m == (CMD | SHIFT) && k == "Z") {
+        return Some("Text editing with Command");
     }
-    if m == CTRL && matches!(k, "A" | "E" | "K" | "D" | "F" | "B" | "N" | "P" | "H") {
+    if m == CTRL && matches!(k, "A" | "E" | "K" | "D" | "F" | "B" | "N" | "P" | "H" | "T" | "Y" | "O" | "W" | "U") {
         return Some("Text keys with Control");
     }
-    if no_shift == OPT && k.chars().count() == 1 {
+    None
+}
+
+fn option_character(t: &Trigger) -> Option<&'static str> {
+    if let Trigger::Combo { mods, key } = t
+        && mods & !SHIFT == OPT && key.chars().count() == 1
+    {
         return Some("Types a special character");
     }
     None

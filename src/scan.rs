@@ -59,7 +59,7 @@ pub fn quick_scan() -> ScanResult {
     let (services, services_note) = services_shortcuts(&apps);
     r.shortcuts.extend(services);
     r.notes.push(services_note);
-    let rect = rectangle_defaults(&apps, &set);
+    let rect = rectangle_defaults(&apps);
     r.shortcuts.extend(set);
     r.notes.push(set_note);
     let rn = rect.len();
@@ -417,7 +417,7 @@ mod learn_tests {
         let merged = merge(&quick, Some(&deep));
         assert_eq!(actions(&merged), [("Print".into(), Origin::LiveMenu), ("Find".into(), Origin::LiveMenu)]);
         assert!(merged.shortcuts[0].retained_menu);
-        assert!(crate::remap::writer_for(&merged.shortcuts[0]).is_err());
+        assert!(crate::remap::writer_for(&merged.shortcuts[0], &crate::remap::MenuAccess::new(&[])).is_err());
     }
 
     #[test]
@@ -474,9 +474,9 @@ mod learn_tests {
 
     #[test]
     fn partial_observations_still_support_remapping_and_confirmed_duplicates() {
-        let bundle = "com.microsoft.Word";
-        let old = item("Find", Origin::RememberedMenu).detail("Edit › Find");
-        let untouched = item("Print", Origin::RememberedMenu).detail("File › Print");
+        let bundle = "org.example.fixture.editor";
+        let old = item("Find", Origin::RememberedMenu).bundle(Some(bundle)).detail("Edit › Find");
+        let untouched = item("Print", Origin::RememberedMenu).bundle(Some(bundle)).detail("File › Print");
         let quick = ScanResult { shortcuts: vec![old, untouched], ..Default::default() };
         let item_at_j = |action, path| Shortcut::new("Word", action, Trigger::combo(CMD, "J"), Scope::App, Origin::LiveMenu)
             .bundle(Some(bundle)).detail(path);
@@ -488,7 +488,7 @@ mod learn_tests {
         ]);
         assert!(merged.shortcuts[0].retained_menu);
         let fresh = &merged.shortcuts[1..];
-        assert!(fresh.iter().all(|s| !s.retained_menu && !s.estimated && crate::remap::writer_for(s).is_ok()));
+        assert!(fresh.iter().all(|s| !s.retained_menu && !s.estimated && crate::remap::writer_for(s, &crate::remap::MenuAccess::new(&[])).is_ok()));
         let conflicts = crate::conflicts::find(&merged.shortcuts);
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].kind, crate::conflicts::Kind::InsideApp);

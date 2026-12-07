@@ -135,7 +135,7 @@ mod tests {
             Shortcut::new("Rectangle", "Center Third", t.clone(), Scope::Global, Origin::BuiltInDefault).bundle(Some("com.knollsoft.Rectangle")),
             Shortcut::new("Raycast", "Open", t, Scope::Global, Origin::AppSettings).bundle(Some("com.raycast.macos")),
         ];
-        Server::with_session(Session { scan: ScanResult { shortcuts: list, ..Default::default() }, deep: false })
+        Server::with_session(Session::from_scan(ScanResult { shortcuts: list, ..Default::default() }, false))
     }
 
     #[test]

@@ -722,7 +722,12 @@ fn shortcuts_in_domain(apps: &[AppInfo], domain: &str, v: &plist::Value, file: &
     walk_settings(v, "", 0, &mut found);
     // Unknown formats can have numbered disabled flags without a known mapping to their actions.
     let some_off = d.keys().any(|k| k.to_lowercase().contains("hotkeydisabled"));
+    let rectangle_todo_enabled = d.get("todo").and_then(int_of) == Some(1)
+        && d.get("todoApplication").and_then(plist::Value::as_string).is_some_and(|app| !app.trim().is_empty());
     for (path, t) in found {
+        if domain == RECTANGLE && matches!(path.as_str(), "toggleTodo" | "reflowTodo") && !rectangle_todo_enabled {
+            continue;
+        }
         let slot = macshot_hotkey_slot(domain, &path);
         let disabled = slot.is_some_and(|(id, _)| d.get(&format!("hotkeyDisabled_{id}")).and_then(plist::Value::as_boolean) == Some(true));
         let estimated = some_off && slot.is_none();
@@ -848,20 +853,20 @@ fn container_settings_at(apps: &[AppInfo], already: &HashSet<String>, dir: &Path
     (out, SourceNote { name: "Sandboxed app settings".into(), count: n, status, ok })
 }
 
+const RECTANGLE: &str = "com.knollsoft.Rectangle";
+
 /// Rectangle keeps only changed shortcuts in its settings; the rest are its built-in defaults.
-pub fn rectangle_defaults(apps: &[AppInfo], stored: &[Shortcut]) -> Vec<Shortcut> {
-    const B: &str = "com.knollsoft.Rectangle";
-    if !has_app(apps, B) {
+pub fn rectangle_defaults(apps: &[AppInfo]) -> Vec<Shortcut> {
+    if !has_app(apps, RECTANGLE) {
         return vec![];
     }
-    let prefs = read_plist(&home().join(format!("Library/Preferences/{B}.plist")));
-    let alt = prefs
-        .as_ref()
-        .and_then(|v| v.as_dictionary())
-        .and_then(|d| d.get("alternateDefaultShortcuts"))
-        .and_then(int_of)
-        .unwrap_or(1)
-        != 0;
+    let prefs = read_plist(&home().join(format!("Library/Preferences/{RECTANGLE}.plist")))
+        .and_then(plist::Value::into_dictionary).unwrap_or_default();
+    rectangle_defaults_from(&app_name_for(apps, RECTANGLE), &prefs)
+}
+
+fn rectangle_defaults_from(name: &str, prefs: &plist::Dictionary) -> Vec<Shortcut> {
+    let alt = prefs.get("alternateDefaultShortcuts").and_then(int_of).unwrap_or(1) != 0;
     let co = CTRL | OPT;
     let oc = OPT | CMD;
     let table: Vec<(&str, &str, u8, &str)> = if alt {
@@ -888,19 +893,13 @@ pub fn rectangle_defaults(apps: &[AppInfo], stored: &[Shortcut]) -> Vec<Shortcut
             ("restore", "Restore", co, "Delete"),
         ]
     };
-    let changed: HashSet<String> = stored
-        .iter()
-        .filter(|s| s.bundle.as_deref() == Some(B))
-        .map(|s| s.action.to_lowercase().replace(' ', ""))
-        .collect();
-    let name = app_name_for(apps, B);
     table
         .into_iter()
-        .filter(|(k, ..)| !changed.contains(&k.to_lowercase()))
+        .filter(|(raw_key, ..)| !prefs.contains_key(*raw_key))
         .map(|(k, label, m, key)| {
             // Rectangle stores key codes, so its defaults stay on the physical keys.
-            Shortcut::new(&name, label, physical(Trigger::combo(m, key)), Scope::Global, Origin::BuiltInDefault)
-                .bundle(Some(B))
+            Shortcut::new(name, label, physical(Trigger::combo(m, key)), Scope::Global, Origin::BuiltInDefault)
+                .bundle(Some(RECTANGLE))
                 .detail(format!("Rectangle default for \"{k}\" (not stored in its settings)"))
                 .estimated(true)
         })
@@ -1142,8 +1141,8 @@ fn skhd_names_the_modes_that_enable_a_binding() {
 fn skhd_special_bindings_require_a_manual_edit() {
     let rows = skhd_config("cmd - a ; resize\ncmd - b -> : open\ncmd - c : open", Path::new("/tmp/skhdrc"));
     assert_eq!(rows.len(), 3);
-    assert!(rows[..2].iter().all(|row| crate::remap::writer_for(row).is_err()));
-    assert!(crate::remap::writer_for(&rows[2]).is_ok());
+    assert!(rows[..2].iter().all(|row| crate::remap::writer_for(row, &crate::remap::MenuAccess::new(&[])).is_err()));
+    assert!(crate::remap::writer_for(&rows[2], &crate::remap::MenuAccess::new(&[])).is_ok());
 }
 
 fn karabiner(home: &Path) -> Vec<Shortcut> {
@@ -1601,7 +1600,7 @@ fn editor_keybindings(apps: &[AppInfo], home: &Path) -> Vec<Shortcut> {
 
 pub fn trigger_from_menu_equiv(equiv: &str, mask: Option<i64>) -> Option<Trigger> {
     let (key, shift) = key_from_char(equiv)?;
-    // An item with a key equivalent and no stored mask uses Command (AppKit default).
+    // Keyed archives omit AppKit's default Command mask. NIBArchive supplies zero explicitly here.
     let mods = mods_from_nsevent(mask.unwrap_or(NS_COMMAND)) | if shift { SHIFT } else { 0 };
     if mods == 0 && key.chars().count() == 1 {
         return None;
@@ -2471,6 +2470,39 @@ mod tests {
     }
     fn dict(pairs: Vec<(&str, plist::Value)>) -> plist::Dictionary {
         pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+    }
+
+    #[test]
+    fn cleared_and_custom_rectangle_keys_replace_guessed_defaults() {
+        let custom = dict(vec![("keyCode", 96.into()), ("modifierFlags", NS_OPTION.into())]);
+        let prefs = dict(vec![("leftHalf", plist::Dictionary::new().into()), ("larger", custom.into())]);
+        let defaults = rectangle_defaults_from("Rectangle", &prefs);
+        assert!(!defaults.iter().any(|s| s.trigger == Trigger::combo(CTRL | OPT, "Left") || s.action == "Make Larger"));
+        assert!(defaults.iter().any(|s| s.action == "Right Half"));
+        let stored = shortcuts_in_domain(&[], RECTANGLE, &prefs.into(), "test.plist");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].trigger, Trigger::combo(OPT, "F5"));
+    }
+
+    #[test]
+    fn rectangle_todo_hotkeys_require_an_enabled_mode_and_application() {
+        let binding = dict(vec![("keyCode", 96.into()), ("modifierFlags", NS_OPTION.into())]);
+        let mut prefs = dict(vec![("toggleTodo", binding.clone().into()), ("reflowTodo", binding.into())]);
+        let count = |prefs: &plist::Dictionary| shortcuts_in_domain(&[], RECTANGLE, &prefs.clone().into(), "test.plist").len();
+        assert_eq!(count(&prefs), 0);
+        prefs.insert("todoApplication".into(), "Example".into());
+        for off in [None, Some(0.into()), Some(false.into()), Some(2.into())] {
+            if let Some(value) = off { prefs.insert("todo".into(), value); }
+            assert_eq!(count(&prefs), 0);
+        }
+        for enabled in [1.into(), true.into()] {
+            prefs.insert("todo".into(), enabled);
+            assert_eq!(count(&prefs), 2);
+        }
+        prefs.remove("todoApplication");
+        assert_eq!(count(&prefs), 0);
+        prefs.insert("todoApplication".into(), "".into());
+        assert_eq!(count(&prefs), 0);
     }
 
     #[test]
