@@ -1,0 +1,8 @@
+{
+  "version": "0.1.5",
+  "dmg_url": "https://github.com/hitpoint-hi/keyclash/releases/download/v0.1.5/Keyclash-0.1.5.zip",
+  "release_notes_url": "https://github.com/hitpoint-hi/keyclash/releases/tag/v0.1.5",
+  "highlights": [
+    "Find shortcuts assigned to macOS Services and Quick Actions."
+  ]
+}

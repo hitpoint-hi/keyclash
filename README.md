@@ -41,7 +41,7 @@ Download [Keyclash.zip](https://github.com/hitpoint-hi/keyclash/releases/latest/
 
 ## Updates
 
-Keyclash checks GitHub on startup and once a day while the app is open. When a new version is available, **View release** opens its download page. **Dismiss** hides the notice for that version. You can check manually or turn off automatic checks under **Settings → Updates**.
+Starting in v0.1.6, the installed app checks keyclash.app/version.json automatically at most once a day. Version 0.1.5 checks GitHub. When an update is available, use the banner to copy the Homebrew upgrade command or download the new version. **Skip this version** hides that release. You can check manually or turn off automatic checks under **Settings → Updates**.
 
 Quit Keyclash before you update.
 
@@ -102,7 +102,7 @@ Accessibility lets Keyclash read live menus, listen for the double-Command gestu
 
 ### Does Keyclash send my shortcut data anywhere?
 
-Keyclash includes no analytics or telemetry. The optional update check requests public release information from GitHub on startup and about once a day. GitHub receives the usual connection information, including your IP address, and the request identifies Keyclash as the client. Disable automatic checks in **Settings → Updates**. An external agent you connect can receive the tool results.
+Keyclash includes no analytics or telemetry. Starting in v0.1.6, the optional update check reads keyclash.app/version.json. Version 0.1.5 checks GitHub. The site receives the usual connection information, including your IP address, and the request identifies Keyclash as the client. Disable automatic checks in **Settings → Updates**. An external agent you connect can receive the tool results.
 
 ### Does Keyclash read Raycast, Alfred, BetterTouchTool, Keyboard Maestro, or Hammerspoon shortcuts?
 
@@ -114,7 +114,7 @@ Keyclash here is the macOS shortcut utility at [keyclash.app](https://keyclash.a
 
 ## Privacy
 
-- Shortcut scans, counts, and backups stay on this Mac. Update checks request public release information from GitHub without sending your shortcut data. Turn off automatic checks in **Settings → Updates**.
+- Shortcut scans, counts, and backups stay on this Mac. Update checks send no shortcut data. Turn off automatic checks in **Settings → Updates**.
 - When you connect an external agent, that client receives the tool results. Its provider and privacy settings control further transmission.
 - The key listener reads each key press and gives it back unchanged.
 - It also sees that a mouse button went down, so a ⌘-click does not open Peek. It does not read where you click or which button. It does not count or store clicks.

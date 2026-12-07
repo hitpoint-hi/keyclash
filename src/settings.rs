@@ -76,6 +76,8 @@ pub struct Settings {
     pub automatic_update_checks: bool,
     #[serde(default)]
     pub dismissed_update: Option<String>,
+    #[serde(default)]
+    pub last_update_check_unix: Option<u64>,
 }
 
 /// Default text size: 13 points.
@@ -102,6 +104,7 @@ impl Default for Settings {
             panel_size: None,
             automatic_update_checks: default_automatic_update_checks(),
             dismissed_update: None,
+            last_update_check_unix: None,
         }
     }
 }
@@ -159,11 +162,12 @@ mod tests {
         assert_eq!(s.highlight_mode, 0);
         assert!(s.automatic_update_checks);
         assert!(s.dismissed_update.is_none());
+        assert_eq!(s.last_update_check_unix, None);
     }
 
     #[test]
     fn the_panel_key_reads_back() {
-        let s = Settings { welcomed: true, count_keys: true, panel_key: PanelKey::Option, panel_font: 15.0, highlight_mode: 2, panel_pos: Some([1600.0, 40.0]), panel_size: Some([520.0, 700.0]), automatic_update_checks: false, dismissed_update: Some("0.1.3".into()) };
+        let s = Settings { welcomed: true, count_keys: true, panel_key: PanelKey::Option, panel_font: 15.0, highlight_mode: 2, panel_pos: Some([1600.0, 40.0]), panel_size: Some([520.0, 700.0]), automatic_update_checks: false, dismissed_update: Some("0.1.3".into()), last_update_check_unix: Some(1234) };
         let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back, s);
         assert_eq!(PanelKey::Off.flag(), 0);
