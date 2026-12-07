@@ -117,17 +117,9 @@ pub fn run(action: &FixAction, open_settings: impl FnOnce()) {
     };
 }
 
-/// Keys of a US keyboard with their row and column, to measure which keys are near.
-const ROWS: [(&str, f32); 4] = [("`1234567890-=", 0.0), ("QWERTYUIOP[]\\", 1.5), ("ASDFGHJKL;'", 1.75), ("ZXCVBNM,./", 2.25)];
-
-fn position(key: &str) -> Option<(f32, f32)> {
-    let c = key.chars().next().filter(|_| key.chars().count() == 1)?;
-    ROWS.iter().enumerate().find_map(|(r, (keys, offset))| keys.chars().position(|k| k == c).map(|i| (i as f32 + offset, r as f32)))
-}
-
 /// Every trigger in use (turned on, not only inside a tool's own mode).
 pub fn used_triggers(list: &[Shortcut]) -> HashSet<Trigger> {
-    list.iter().filter(|s| s.enabled && s.scope != Scope::Mode).map(|s| s.trigger.clone()).collect()
+    list.iter().filter(|s| s.enabled && s.scope != Scope::Mode).flat_map(|s| s.modifiers.chords(&s.trigger)).collect()
 }
 
 /// Session shortcuts and standard editing keys can be taken even on an empty scan.
@@ -149,25 +141,39 @@ pub fn available_for_suggestion(t: &Trigger, used: &HashSet<Trigger>) -> bool {
 
 /// Up to `n` combinations with the same modifier keys that no app or tool uses, nearest keys first.
 pub fn free_keys_near(t: &Trigger, used: &HashSet<Trigger>, n: usize) -> Vec<Trigger> {
+    crate::layout::with_active(|layout| free_keys_in_layout(t, used, n, layout, false))
+}
+
+pub(crate) fn free_keys_in_layout(t: &Trigger, used: &HashSet<Trigger>, n: usize, layout: Option<&crate::layout::Layout>, include_center: bool) -> Vec<Trigger> {
     let Trigger::Combo { mods, key } = t else { return Vec::new() };
-    // A key by itself, or with Shift only, types text: never suggest it.
-    if *mods & !(SHIFT) == 0 {
-        return Vec::new();
+    if mods & !SHIFT == 0 { return Vec::new(); }
+    let mut positions = Vec::new();
+    for (row, keys) in crate::keyboard::ANSI_ROWS.iter().enumerate() {
+        let mut col = 0.0;
+        for &(_, name, width) in *keys {
+            if let Some(code) = crate::layout::us_code(name) {
+                let label = match layout.filter(|l| !l.keys.is_empty()) {
+                    Some(l) => l.keys.get(&code).cloned(),
+                    None => Some(name.to_owned()),
+                };
+                if let Some(label) = label { positions.push((label, col, row as f32)); }
+            }
+            col += width;
+        }
     }
-    let from = position(key).unwrap_or((6.0, 1.5));
-    let mut free: Vec<(f32, Trigger)> = ROWS
-        .iter()
-        .flat_map(|(keys, _)| keys.chars())
-        .map(|c| c.to_string())
-        .filter(|k| k != key)
-        .filter_map(|k| {
-            let (x, y) = position(&k)?;
-            let cand = Trigger::Combo { mods: *mods, key: k };
-            available_for_suggestion(&cand, used).then(|| ((x - from.0).powi(2) + (y - from.1).powi(2), cand))
-        })
-        .collect();
-    free.sort_by(|a, b| a.0.total_cmp(&b.0));
-    free.into_iter().take(n).map(|(_, t)| t).collect()
+    let center = crate::keys::shifted_base_in(key, layout).unwrap_or_else(|| key.clone());
+    let (x, y) = positions.iter().find(|(k, _, _)| k == &center)
+        .map_or((6.0, 2.5), |(_, x, y)| (*x, *y));
+    let mut candidates = Vec::new();
+    for (label, col, row) in positions {
+        let cand = crate::keys::clean_trigger_in(*mods, label, layout);
+        if (include_center || cand != *t) && available_for_suggestion(&cand, used) {
+            candidates.push(((x - col).powi(2) + (y - row).powi(2), cand));
+        }
+    }
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut seen = HashSet::new();
+    candidates.into_iter().map(|(_, t)| t).filter(|t| seen.insert(t.clone())).take(n).collect()
 }
 
 #[cfg(test)]
@@ -217,6 +223,36 @@ mod tests {
             assert_eq!(fix.label, "Open app");
             assert_eq!(fix.action, FixAction::OpenApp(bundle.into()));
         }
+    }
+
+    #[test]
+    fn nearby_keys_follow_colemak_dh_positions() {
+        let layout = crate::layout::Layout { name: "Colemak-DH".into(), id: "test".into(),
+            keys: [(4, "M"), (38, "N"), (40, "E"), (32, "L"), (45, "K"), (46, "H")]
+                .into_iter().map(|(code, k)| (code, k.into())).collect(), shifted: Default::default() };
+        let chord = |k| Trigger::combo(CTRL | OPT, k);
+        let free = free_keys_in_layout(&chord("N"), &HashSet::new(), 4, Some(&layout), false);
+        assert_eq!(free, [chord("M"), chord("E"), chord("L"), chord("K")]);
+    }
+
+    #[test]
+    fn azerty_candidates_exclude_occupied_shifted_digits() {
+        let layout = crate::layout::Layout { name: "AZERTY".into(), id: "test".into(),
+            keys: [(18, "&"), (19, "É"), (12, "A")].into_iter().map(|(c, k)| (c, k.into())).collect(),
+            shifted: [(18, "1"), (19, "2")].into_iter().map(|(c, k)| (c, k.into())).collect() };
+        let used = HashSet::from([crate::keys::clean_trigger_in(CMD, "1".into(), Some(&layout))]);
+        assert!(used.contains(&Trigger::combo(CMD | SHIFT, "&")));
+        let from = Trigger::combo(CMD | SHIFT, "A");
+        assert_eq!(free_keys_in_layout(&from, &used, 8, Some(&layout), false), [Trigger::combo(CMD | SHIFT, "É")]);
+    }
+
+    #[test]
+    fn suggestions_check_canonical_keys_even_without_shift_translation() {
+        let layout = crate::layout::Layout { name: "Partial".into(), id: "test".into(),
+            keys: [(18, "!".into()), (12, "A".into())].into(), shifted: Default::default() };
+        let used = HashSet::from([Trigger::combo(CMD | SHIFT, "1")]);
+        let free = free_keys_in_layout(&Trigger::combo(CMD, "A"), &used, 8, Some(&layout), false);
+        assert!(free.is_empty());
     }
 
     #[test]

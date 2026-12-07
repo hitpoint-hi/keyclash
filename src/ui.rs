@@ -394,7 +394,7 @@ impl AtlasApp {
             app.selected_app = Some(b.clone());
         }
         if let Some(b) = args.iter().position(|a| a == "--panel").and_then(|i| args.get(i + 1)) {
-            let front = crate::hotkey::FrontApp { bundle: b.clone(), pid: 0, name: String::new(), path: None };
+            let front = crate::hotkey::FrontApp { bundle: b.clone(), pid: 0, name: crate::sources::app_name_for(&app.data.apps, b), path: None };
             let mut p = crate::panel::Panel::open(front, &app.data.shortcuts, false, &app.not_running);
             // `--hold "cmd shift"` and `--query <text>`: photograph Peek with keys held or a filter typed.
             if let Some(h) = args.iter().position(|a| a == "--hold").and_then(|i| args.get(i + 1)) {
@@ -483,7 +483,13 @@ impl AtlasApp {
                         a.running = a.bundle.as_ref().is_some_and(|b| open.contains(b));
                     }
                 }
-                crate::learn::LearnMsg::Learned { name, bundle, shortcuts, complete } => {
+                crate::learn::LearnMsg::Learned { name, bundle, shortcuts, complete, titles } => {
+                    if let Some(titles) = titles {
+                        let id = bundle.to_ascii_lowercase();
+                        if let Some(deep) = &mut self.deep { deep.menu_titles.remove(&id); }
+                        self.quick.menu_titles.insert(id, titles);
+                    }
+                    if shortcuts.is_empty() { continue; }
                     let count = shortcuts.len();
                     scan::learn_menu(&mut self.quick, self.deep.as_mut(), &bundle, shortcuts, crate::sources::now_secs(), complete);
                     self.learned = Some((format!("Learned {count} shortcuts from {name}"), std::time::Instant::now()));
@@ -1036,7 +1042,7 @@ impl AtlasApp {
         };
         let list = &self.data.shortcuts;
         let matching_scope = || list.iter().filter(|s| !self.custom_only || s.is_custom());
-        let mut hits: Vec<&Shortcut> = matching_scope().filter(|s| query.matches(&s.trigger)).collect();
+        let mut hits: Vec<&Shortcut> = matching_scope().filter(|s| query.matches_shortcut(s)).collect();
         let modifiers_only = matches!(query, LookupQuery::Modifiers(_));
         hits.sort_by_key(|s| (s.scope != Scope::Global, !s.enabled, s.app.to_lowercase()));
         let owners: HashSet<String> = hits.iter().filter(|s| s.enabled).map(|s| s.owner()).collect();

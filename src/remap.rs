@@ -33,11 +33,13 @@ pub enum Writer {
     MenuKeys { domain: String, title: String },
 }
 
+const OMNIWM_WRITER: &str = "OmniWM config file";
+
 impl Writer {
     pub fn label(&self) -> &'static str {
         match self {
             Writer::Aerospace { .. } => "AeroSpace config file",
-            Writer::Omniwm { .. } => "OmniWM config file",
+            Writer::Omniwm { .. } => OMNIWM_WRITER,
             Writer::Skhd { .. } => "skhd config file",
             Writer::MenuKeys { .. } => "macOS App Shortcuts (NSUserKeyEquivalents)",
         }
@@ -83,6 +85,13 @@ fn sandbox_entitlement(path: &str) -> bool {
         .and_then(|v| v.as_dictionary()?.get("com.apple.security.app-sandbox")?.as_boolean()) == Some(true)
 }
 
+pub(crate) fn check_omniwm_toml(path: &Path) -> Result<(), String> {
+    if path.with_file_name("settings.luau").exists() {
+        return Err("OmniWM uses settings.luau and ignores settings.toml. Edit the binding in settings.luau.".into());
+    }
+    Ok(())
+}
+
 /// The writer for a shortcut, or the reason that Keyclash cannot change it.
 pub fn writer_for(s: &Shortcut, menus: &MenuAccess<'_>) -> Result<Writer, String> {
     if s.retained_menu {
@@ -104,7 +113,10 @@ pub fn writer_for(s: &Shortcut, menus: &MenuAccess<'_>) -> Result<Writer, String
             }
         }
         (Origin::ConfigFile, OMNIWM) => match rest.split_once(" = ") {
-            Some((id, _)) if file.starts_with('/') => Ok(Writer::Omniwm { path: file.into(), id: id.to_string() }),
+            Some((id, _)) if file.starts_with('/') => {
+                check_omniwm_toml(Path::new(file))?;
+                Ok(Writer::Omniwm { path: file.into(), id: id.to_string() })
+            }
             _ => Err("Keyclash cannot find this hotkey in the OmniWM file.".into()),
         },
         (Origin::ConfigFile, SKHD) if file.starts_with('/') => {
@@ -206,7 +218,7 @@ pub fn omniwm_binding(t: &Trigger) -> Result<String, String> {
 }
 
 /// skhd: "ctrl + alt - h". skhd names punctuation by key code only, so those keys are refused.
-pub fn skhd_binding(t: &Trigger) -> Result<String, String> {
+pub fn skhd_binding(t: &Trigger, sides: ModifierConstraints) -> Result<String, String> {
     let (mods, key) = combo(t)?;
     if !known_key(key) {
         return Err("Keyclash cannot write this key name for skhd. Pick a standard key.".into());
@@ -220,7 +232,13 @@ pub fn skhd_binding(t: &Trigger) -> Result<String, String> {
         "Delete" => "backspace".into(),
         k => word_key(k),
     };
-    let m: Vec<&str> = [(FN, "fn"), (CMD, "cmd"), (OPT, "alt"), (CTRL, "ctrl"), (SHIFT, "shift")].iter().filter(|(b, _)| mods & b != 0).map(|(_, w)| *w).collect();
+    let mut m = Vec::new();
+    for (bit, name) in [(FN, "fn"), (CMD, "cmd"), (OPT, "alt"), (CTRL, "ctrl"), (SHIFT, "shift")] {
+        if mods & bit == 0 { continue; }
+        if sides.left & bit != 0 { m.push(format!("l{name}")); }
+        if sides.right & bit != 0 { m.push(format!("r{name}")); }
+        if (sides.left | sides.right) & bit == 0 { m.push(name.to_owned()); }
+    }
     Ok(if m.is_empty() { name } else { format!("{} - {name}", m.join(" + ")) })
 }
 
@@ -423,20 +441,25 @@ fn skhd_trigger(lhs: &str) -> Option<Trigger> {
 }
 
 /// Change the keys of the one skhd line with these keys and this command.
-pub fn edit_skhd(text: &str, old: &Trigger, command: &str, new_lhs: &str) -> Result<String, String> {
+pub fn edit_skhd(text: &str, old: &Trigger, sides: ModifierConstraints, command: &str, new_lhs: &str) -> Result<String, String> {
     if text.lines().any(|line| line.trim_end().ends_with('\\')) {
         return Err("This skhd file uses line continuations. Edit it manually and scan again.".into());
     }
     let new_trigger = skhd_trigger(new_lhs).ok_or("Cannot parse the new skhd binding.")?;
+    let new_sides = crate::sources::skhd_sides(new_lhs);
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let mut hits = Vec::new();
     for (i, line) in lines.iter().enumerate() {
         let Some((s, e, delimiter)) = skhd_lhs(line) else { continue };
         let trigger = skhd_trigger(&line[s..e]);
-        if trigger.as_ref() == Some(&new_trigger) && &new_trigger != old {
+        let line_sides = crate::sources::skhd_sides(&line[s..e]);
+        if trigger.as_ref() == Some(&new_trigger) && &new_trigger != old
+            && [CMD, CTRL, OPT, SHIFT].iter().all(|&bit| (0..=3).any(|state|
+                line_sides.accepts_side(new_trigger.mods(), bit, state) && new_sides.accepts_side(new_trigger.mods(), bit, state)))
+        {
             return Err("skhd already uses these keys. Change that binding first.".into());
         }
-        if trigger.as_ref() == Some(old)
+        if trigger.as_ref() == Some(old) && line_sides == sides
             && line.as_bytes()[delimiter] == b':'
             && line[e..delimiter].trim().is_empty()
             && line[delimiter + 1..].trim() == command.trim()
@@ -579,11 +602,11 @@ pub fn propose(s: &Shortcut, shortcut_id: &str, new: &Trigger, menus: &MenuAcces
         }
         Writer::Skhd { path } => {
             let before = read_text(path)?;
-            let lhs = skhd_binding(new)?;
+            let lhs = skhd_binding(new, s.modifiers)?;
             if skhd_trigger(&lhs).as_ref() != Some(new) {
                 return Err(format!("Keyclash cannot write these keys for skhd (\"{lhs}\" reads back as other keys)."));
             }
-            let after = edit_skhd(&before, &s.trigger, &s.action, &lhs)?;
+            let after = edit_skhd(&before, &s.trigger, s.modifiers, &s.action, &lhs)?;
             (Change::File { path: path.display().to_string(), before, after }, "Run `skhd --reload` (or restart skhd) so it uses the new keys.".to_string())
         }
         Writer::MenuKeys { domain, title } => {
@@ -757,6 +780,9 @@ impl Storage {
         }
         let backup = match &plan.change {
             Change::File { path, before, .. } => {
+                if plan.writer == OMNIWM_WRITER {
+                    check_omniwm_toml(Path::new(path))?;
+                }
                 if read_text(Path::new(path))? != *before {
                     return Err(format!("{path} changed after the proposal. Propose the change again."));
                 }
@@ -925,7 +951,7 @@ mod tests {
         let t = Trigger::combo(CTRL | OPT | CMD, "Left");
         assert_eq!(aerospace_binding(&t, false).unwrap(), "cmd-alt-ctrl-left");
         assert_eq!(omniwm_binding(&t).unwrap(), "Control+Option+Command+Left Arrow");
-        assert_eq!(skhd_binding(&t).unwrap(), "cmd + alt + ctrl - left");
+        assert_eq!(skhd_binding(&t, Default::default()).unwrap(), "cmd + alt + ctrl - left");
         assert_eq!(parse_plus("Control+Option+Command+Left Arrow"), Some(t.clone()));
         assert_eq!(skhd_trigger("cmd + alt + ctrl - left"), Some(t));
         let k = Trigger::combo(CMD | SHIFT, "K");
@@ -933,11 +959,11 @@ mod tests {
         assert_eq!(parse_user_key_equivalent("$@k"), Some(k));
         assert_eq!(aerospace_binding(&Trigger::combo(OPT, ";"), false).unwrap(), "alt-semicolon");
         assert_eq!(parse_dash("alt-semicolon"), Some(Trigger::combo(OPT, ";")));
-        assert!(skhd_binding(&Trigger::combo(OPT, ";")).is_err());
+        assert!(skhd_binding(&Trigger::combo(OPT, ";"), Default::default()).is_err());
         assert!(menu_equivalent(&Trigger::combo(SHIFT, "K")).is_err());
         assert!(aerospace_binding(&Trigger::ModTap { mods: OPT, taps: 2 }, false).is_err());
         assert!(aerospace_binding(&Trigger::combo(CMD, "F99"), false).is_err());
-        assert!(skhd_binding(&Trigger::combo(CMD, "Forward Delete")).is_err());
+        assert!(skhd_binding(&Trigger::combo(CMD, "Forward Delete"), Default::default()).is_err());
         assert_eq!(parse_dash("alt--"), Some(Trigger::combo(OPT, "-")));
     }
 
@@ -962,14 +988,44 @@ mod tests {
     }
 
     #[test]
+    fn skhd_remap_preserves_sides_and_can_coexist_with_the_opposite_side() {
+        let text = "lcmd - j : go\nrcmd - j : go\nrcmd - k : other\n";
+        let old = Trigger::combo(CMD, "J");
+        let left = crate::sources::skhd_sides("lcmd - j");
+        let new_lhs = skhd_binding(&Trigger::combo(CMD, "K"), left).unwrap();
+        assert_eq!(new_lhs, "lcmd - k");
+        assert_eq!(edit_skhd(text, &old, left, "go", &new_lhs).unwrap(),
+            "lcmd - k : go\nrcmd - j : go\nrcmd - k : other\n");
+        assert!(edit_skhd(text, &old, left, "go", "cmd - k").is_err());
+    }
+
+    #[test]
+    fn saved_toml_proposal_cannot_apply_after_switching_to_luau() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.toml");
+        let original = "[[hotkeys]]\nid = \"focusLeft\"\nbinding = \"Option+H\"\n";
+        std::fs::write(&path, original).unwrap();
+        let row = Shortcut::new("OmniWM", "Focus Left", Trigger::combo(OPT, "H"), Scope::Global, Origin::ConfigFile)
+            .bundle(Some(OMNIWM)).detail(format!("{} · focusLeft = \"Option+H\"", path.display()));
+        let plan = propose(&row, "fixture", &Trigger::combo(OPT, "J"), &MenuAccess::new(&[])).unwrap();
+        let store = Storage { dir: temp.path().join("history") };
+        store.apply(&plan).unwrap();
+        assert!(read_text(&path).unwrap().contains("Option+J"));
+        store.undo_last().unwrap();
+        std::fs::write(path.with_file_name("settings.luau"), "").unwrap();
+        assert!(store.apply(&plan).unwrap_err().contains("settings.luau"));
+        assert_eq!(read_text(&path).unwrap(), original);
+    }
+
+    #[test]
     fn skhd_edit_keeps_mode_and_command() {
         let text = "# skhd\nalt - h : yabai -m window --focus west\nresize < alt - h : yabai -m window --resize left:-20:0\n";
         let old = Trigger::combo(OPT, "H");
-        let after = edit_skhd(text, &old, "yabai -m window --focus west", "cmd + alt - j").unwrap();
+        let after = edit_skhd(text, &old, Default::default(), "yabai -m window --focus west", "cmd + alt - j").unwrap();
         assert_eq!(after, "# skhd\ncmd + alt - j : yabai -m window --focus west\nresize < alt - h : yabai -m window --resize left:-20:0\n");
-        let after = edit_skhd(text, &old, "yabai -m window --resize left:-20:0", "ctrl - h").unwrap();
+        let after = edit_skhd(text, &old, Default::default(), "yabai -m window --resize left:-20:0", "ctrl - h").unwrap();
         assert!(after.contains("resize < ctrl - h : yabai"));
-        assert!(edit_skhd(text, &old, "nothing", "ctrl - h").is_err());
+        assert!(edit_skhd(text, &old, Default::default(), "nothing", "ctrl - h").is_err());
     }
 
     #[test]
@@ -1161,9 +1217,9 @@ mod tests {
     #[test]
     fn skhd_refuses_duplicate_keys_and_multiline_commands() {
         let old = Trigger::combo(OPT, "H");
-        assert!(edit_skhd("alt - h : left\nalt - j : down\n", &old, "left", "alt - j").unwrap_err().contains("already uses"));
-        assert!(edit_skhd("alt - h : left\nalt - j ; resize\n", &old, "left", "alt - j").unwrap_err().contains("already uses"));
-        assert!(edit_skhd("alt - h : left\nalt - j -> : down\n", &old, "left", "alt - j").unwrap_err().contains("already uses"));
-        assert!(edit_skhd("alt - h : left \\\n next\n", &old, "left", "alt - j").unwrap_err().contains("continuations"));
+        assert!(edit_skhd("alt - h : left\nalt - j : down\n", &old, Default::default(), "left", "alt - j").unwrap_err().contains("already uses"));
+        assert!(edit_skhd("alt - h : left\nalt - j ; resize\n", &old, Default::default(), "left", "alt - j").unwrap_err().contains("already uses"));
+        assert!(edit_skhd("alt - h : left\nalt - j -> : down\n", &old, Default::default(), "left", "alt - j").unwrap_err().contains("already uses"));
+        assert!(edit_skhd("alt - h : left \\\n next\n", &old, Default::default(), "left", "alt - j").unwrap_err().contains("continuations"));
     }
 }
