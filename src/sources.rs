@@ -139,10 +139,15 @@ fn installed_apps_at(roots: impl IntoIterator<Item = PathBuf>, volumes: &Path) -
         let s = |k: &str| d.and_then(|d| d.get(k)).and_then(|v| v.as_string()).map(String::from);
         let Some(bundle) = s("CFBundleIdentifier").filter(|id| !id.trim().is_empty()) else { return };
         let bin = canon.join("Contents/MacOS");
-        let declared = s("CFBundleExecutable").filter(|name| Path::new(name).file_name() == Some(name.as_ref()));
-        if !declared.is_some_and(|name| bin.join(name).is_file())
-            && !std::fs::read_dir(bin).is_ok_and(|entries| entries.flatten().any(|e| e.path().is_file()))
-        {
+        let has_executable = match d.and_then(|info| info.get("CFBundleExecutable")) {
+            Some(value) => value.as_string().is_some_and(|name| {
+                Path::new(name).file_name() == Some(name.as_ref()) && bin.join(name).is_file()
+            }),
+            None => std::fs::read_dir(bin).is_ok_and(|entries| entries.flatten().any(|entry| {
+                !entry.file_name().as_encoded_bytes().starts_with(b".") && entry.path().is_file()
+            })),
+        };
+        if !has_executable {
             return;
         }
         let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -671,7 +676,16 @@ fn json_carbon_hotkey(v: &serde_json::Value, depth: usize) -> Option<Trigger> {
     let object = v.as_object()?;
     if let Some(code) = object.get("carbonKeyCode").or_else(|| object.get("keyCode")).and_then(|v| v.as_i64()) {
         let flags = object.get("carbonModifiers").or_else(|| object.get("modifiers")).and_then(|v| v.as_i64()).unwrap_or(0);
-        return Some(clean_trigger(mods_from_carbon(flags), keycode_key(code)?));
+        let key = keycode_key(code)?;
+        let mods = if object.contains_key("carbonModifiers") || (flags > 0 && flags < 0x10000) {
+            mods_from_carbon(flags)
+        } else {
+            mods_from_nsevent(flags)
+        };
+        if mods == 0 && !is_function_key(&key) {
+            return None;
+        }
+        return Some(clean_trigger(mods, key));
     }
     if depth >= 6 { return None; }
     object.values().find_map(|child| json_carbon_hotkey(child, depth + 1))
@@ -1268,6 +1282,7 @@ fn karabiner(home: &Path) -> Vec<Shortcut> {
         }
         for m in from.pointer("/modifiers/optional").and_then(|x| x.as_array()).into_iter().flatten() {
             let word = m.as_str()?;
+            if word.eq_ignore_ascii_case("caps_lock") { continue; }
             let bit = if word == "any" { CMD | OPT | CTRL | SHIFT | FN } else { modifier_word(word)? };
             let (left, right) = modifier_sides(word, bit);
             let (left, right) = if left | right == 0 { (bit, bit) } else { (left, right) };
@@ -2273,6 +2288,28 @@ mod tests {
     }
 
     #[test]
+    fn installed_apps_require_the_declared_executable() {
+        let root = tempfile::tempdir().unwrap();
+        for (name, declared, file) in [
+            ("Declared", Some("Tool"), "Tool"),
+            ("Missing", Some("Tool"), "Helper"),
+            ("Undeclared", None, "Tool"),
+            ("HiddenOnly", None, ".DS_Store"),
+        ] {
+            let contents = root.path().join(format!("{name}.app/Contents"));
+            fixture_file(&contents.join("MacOS").join(file), "");
+            let mut info = dict(vec![("CFBundleIdentifier", name.into())]);
+            if let Some(executable) = declared {
+                info.insert("CFBundleExecutable".into(), executable.into());
+            }
+            plist::Value::Dictionary(info).to_file_xml(contents.join("Info.plist")).unwrap();
+        }
+        let found = installed_apps_at([root.path().to_path_buf()], Path::new("/Volumes"));
+        let ids: BTreeSet<_> = found.iter().filter_map(|app| app.bundle.as_deref()).collect();
+        assert_eq!(ids, BTreeSet::from(["Declared", "Undeclared"]));
+    }
+
+    #[test]
     fn coreservices_agents_are_discovered_by_their_own_menu_preferences() {
         let root = tempfile::tempdir().unwrap();
         let agent = root.path().join("CoreServices/Agent.app");
@@ -2472,6 +2509,30 @@ mod tests {
         std::fs::write(config.join("karabiner/karabiner.json"), profile.to_string()).unwrap();
         let rows = karabiner(root.path());
         assert_eq!(rows.iter().map(|r| r.action.as_str()).collect::<Vec<_>>(), ["On by default"]);
+    }
+
+    #[test]
+    fn karabiner_imports_manipulators_with_optional_caps_lock() {
+        let home = tempfile::tempdir().unwrap();
+        fixture_file(&home.path().join(".config/karabiner/karabiner.json"), r#"{
+            "profiles": [{
+                "selected": true,
+                "complex_modifications": {"rules": [{
+                    "description": "Remap",
+                    "manipulators": [{
+                        "type": "basic",
+                        "from": {"key_code": "j", "modifiers": {
+                            "mandatory": ["left_command"], "optional": ["caps_lock"]
+                        }},
+                        "to": [{"key_code": "k"}]
+                    }]
+                }]}
+            }]
+        }"#);
+        let rows = karabiner(home.path());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].trigger, Trigger::combo(CMD, crate::layout::key_on("J")));
+        assert_eq!(rows[0].modifiers, ModifierConstraints { left: CMD, ..Default::default() });
     }
 
     #[test]
@@ -2759,6 +2820,17 @@ mod tests {
         assert_eq!(hotkey_name("hotkeyQuickCapture"), "Quick Capture");
         assert_eq!(hotkey_name("hotkey"), "Main hotkey");
         assert_eq!(hotkey_name("KeyboardShortcuts_toggleLauncher"), "Toggle Launcher");
+    }
+
+    #[test]
+    fn json_hotkeys_reject_empty_slots_and_decode_both_flag_formats() {
+        let read = |json: &str| hotkey_in_value(&plist::Value::String(json.into()));
+        assert_eq!(read(r#"{"keyCode": 0, "modifiers": 0}"#), None);
+        let command_a = Some(Trigger::combo(CMD, keycode_key(0).unwrap()));
+        assert_eq!(read(r#"{"keyCode": 0, "modifiers": 1048576}"#), command_a);
+        assert_eq!(read(r#"{"keyCode": 0, "modifiers": 256}"#), command_a);
+        assert_eq!(read(r#"{"carbonKeyCode": 0, "carbonModifiers": 256}"#), command_a);
+        assert_eq!(read(r#"{"keyCode": 122, "modifiers": 0}"#), Some(Trigger::combo(0, "F1")));
     }
 
     #[test]

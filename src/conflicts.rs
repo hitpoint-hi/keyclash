@@ -127,7 +127,9 @@ fn physical_groups(list: &[Shortcut], indices: &[usize], mods: u8) -> BTreeSet<V
                 list[i].modifiers.accepts_side(list[i].trigger.mods(), bit, side)).collect::<Vec<_>>())
         }).filter(|group| group.len() >= 2).collect();
     }
-    groups
+    groups.iter().filter(|group| !groups.iter().any(|other| {
+        other.len() > group.len() && group.iter().all(|i| other.contains(i))
+    })).cloned().collect()
 }
 
 fn find_filtered(list: &[Shortcut], custom_only: bool, closed: Option<&HashSet<String>>) -> Vec<Conflict> {
@@ -196,13 +198,8 @@ fn classify_chord(list: &[Shortcut], t: &Trigger, idx: &[usize], closed: Option<
     let every: Vec<_> = idx.iter().copied().filter(|&i| list[i].bundle.as_deref() == Some("*")).collect();
     if idx.iter().any(|&i| list[i].app_context.is_some()) {
         contextual_conflicts(list, t, idx, closed, out);
-    } else if let Some(conflict) = classify(list, t, idx, false, closed) {
-        if conflict.kind == Kind::Shared && !every.is_empty() {
-            let ordinary: Vec<_> = idx.iter().copied().filter(|i| !every.contains(i)).collect();
-            out.extend(classify(list, t, &ordinary, false, closed));
-        } else {
-            out.push(conflict);
-        }
+    } else {
+        out.extend(classify(list, t, idx, false, closed));
     }
     let mut menus_by_owner = BTreeMap::new();
     for &i in idx {
@@ -214,7 +211,7 @@ fn classify_chord(list: &[Shortcut], t: &Trigger, idx: &[usize], closed: Option<
     for (owner, mut members) in menus_by_owner {
         if closed.is_some_and(|nr| bundle_is_closed(nr, &owner)) { continue; }
         let overrides: Vec<_> = every.iter().copied().filter(|&i| members.iter().any(|&j|
-            !crate::scan::override_matches(&list[i], &list[j]))).collect();
+            !list[j].retained_menu && !crate::scan::override_matches(&list[i], &list[j]))).collect();
         members.extend(overrides);
         members.sort_unstable();
         if let Some(duplicate) = classify(list, t, &members, true, closed)
@@ -252,6 +249,10 @@ fn classify(list: &[Shortcut], t: &Trigger, idx: &[usize], same_app: bool, close
     } else {
         Kind::InsideApp
     };
+    if kind == Kind::Shared && idx.iter().any(|&i| list[i].bundle.as_deref() == Some("*")) {
+        let ordinary: Vec<_> = idx.iter().copied().filter(|&i| list[i].bundle.as_deref() != Some("*")).collect();
+        return classify(list, t, &ordinary, same_app, closed);
+    }
     if kind == Kind::InsideApp {
         if all_owners.len() == 1 && closed.is_some_and(|nr| all_owners.iter().any(|id| bundle_is_closed(nr, id))) {
             return None;
@@ -260,10 +261,12 @@ fn classify(list: &[Shortcut], t: &Trigger, idx: &[usize], same_app: bool, close
         members.retain(|&i| !list[i].retained_menu);
         let distinct_actions = members.iter().enumerate().any(|(at, &i)| members[at + 1..].iter().any(|&j| {
             let (a, b) = (&list[i], &list[j]);
-            if a.owner() != b.owner() { return true; }
+            let a_every = a.bundle.as_deref() == Some("*");
+            let b_every = b.bundle.as_deref() == Some("*");
+            if a.owner() != b.owner() && !a_every && !b_every { return true; }
             !a.action.eq_ignore_ascii_case(&b.action)
-                && !(crate::scan::menu_override(a) && crate::scan::override_matches(a, b))
-                && !(crate::scan::menu_override(b) && crate::scan::override_matches(b, a))
+                && !((a_every || crate::scan::menu_override(a)) && crate::scan::override_matches(a, b))
+                && !((b_every || crate::scan::menu_override(b)) && crate::scan::override_matches(b, a))
         }));
         if !distinct_actions { return None; }
     }
@@ -410,12 +413,58 @@ mod tests {
     }
 
     #[test]
+    fn retained_menus_do_not_make_an_every_app_override_a_duplicate() {
+        let chord = Trigger::combo(CTRL | SHIFT, "G");
+        let every = sc("*", "Capture", chord.clone(), Scope::App);
+        let current = sc("Screenshot", "Capture", chord.clone(), Scope::App);
+        let mut retained = sc("Screenshot", "Select Area", chord, Scope::App);
+        retained.retained_menu = true;
+
+        assert!(find(&[every, current, retained]).is_empty());
+    }
+
+    #[test]
+    fn contextual_groups_match_every_app_menu_paths_and_omit_them_from_shared() {
+        let chord = Trigger::combo(CTRL | SHIFT, "G");
+        let every = sc("*", "File->Capture", chord.clone(), Scope::App);
+        let menu = |app| sc(app, "Capture", chord.clone(), Scope::App).detail("File › Capture");
+        let scoped = menu("Screenshot").in_apps(AppContext::Only(vec!["Screenshot".into()]));
+        let groups = find(&[every, menu("Screenshot"), menu("Preview"), scoped]);
+        assert_eq!(groups.iter().map(|g| (g.kind, g.members.as_slice())).collect::<Vec<_>>(), [
+            (Kind::Shared, &[1, 2][..]),
+        ]);
+    }
+
+    #[test]
     fn an_either_side_binding_does_not_join_disjoint_sides_in_one_group() {
         let chord = Trigger::combo(CMD, "J");
         let rows = [("Left", CMD, 0), ("Either", 0, 0), ("Right", 0, CMD)].map(|(name, left, right)|
             sc(name, name, chord.clone(), Scope::Global).with_modifiers(ModifierConstraints { left, right, ..Default::default() }));
         let members: BTreeSet<_> = find(&rows).into_iter().map(|g| g.members).collect();
         assert_eq!(members, BTreeSet::from([vec![0, 1], vec![1, 2]]));
+    }
+
+    #[test]
+    fn clashes_omit_strict_subsets_of_physical_groups() {
+        let chord = Trigger::combo(CMD, "J");
+        let row = |name| sc(name, name, chord.clone(), Scope::Global);
+        let left = row("Left").with_modifiers(ModifierConstraints { left: CMD, ..Default::default() });
+        let groups = find(&[left, row("Either1"), row("Either2")]);
+        assert_eq!(groups.iter().map(|g| (g.kind, g.members.as_slice())).collect::<Vec<_>>(), [
+            (Kind::Clash, &[0, 1, 2][..]),
+        ]);
+    }
+
+    #[test]
+    fn same_modifier_conflicts_omit_strict_subsets_of_physical_groups() {
+        let left = sc("Left", "Hold", Trigger::ModHold { mods: CMD }, Scope::Global)
+            .with_modifiers(ModifierConstraints { left: CMD, ..Default::default() });
+        let either1 = sc("Either1", "Tap", Trigger::ModTap { mods: CMD, taps: 1 }, Scope::Global);
+        let either2 = sc("Either2", "Double tap", Trigger::ModTap { mods: CMD, taps: 2 }, Scope::Global);
+        let groups = find(&[left, either1, either2]);
+        assert_eq!(groups.iter().map(|g| (g.kind, g.members.as_slice())).collect::<Vec<_>>(), [
+            (Kind::SameModifier, &[0, 1, 2][..]),
+        ]);
     }
 
     #[test]

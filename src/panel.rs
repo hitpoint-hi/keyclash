@@ -210,11 +210,13 @@ pub fn taken_by(all: &[Shortcut], bundle: &str, not_running: &HashSet<String>) -
     let mut m = HashMap::new();
     for s in all.iter().filter(|s| other_tool_hotkey_applies(s, bundle)
         && !s.estimated && !s.passthrough && !crate::conflicts::idle_tool(s, not_running)) {
-        m.entry(s.trigger.clone()).or_insert_with(Vec::new).push(Taker {
-            app: s.app.clone(),
-            text: format!("{}: {}", s.app, s.action),
-            macos_action: (s.bundle.as_deref() == Some(crate::sources::MACOS)).then(|| s.action.to_lowercase()),
-        });
+        for chord in s.modifiers.chords(&s.trigger) {
+            m.entry(chord).or_insert_with(Vec::new).push(Taker {
+                app: s.app.clone(),
+                text: format!("{}: {}", s.app, s.action),
+                macos_action: (s.bundle.as_deref() == Some(crate::sources::MACOS)).then(|| s.action.to_lowercase()),
+            });
+        }
     }
     m
 }
@@ -1354,6 +1356,16 @@ mod tests {
         assert!(taken[&t][0].blocks("Centre Text"));
         assert!(taken[&Trigger::combo(OPT, "T")][0].blocks("Aspect Ratio Grid"));
         assert_eq!(taken[&Trigger::combo(OPT, "T")][0].app, "OmniWM");
+    }
+
+    #[test]
+    fn taken_keys_include_chords_with_optional_modifiers() {
+        let optional = CMD | OPT | CTRL | SHIFT | FN;
+        let remap = Shortcut::new("Karabiner", "Remap", Trigger::combo(0, "T"), Scope::Global, Origin::KeyRemap)
+            .with_modifiers(ModifierConstraints { optional_left: optional, optional_right: optional, ..Default::default() });
+        let taken = taken_by(&[remap], "com.apple.finder", &HashSet::new());
+        assert_eq!(taken.len(), 32);
+        assert_eq!(taken[&Trigger::combo(OPT | SHIFT, "T")][0].app, "Karabiner");
     }
 
     #[test]
