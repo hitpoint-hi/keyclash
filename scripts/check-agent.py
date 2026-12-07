@@ -18,7 +18,9 @@ def main():
         config.parent.mkdir(parents=True)
         original = '# disposable fixture\nctrl + alt - f18 : echo keyclash-agent-fixture\n'
         config.write_text(original)
-        env = dict(os.environ, KEYCLASH_DATA_DIR=str(root / 'data'), XDG_CONFIG_HOME=str(root / 'config'))
+        (root / 'skhd').symlink_to('/usr/bin/true')
+        env = dict(os.environ, KEYCLASH_DATA_DIR=str(root / 'data'), XDG_CONFIG_HOME=str(root / 'config'),
+                   PATH=os.pathsep.join([str(root), os.environ.get('PATH', '')]))
 
         def cli(*args, success=True):
             run = subprocess.run([str(binary), *args], env=env, capture_output=True, text=True, timeout=45)

@@ -1,4 +1,4 @@
-use super::{BTT, keys, result, row};
+use super::{keys, result, row};
 use crate::keys::mods_from_nsevent;
 use crate::model::{AppContext, Scope, Shortcut, SourceNote, Trigger};
 use rusqlite::{Connection, OpenFlags, Row};
@@ -14,7 +14,7 @@ const APP: &str = "BetterTouchTool";
 const GLOBAL: &str = "BT.G";
 const STORE_PREFIX: &str = "btt_data_store.version_";
 
-pub(super) fn read(dir: &Path, prefs: &Path) -> Option<(Vec<Shortcut>, SourceNote)> {
+pub(super) fn read(dir: &Path, preferences: &Path, bundle: &str) -> Option<(Vec<Shortcut>, SourceNote)> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
@@ -25,14 +25,15 @@ pub(super) fn read(dir: &Path, prefs: &Path) -> Option<(Vec<Shortcut>, SourceNot
         p.file_name().and_then(|s| s.to_str()).is_some_and(is_store_name)
     };
     let mut stores = entries.iter().filter(|p| store_name(p) && p.is_file());
-    let named_store = active_store(prefs);
+    let prefs = preferences.join(format!("{bundle}.plist"));
+    let named_store = active_store(&prefs);
     let store = if let Some(name) = named_store.as_deref() {
         dir.join(name)
     } else {
         match (stores.next(), stores.next()) {
             (Some(path), None) => path.clone(),
             (Some(_), Some(_)) => return Some(result(APP, vec![], "Active BetterTouchTool database could not be identified", false)),
-            (None, _) => return read_exports(&entries),
+            (None, _) => return read_exports(&entries, bundle),
         }
     };
     if !store.is_file() {
@@ -44,7 +45,7 @@ pub(super) fn read(dir: &Path, prefs: &Path) -> Option<(Vec<Shortcut>, SourceNot
     {
         return Some(result(APP, vec![], "BetterTouchTool is disabled in preferences", true));
     }
-    Some(match with_snapshot(&store, |db| database_rows(db, &store)) {
+    Some(match with_snapshot(&store, |db| database_rows(db, &store, bundle)) {
         Ok(rows) => result(APP, rows, "Enabled keyboard shortcuts from the BetterTouchTool database", true),
         Err(_) => result(APP, vec![], "BetterTouchTool database unavailable, changing, or using an unsupported schema", false),
     })
@@ -161,7 +162,7 @@ const GLOBAL_EXCLUSIONS: &str = "
           )
        )";
 
-fn database_rows(db: &Connection, path: &Path) -> rusqlite::Result<Vec<Shortcut>> {
+fn database_rows(db: &Connection, path: &Path, owner: &str) -> rusqlite::Result<Vec<Shortcut>> {
     let mut query = db.prepare(GLOBAL_EXCLUSIONS)?;
     let mut exclusions = Vec::new();
     let mut records = query.query([])?;
@@ -180,7 +181,7 @@ fn database_rows(db: &Connection, path: &Path) -> rusqlite::Result<Vec<Shortcut>
         let entry = groups.entry(id).or_insert_with(|| {
             let action = column_text(record, 3).or_else(|| column_text(record, 4)).unwrap_or("Keyboard shortcut");
             let preset = column_text(record, 5).unwrap_or("Unnamed preset");
-            let shortcut = btt_row(action, preset, trigger, path);
+            let shortcut = btt_row(owner, action, preset, trigger, path);
             (shortcut, Vec::new(), false, false)
         });
         let (_, bundles, global, restricted) = entry;
@@ -242,11 +243,11 @@ fn btt_keys(code: i64, flags: i64) -> Option<Trigger> {
     keys(code, mods_from_nsevent(flags))
 }
 
-fn btt_row(action: &str, preset: &str, trigger: Trigger, path: &Path) -> Shortcut {
-    row(APP, BTT, action, trigger, path).detail(format!("{} · {preset} › {action}", path.display()))
+fn btt_row(owner: &str, action: &str, preset: &str, trigger: Trigger, path: &Path) -> Shortcut {
+    row(APP, owner, action, trigger, path).detail(format!("{} · {preset} › {action}", path.display()))
 }
 
-fn read_exports(entries: &[PathBuf]) -> Option<(Vec<Shortcut>, SourceNote)> {
+fn read_exports(entries: &[PathBuf], owner: &str) -> Option<(Vec<Shortcut>, SourceNote)> {
     let mut exports: Vec<_> = entries.iter()
         .filter(|path| path.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "bttpreset" | "json")))
         .filter(|path| path.is_file())
@@ -259,7 +260,7 @@ fn read_exports(entries: &[PathBuf]) -> Option<(Vec<Shortcut>, SourceNote)> {
         had_presets |= path.extension().is_some_and(|ext| ext == "bttpreset");
         let Some(mut exported) = fs::read(path).ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .and_then(|doc| parse_export(&doc, path)) else { continue };
+            .and_then(|doc| parse_export(&doc, path, owner)) else { continue };
         read = true;
         rows.append(&mut exported);
     }
@@ -293,7 +294,7 @@ fn has_condition(value: Option<&Value>) -> bool {
     }
 }
 
-fn parse_export(doc: &Value, path: &Path) -> Option<Vec<Shortcut>> {
+fn parse_export(doc: &Value, path: &Path, owner: &str) -> Option<Vec<Shortcut>> {
     let apps = doc.get("BTTPresetContent")?.as_array()?;
     let preset = doc.get("BTTPresetName")?.as_str()?;
     let mut rows = Vec::new();
@@ -323,7 +324,7 @@ fn parse_export(doc: &Value, path: &Path) -> Option<Vec<Shortcut>> {
             continue;
         }
         for record in group.get("BTTTriggers").and_then(Value::as_array).into_iter().flatten() {
-            if let Some(shortcut) = export_row(record, preset, path, bundle, conditional, &exclusions) {
+            if let Some(shortcut) = export_row(record, preset, path, owner, bundle, conditional, &exclusions) {
                 rows.push(shortcut);
             }
         }
@@ -335,6 +336,7 @@ fn export_row(
     record: &Value,
     preset: &str,
     path: &Path,
+    owner: &str,
     bundle: &str,
     conditional: bool,
     exclusions: &[String],
@@ -349,7 +351,7 @@ fn export_row(
     let action = ["BTTAdditionalNotes", "BTTTriggerTypeDescription", "BTTPredefinedActionName"]
         .iter().find_map(|key| record.get(key)?.as_str().map(str::trim).filter(|s| !s.is_empty()))
         .unwrap_or("Keyboard shortcut");
-    let shortcut = btt_row(action, preset, trigger, path).estimated(true);
+    let shortcut = btt_row(owner, action, preset, trigger, path).estimated(true);
     let conditional = conditional || has_condition(record.get("BTTTriggerConditions"));
     let bundles = if !conditional && is_bundle(bundle) { vec![bundle.to_string()] } else { vec![] };
     scoped(shortcut, bundles, !conditional && bundle == GLOBAL, conditional, exclusions)
