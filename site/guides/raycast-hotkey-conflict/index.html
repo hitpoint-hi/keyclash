@@ -11,18 +11,18 @@
     <meta property="og:title" content="Fix Raycast Hotkey Conflicts on macOS" />
     <meta property="og:description" content="Find what blocks a Raycast hotkey. Check Spotlight, Input Sources, Services, and window manager settings, then test the exact keys again." />
     <meta property="og:url" content="https://keyclash.app/guides/raycast-hotkey-conflict/" />
-    <meta property="og:image" content="https://keyclash.app/share.jpg?v=0.1.5" />
+    <meta property="og:image" content="https://keyclash.app/share.jpg?v=0.1.6" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
     <meta property="og:image:alt" content="Keyclash for Mac social preview" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="Fix Raycast Hotkey Conflicts on macOS" />
     <meta name="twitter:description" content="Find what blocks a Raycast hotkey. Check Spotlight, Input Sources, Services, and window manager settings, then test the exact keys again." />
-    <meta name="twitter:image" content="https://keyclash.app/share.jpg?v=0.1.5" />
+    <meta name="twitter:image" content="https://keyclash.app/share.jpg?v=0.1.6" />
     <meta name="twitter:image:alt" content="Keyclash for Mac social preview" />
     <link rel="icon" href="/logo-192.png" type="image/png" />
-    <link rel="stylesheet" href="/homepage.css?v=0.1.5" />
-    <link rel="stylesheet" href="/guides/guides.css?v=0.1.5" />
+    <link rel="stylesheet" href="/homepage.css?v=0.1.6" />
+    <link rel="stylesheet" href="/guides/guides.css?v=0.1.6" />
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
@@ -33,7 +33,7 @@
             "headline": "Fix a Raycast hotkey conflict",
             "description": "Find what blocks a Raycast hotkey. Check Spotlight, Input Sources, Services, and window manager settings, then test the exact keys again.",
             "mainEntityOfPage": "https://keyclash.app/guides/raycast-hotkey-conflict/",
-            "image": "https://keyclash.app/share.jpg?v=0.1.5",
+            "image": "https://keyclash.app/share.jpg?v=0.1.6",
             "datePublished": "2026-12-04",
             "dateModified": "2026-12-04",
             "author": {
@@ -97,8 +97,8 @@
           Its keyboard map can suggest other combinations to test.
         </p>
         <p>
-          Keyclash has no parser for Raycast’s internal hotkey data. Check Raycast Settings for Raycast’s own assignments.
-          <a href="https://github.com/hitpoint-hi/keyclash/issues/13">Issue #13</a> tracks read-only parsers for Raycast, BetterTouchTool, and Keyboard Maestro.
+          Keyclash reads Raycast's launcher hotkey when it is stored in plaintext preferences.
+          Check Raycast Settings for command and extension hotkeys.
         </p>
       </article>
       <section class="guide-cta" aria-labelledby="download">
