@@ -9,6 +9,7 @@ use crate::model::{AppInfo, Origin, Scope, Shortcut, SourceNote, Trigger};
 use std::path::Path;
 
 pub const BTT: &str = "com.hegenberg.BetterTouchTool";
+pub const BTT_SETAPP: &str = "com.hegenberg.bettertouchtool-setapp";
 pub const KM: &str = "com.stairways.keyboardmaestro.editor";
 pub const RAYCAST: &str = "com.raycast.macos";
 
@@ -20,8 +21,8 @@ pub fn read(home: &Path, apps: &[AppInfo]) -> Vec<(Vec<Shortcut>, SourceNote)> {
     if crate::sources::has_app(apps, KM) {
         sources.extend(keyboard_maestro::read(&support.join("Keyboard Maestro/Keyboard Maestro Macros.plist")));
     }
-    if crate::sources::has_app(apps, BTT) {
-        sources.extend(better_touch_tool::read(&support.join("BetterTouchTool"), &preferences.join(format!("{BTT}.plist"))));
+    if let Some(bundle) = [BTT, BTT_SETAPP].into_iter().find(|id| crate::sources::has_app(apps, id)) {
+        sources.extend(better_touch_tool::read(&support.join("BetterTouchTool"), &preferences, bundle));
     }
     if crate::sources::has_app(apps, RAYCAST) {
         sources.extend(raycast::read(&preferences.join(format!("{RAYCAST}.plist")), &support.join(RAYCAST)));

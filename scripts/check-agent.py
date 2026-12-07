@@ -20,7 +20,7 @@ def main():
         config.write_text(original)
         (root / 'skhd').symlink_to('/usr/bin/true')
         env = dict(os.environ, KEYCLASH_DATA_DIR=str(root / 'data'), XDG_CONFIG_HOME=str(root / 'config'),
-                   PATH=os.pathsep.join([str(root), os.environ['PATH']]))
+                   PATH=os.pathsep.join([str(root), os.environ.get('PATH', '')]))
 
         def cli(*args, success=True):
             run = subprocess.run([str(binary), *args], env=env, capture_output=True, text=True, timeout=45)

@@ -88,15 +88,17 @@ fn int_of(v: &plist::Value) -> Option<i64> {
 // ---------------------------------------------------------------- installed apps
 
 pub fn installed_apps() -> Vec<AppInfo> {
-    let h = home();
-    let roots = [
+    installed_apps_at([
         PathBuf::from("/Applications"),
         PathBuf::from("/Applications/Utilities"),
         PathBuf::from("/System/Applications"),
         PathBuf::from("/System/Applications/Utilities"),
         PathBuf::from("/System/Library/CoreServices/Finder.app"),
-        h.join("Applications"),
-    ];
+        home().join("Applications"),
+    ])
+}
+
+fn installed_apps_at(roots: impl IntoIterator<Item = PathBuf>) -> Vec<AppInfo> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut add = |p: PathBuf, out: &mut Vec<AppInfo>| {
@@ -130,7 +132,9 @@ pub fn installed_apps() -> Vec<AppInfo> {
             let p = e.path();
             if p.extension().is_some_and(|e| e == "app") {
                 add(p, &mut out);
-            } else if p.is_dir() && !p.to_string_lossy().ends_with("Utilities") {
+            } else if !e.file_name().as_encoded_bytes().starts_with(b".")
+                && p.is_dir() && !p.to_string_lossy().ends_with("Utilities")
+            {
                 // One folder level down ("Adobe Acrobat DC/…app").
                 if let Ok(inner) = std::fs::read_dir(&p) {
                     for ie in inner.flatten() {
@@ -176,7 +180,7 @@ pub fn app_name_for(apps: &[AppInfo], bundle: &str) -> String {
 }
 
 pub(crate) fn has_app(apps: &[AppInfo], bundle: &str) -> bool {
-    apps.iter().any(|a| a.bundle.as_deref() == Some(bundle))
+    apps.iter().any(|a| a.bundle.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(bundle)))
 }
 
 // ---------------------------------------------------------------- macOS shortcuts
@@ -434,16 +438,36 @@ pub(crate) const SERVICES_DETAIL: &str = "pbs.plist › NSServicesStatus";
 
 /// User-assigned shortcuts for Services and Quick Actions.
 pub fn services_shortcuts(apps: &[AppInfo]) -> (Vec<Shortcut>, SourceNote) {
-    services_shortcuts_at(apps, &home().join("Library/Preferences/pbs.plist"))
+    let library = home().join("Library");
+    services_shortcuts_at(
+        apps,
+        &library.join("Preferences/pbs.plist"),
+        &[&library.join("Services"), Path::new("/Library/Services")],
+    )
 }
 
-fn services_shortcuts_at(apps: &[AppInfo], path: &Path) -> (Vec<Shortcut>, SourceNote) {
+fn standalone_service_ids(dirs: &[&Path]) -> HashSet<String> {
+    dirs.iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("service")))
+        .filter_map(|path| {
+            let info = read_plist(&path.join("Contents/Info.plist"))?;
+            Some(info.as_dictionary()?.get("CFBundleIdentifier")?.as_string()?.to_ascii_lowercase())
+        })
+        .collect()
+}
+
+fn services_shortcuts_at(apps: &[AppInfo], path: &Path, service_dirs: &[&Path]) -> (Vec<Shortcut>, SourceNote) {
     let (shortcuts, status, ok) = match plist::Value::from_file(path) {
         Ok(plist::Value::Dictionary(prefs)) => match prefs.get("NSServicesStatus") {
             Some(plist::Value::Dictionary(entries)) => {
+                let standalone = standalone_service_ids(service_dirs);
                 let shortcuts = entries
                     .iter()
-                    .filter_map(|(name, value)| service_shortcut(apps, name, value.as_dictionary()?))
+                    .filter_map(|(name, value)| service_shortcut(apps, &standalone, name, value.as_dictionary()?))
                     .collect();
                 (shortcuts, "Read from pbs.plist (NSServicesStatus)", true)
             }
@@ -459,7 +483,12 @@ fn services_shortcuts_at(apps: &[AppInfo], path: &Path) -> (Vec<Shortcut>, Sourc
     (shortcuts, note)
 }
 
-fn service_shortcut(apps: &[AppInfo], name: &str, entry: &plist::Dictionary) -> Option<Shortcut> {
+fn service_shortcut(
+    apps: &[AppInfo],
+    standalone: &HashSet<String>,
+    name: &str,
+    entry: &plist::Dictionary,
+) -> Option<Shortcut> {
     let modes = entry.get("presentation_modes").and_then(plist::Value::as_dictionary);
     let services = modes.and_then(|m| m.get("ServicesMenu")).or_else(|| entry.get("enabled_services_menu"));
     let context = modes.and_then(|m| m.get("ContextMenu")).or_else(|| entry.get("enabled_context_menu"));
@@ -494,6 +523,12 @@ fn service_shortcut(apps: &[AppInfo], name: &str, entry: &plist::Dictionary) -> 
     let bundle = (provider.contains('.') && provider.split('.').all(|part| {
         !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     })).then_some(provider);
+    if bundle.is_some_and(|id| {
+        let lower = id.to_ascii_lowercase();
+        !lower.starts_with("com.apple.") && !has_app(apps, id) && !standalone.contains(&lower)
+    }) {
+        return None;
+    }
     let app = bundle.map(|id| app_name_for(apps, id)).unwrap_or_else(|| "macOS Services".into());
     Some(Shortcut::new(&app, action, trigger, Scope::Global, Origin::SystemSettings)
         .bundle(bundle)
@@ -939,13 +974,13 @@ const WISPR_FLOW: &str = "com.electron.wispr-flow";
 
 pub fn tool_config_shortcuts(apps: &[AppInfo], home: &Path) -> Vec<Shortcut> {
     let mut rows = Vec::new();
-    if has_app(apps, crate::remap::AEROSPACE) {
+    if has_app(apps, crate::remap::AEROSPACE) || has_app(apps, "bobko.aerospace.debug") {
         rows.extend(aerospace(home));
     }
-    if has_app(apps, crate::remap::OMNIWM) {
+    if has_app(apps, crate::remap::OMNIWM) || has_app(apps, "com.barut.OmniWM.dev") {
         rows.extend(omniwm(home));
     }
-    if has_app(apps, KARABINER) {
+    if has_app(apps, KARABINER) || has_app(apps, "org.pqrs.Karabiner-Elements.Preferences") {
         rows.extend(karabiner(home));
     }
     if has_app(apps, WISPR_FLOW) {
@@ -958,9 +993,15 @@ pub fn tool_config_shortcuts(apps: &[AppInfo], home: &Path) -> Vec<Shortcut> {
 pub fn skhd() -> Vec<Shortcut> {
     let h = home();
     let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| h.join(".config"));
-    // Finder-launched apps may not inherit Homebrew's bin directory in PATH.
+    // Finder-launched apps may not inherit package-manager and user bin directories in PATH.
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let bins = std::env::split_paths(&path).chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    let user_profile = std::env::var_os("USER")
+        .filter(|user| !user.is_empty())
+        .map(|user| Path::new("/etc/profiles/per-user").join(user).join("bin"));
+    let bins = std::env::split_paths(&path)
+        .chain(["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/run/current-system/sw/bin"].map(PathBuf::from))
+        .chain([".nix-profile/bin", ".local/bin", "bin", ".cargo/bin"].map(|dir| h.join(dir)))
+        .chain(user_profile);
     skhd_at(&h, &xdg, bins)
 }
 
@@ -1538,7 +1579,7 @@ fn editor_keybindings(apps: &[AppInfo], home: &Path) -> Vec<Shortcut> {
         ("Code", "com.microsoft.VSCode"),
         ("Windsurf", "com.exafunction.windsurf"),
     ] {
-        let Some(app) = apps.iter().find(|a| a.bundle.as_deref() == Some(bundle)) else { continue };
+        let Some(app) = apps.iter().find(|a| a.bundle.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(bundle))) else { continue };
         let p = home.join(format!("Library/Application Support/{folder}/User/keybindings.json"));
         let Ok(text) = std::fs::read_to_string(&p) else { continue };
         let clean: String = text.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
@@ -2022,6 +2063,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn installed_apps_ignore_hidden_updater_directories() {
+        let root = tempfile::tempdir().unwrap();
+        for (path, bundle) in [
+            ("Tools/Editor.app", "org.example.Editor"),
+            (".keyclash-update-123/Old Editor.app", "org.example.RemovedEditor"),
+        ] {
+            let contents = root.path().join(path).join("Contents");
+            std::fs::create_dir_all(&contents).unwrap();
+            plist::Value::Dictionary(dict(vec![("CFBundleIdentifier", bundle.into())]))
+                .to_file_xml(contents.join("Info.plist")).unwrap();
+        }
+        let apps = installed_apps_at([root.path().to_owned()]);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].bundle.as_deref(), Some("org.example.Editor"));
+    }
+
+    #[test]
     fn tool_configs_only_contribute_shortcuts_for_their_installed_owner() {
         let home = tempfile::tempdir().unwrap();
         let bindings = r#"[{"key":"cmd+f","command":"find"}]"#;
@@ -2043,9 +2101,19 @@ mod tests {
         let helper = AppInfo { name: "AeroSpace Helper".into(), bundle: Some("example.helper".into()), ..Default::default() };
         assert!(tool_config_shortcuts(&[helper], home.path()).is_empty());
         for (owner, _, _) in fixtures {
-            let app = AppInfo { name: "Renamed app".into(), bundle: Some(owner.into()), ..Default::default() };
+            let app = AppInfo { name: "Renamed app".into(), bundle: Some(owner.to_ascii_lowercase()), ..Default::default() };
             let rows = tool_config_shortcuts(&[app], home.path());
             assert_eq!(rows.len(), 1, "{owner}");
+            assert_eq!(rows[0].owner(), owner);
+        }
+        for (variant, owner) in [
+            ("bobko.aerospace.debug", crate::remap::AEROSPACE),
+            ("com.barut.OmniWM.dev", crate::remap::OMNIWM),
+            ("org.pqrs.Karabiner-Elements.Preferences", KARABINER),
+        ] {
+            let app = AppInfo { bundle: Some(variant.into()), ..Default::default() };
+            let rows = tool_config_shortcuts(&[app], home.path());
+            assert_eq!(rows.len(), 1, "{variant}");
             assert_eq!(rows[0].owner(), owner);
         }
     }
@@ -2080,27 +2148,37 @@ mod tests {
         ]));
         prefs.to_file_xml(root.join(&filename)).unwrap();
         prefs.to_file_xml(container.join(&filename)).unwrap();
-        let global = plist::Value::Dictionary(dict(vec![("NSUserKeyEquivalents",
+        let menu_overrides = plist::Value::Dictionary(dict(vec![("NSUserKeyEquivalents",
             plist::Value::Dictionary(dict(vec![("Print", "@p".into())])))]));
-        global.to_file_xml(root.join(".GlobalPreferences.plist")).unwrap();
+        menu_overrides.to_file_xml(root.join(".GlobalPreferences.plist")).unwrap();
+        menu_overrides.to_file_xml(root.join("com.apple.Preview.plist")).unwrap();
 
         let flat = |apps: &[AppInfo]| settings_shortcuts_at(apps, root).0;
         let sandbox = |apps: &[AppInfo]| container_settings_at(apps, &HashSet::new(), root).0;
-        assert_eq!(flat(&[]).iter().map(Shortcut::owner).collect::<Vec<_>>(), ["*"]);
+        let unowned = flat(&[]);
+        assert_eq!(unowned.len(), 2);
+        for owner in ["*", "com.apple.Preview"] {
+            let row = unowned.iter().find(|row| row.owner() == owner).unwrap();
+            assert_eq!(row.action, "Print");
+            assert_eq!(row.trigger, Trigger::combo(CMD, "P"));
+        }
         assert!(sandbox(&[]).is_empty());
-        for rows in [flat(std::slice::from_ref(&app)), sandbox(&[app])] {
-            assert!(rows.iter().any(|row| row.owner() == domain && row.scope == Scope::Global));
+        let mixed_case_app = AppInfo { bundle: Some("org.Example.keyclashFixture".into()), ..app.clone() };
+        for rows in [flat(&[mixed_case_app]), sandbox(&[app])] {
+            assert!(rows.iter().any(|row| row.owner() == domain && row.app == "Fixture" && row.scope == Scope::Global));
         }
     }
 
     #[test]
     fn services_reader_reports_enabled_shortcuts_and_their_providers() {
-        let apps = [
-            AppInfo { name: "Terminal Display Name".into(), bundle: Some("com.apple.Terminal".into()), ..Default::default() },
-            AppInfo { name: "Tools Extension".into(), bundle: Some("com.example.Tools_Ext".into()), ..Default::default() },
-        ];
+        let apps = [AppInfo { name: "Tools Extension".into(), bundle: Some("com.example.tools_ext".into()), ..Default::default() }];
+        let service_dir = tempfile::tempdir().unwrap();
+        let contents = service_dir.path().join("Example Tools.service/Contents");
+        std::fs::create_dir_all(&contents).unwrap();
+        plist::Value::Dictionary(dict(vec![("CFBundleIdentifier", "com.example.serviceprovider".into())]))
+            .to_file_xml(contents.join("Info.plist")).unwrap();
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pbs-services.plist");
-        let (shortcuts, note) = services_shortcuts_at(&apps, &fixture);
+        let (shortcuts, note) = services_shortcuts_at(&apps, &fixture, &[service_dir.path()]);
         assert!(note.ok);
         let mut actions: Vec<_> = shortcuts.iter().map(|s| s.action.as_str()).collect();
         actions.sort_unstable();
@@ -2120,7 +2198,7 @@ mod tests {
 
         let find = |action| shortcuts.iter().find(|s| s.action == action).unwrap();
         let terminal = find("Search man Page Index in Terminal");
-        assert_eq!(terminal.app, "Terminal Display Name");
+        assert_eq!(terminal.app, "Terminal");
         assert_eq!(terminal.bundle.as_deref(), Some("com.apple.Terminal"));
         assert_eq!(terminal.trigger, Trigger::combo(CMD | SHIFT, "A"));
 
@@ -2142,6 +2220,13 @@ mod tests {
         let workflow = find("Unsigned Presentation Flag");
         assert_eq!(workflow.app, "macOS Services");
         assert_eq!(workflow.bundle, None);
+
+        let (without_providers, note) = services_shortcuts_at(&[], &fixture, &[]);
+        assert!(note.ok);
+        assert_eq!(note.count, 4);
+        assert!(!without_providers.iter().any(|s| {
+            matches!(s.bundle.as_deref(), Some("com.example.Tools_Ext" | "com.example.ServiceProvider"))
+        }));
     }
 
     #[test]
@@ -2149,13 +2234,14 @@ mod tests {
         let name = "com.apple.Terminal - Search man Page Index in Terminal - searchManPages";
         let mut entry = plist::Dictionary::new();
         entry.insert("enabled_services_menu".into(), plist::Value::Boolean(true));
+        let standalone = HashSet::new();
 
         // Visibility settings alone do not turn the declared default into a custom shortcut.
-        assert!(service_shortcut(&[], name, &entry).is_none());
+        assert!(service_shortcut(&[], &standalone, name, &entry).is_none());
 
         // An explicit assignment counts even if it uses the same keys as the declared default.
         entry.insert("key_equivalent".into(), plist::Value::String("@$a".into()));
-        let shortcut = service_shortcut(&[], name, &entry).unwrap();
+        let shortcut = service_shortcut(&[], &standalone, name, &entry).unwrap();
         assert_eq!(shortcut.trigger, Trigger::combo(CMD | SHIFT, "A"));
         assert!(shortcut.is_custom());
     }
@@ -2163,7 +2249,7 @@ mod tests {
     #[test]
     fn services_reader_notes_an_absent_plist() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pbs-missing.plist");
-        let (shortcuts, note) = services_shortcuts_at(&[], &fixture);
+        let (shortcuts, note) = services_shortcuts_at(&[], &fixture, &[]);
         assert!(shortcuts.is_empty());
         assert_eq!(note.count, 0);
         assert!(note.ok);

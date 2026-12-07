@@ -69,7 +69,8 @@ pub fn fix_for(s: &Shortcut) -> Fix {
             how: format!("In the Keyboard Maestro Editor, select the macro \"{}\" and click its Hot Key Trigger field to record new keys.", s.action),
             action: app_action(),
         },
-        Origin::AppSettings if s.bundle.as_deref() == Some(crate::launchers::BTT) && !s.detail.starts_with("Settings key ") => Fix {
+        Origin::AppSettings if matches!(s.bundle.as_deref(), Some(crate::launchers::BTT | crate::launchers::BTT_SETAPP))
+            && !s.detail.starts_with("Settings key ") => Fix {
             label: "Open BetterTouchTool",
             how: format!("In BetterTouchTool, select Keyboard Shortcuts, choose All Apps or the target app, then select \"{}\" and record new keys in its trigger settings.", s.action),
             action: app_action(),

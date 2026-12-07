@@ -151,6 +151,45 @@ fn btt_closed_database_uses_the_store_named_in_preferences() {
 }
 
 #[test]
+fn btt_setapp_uses_its_preferences_and_shared_database_directory() {
+    let home = tempfile::tempdir().unwrap();
+    drop(create_store(home.path(), false));
+    let standalone_store = "btt_data_store.version_7_000_build_1";
+    fs::copy(store_path(home.path()), home.path().join(BTT_DIR).join(standalone_store)).unwrap();
+    for (bundle, store) in [
+        ("com.hegenberg.bettertouchtool-setapp", STORE),
+        (BTT, standalone_store),
+    ] {
+        let prefs = format!("Library/Preferences/{bundle}.plist");
+        let xml = format!("<plist version=\"1.0\"><dict><key>BTTLastSuccessfullyOpenedDataStore</key><string>{store}</string></dict></plist>");
+        put(home.path(), &prefs, xml.as_bytes());
+    }
+
+    assert!(read(home.path(), &[]).is_empty());
+    let setapp = AppInfo { bundle: Some("com.hegenberg.BetterTouchTool-Setapp".into()), ..Default::default() };
+    let standalone = AppInfo { bundle: Some(BTT.into()), ..Default::default() };
+    let sources = read(home.path(), std::slice::from_ref(&setapp));
+    assert_eq!(sources.len(), 1);
+    let (rows, note) = &sources[0];
+    assert!(note.ok, "{}", note.status);
+    assert_eq!(note.count, 3);
+    assert!(rows.iter().all(|row| row.owner() == "com.hegenberg.bettertouchtool-setapp"));
+    let search = named(rows, "Search");
+    assert_eq!(search.trigger, Trigger::combo(OPT, "Space"));
+    assert!(search.detail.contains(&format!("/{STORE} · ")));
+    assert_eq!(fix_for(search).action, FixAction::OpenApp(BTT_SETAPP.into()));
+    assert!(fix_for(search).how.contains("Keyboard Shortcuts"));
+
+    let sources = read(home.path(), &[setapp, standalone]);
+    assert_eq!(sources.len(), 1);
+    let (rows, note) = &sources[0];
+    assert!(note.ok, "{}", note.status);
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row.owner() == BTT));
+    assert!(named(rows, "Search").detail.contains(&format!("/{standalone_store} · ")));
+}
+
+#[test]
 fn btt_exports_supply_estimated_bindings_when_there_is_no_database() {
     let home = tempfile::tempdir().unwrap();
     put(home.path(), &format!("{BTT_DIR}/work.bttpreset"), BTT_EXPORT);
@@ -173,6 +212,14 @@ fn btt_exports_supply_estimated_bindings_when_there_is_no_database() {
     let hyper = named(&rows, "Hyper Key");
     assert_eq!(hyper.trigger, Trigger::combo(0, "Caps Lock"));
     assert_eq!(hyper.scope, Scope::Global);
+
+    let setapp = AppInfo { bundle: Some(BTT_SETAPP.into()), ..Default::default() };
+    let sources = read(home.path(), &[setapp]);
+    assert_eq!(sources.len(), 1);
+    let (rows, note) = &sources[0];
+    assert!(note.ok);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(named(rows, "Hyper Key").owner(), BTT_SETAPP);
 }
 
 #[test]
