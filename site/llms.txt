@@ -1,0 +1,21 @@
+# Keyclash
+
+> Keyclash is a free, open-source macOS utility for finding keyboard shortcut conflicts and seeing which key combinations are free.
+
+Keyclash scans installed apps, macOS settings, and supported tool configurations. The keyboard map shows which combinations are assigned. Press Command twice to open Peek, a searchable shortcut list for the frontmost app. Accessibility permission enables live menu reads and Peek.
+
+Keyclash requires macOS 11 or later and supports Apple Silicon and Intel Macs.
+
+Shortcut scans, optional press counts, and backups stay on your Mac. Keyclash collects no telemetry. Update checks fetch public release information without sending shortcut data. You can turn off automatic checks in Settings. A connected external agent can receive tool results.
+
+## Install
+
+With Homebrew, run `brew install --cask hitpoint-hi/tap/keyclash`. To install manually, download the signed, notarized ZIP, unzip it, and move Keyclash to Applications.
+
+- [Download Keyclash.zip](https://github.com/hitpoint-hi/keyclash/releases/latest/download/Keyclash.zip)
+- [Latest GitHub release](https://github.com/hitpoint-hi/keyclash/releases/latest)
+
+## Project links
+
+- [Keyclash website](https://keyclash.app/)
+- [Keyclash on GitHub](https://github.com/hitpoint-hi/keyclash)

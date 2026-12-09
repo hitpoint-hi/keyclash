@@ -21,6 +21,7 @@ Open http://127.0.0.1:8000. The site has no build step. The page loads its fonts
 - `fonts/` contains the local fonts and their SIL Open Font Licenses.
 - `share.jpg` supplies the social link preview.
 - `robots.txt` allows crawlers and points to `sitemap.xml`, which lists the canonical URLs and last update dates.
+- `llms.txt` summarizes Keyclash and links to downloads and the source.
 - `guides/` contains the troubleshooting guides and their shared stylesheet.
 
 ## Check the site
@@ -37,3 +38,5 @@ The checker reads the crawl files, page metadata, structured data, and local lin
 ## Publish
 
 Run `scripts/deploy-site.sh` from the repository root to publish the committed site. Use `--dry-run` to compare against the live release or `--rollback` to restore the previous release.
+
+To serve `sitemap.xml` as `application/xml`, add the sitemap location block to the Keyclash `server` block in the VPS file mounted as `/etc/nginx/conf.d/default.conf`. Confirm `nginx -T` in the container shows the new location before reloading nginx. [Sitemap location block](../scripts/nginx/keyclash-sitemap.conf)
