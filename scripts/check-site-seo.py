@@ -30,6 +30,7 @@ SOCIAL_TAGS = (
 )
 CSS_URL = re.compile(r"""url\(\s*(?:"([^"]*)"|'([^']*)'|([^\s)]+))\s*\)""", re.I)
 CSS_IMPORT = re.compile(r"""@import\s+["']([^"']+)["']""", re.I)
+MARKDOWN_LINK = re.compile(r"""\[[^\]]+\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)""")
 
 
 def srcset_urls(value):
@@ -180,6 +181,26 @@ def check_crawl(pages):
     expected = {canonical_url(path) for path in pages}
     errors.extend(f"sitemap.xml: missing {url}" for url in sorted(expected - listed))
     errors.extend(f"sitemap.xml: unexpected {url}" for url in sorted(listed - expected))
+    return errors, listed
+
+
+def check_llms(path, sitemap_urls, pages, stylesheets):
+    if not path.is_file():
+        return [f"{path.name}: missing file"]
+    text = path.read_text(encoding="utf-8")
+    if not text.strip():
+        return [f"{path.name}: file is empty"]
+    errors = []
+    linked = set()
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        for match in MARKDOWN_LINK.finditer(line):
+            value = match.group(1)
+            linked.add(value)
+            error = check_reference(value, "link", f"{ORIGIN}/", pages, stylesheets)
+            if error:
+                errors.append(f"{path.name}:{line_no}: {error}")
+    guide_urls = {url for url in sitemap_urls if urlsplit(url).path.startswith("/guides/")}
+    errors.extend(f"{path.name}: missing guide URL {url}" for url in sorted(guide_urls - linked))
     return errors
 
 
@@ -280,10 +301,11 @@ def check_reference(value, kind, base, pages, stylesheets):
 
 def main():
     paths = [SITE / "index.html", *sorted((SITE / "guides").glob("*/index.html"))]
-    errors = check_crawl(paths)
+    errors, sitemap_urls = check_crawl(paths)
     pages = {path: Page(path.read_text(encoding="utf-8")) for path in paths}
     titles = set()
     stylesheets = set()
+    errors.extend(check_llms(SITE / "llms.txt", sitemap_urls, pages, stylesheets))
     for path, page in pages.items():
         check_page(path, page, titles)
         for line, value, kind in page.references:
@@ -307,7 +329,7 @@ def main():
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1
-    print(f"Checked robots.txt, sitemap.xml, {len(pages)} HTML pages, and {len(checked_css)} stylesheets.")
+    print(f"Checked robots.txt, sitemap.xml, llms.txt, {len(pages)} HTML pages, and {len(checked_css)} stylesheets.")
     return 0
 
 

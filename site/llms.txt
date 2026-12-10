@@ -15,6 +15,13 @@ With Homebrew, run `brew install --cask hitpoint-hi/tap/keyclash`. To install ma
 - [Download Keyclash.zip](https://github.com/hitpoint-hi/keyclash/releases/latest/download/Keyclash.zip)
 - [Latest GitHub release](https://github.com/hitpoint-hi/keyclash/releases/latest)
 
+## Guides
+
+- [Find macOS Keyboard Shortcut Conflicts](https://keyclash.app/guides/find-macos-shortcut-conflicts/): Check macOS settings, Services, and hotkey tools to see which app uses a shortcut and find free keys.
+- [Fix macOS Services Shortcuts and Inspect pbs.plist](https://keyclash.app/guides/macos-services-pbs-plist-shortcuts/): Find and disable macOS Services shortcuts in Keyboard settings or `NSServicesStatus` in `pbs.plist`.
+- [ShortcutDetective Alternatives for macOS](https://keyclash.app/guides/shortcutdetective-alternative/): Compare ShortcutDetective, Keyclash, HotkeyClash, KeyClu, and KeyCue.
+- [Fix Raycast Hotkey Conflicts on macOS](https://keyclash.app/guides/raycast-hotkey-conflict/): Check Spotlight, Input Sources, Services, and window manager settings when a Raycast hotkey is blocked.
+
 ## Project links
 
 - [Keyclash website](https://keyclash.app/)
