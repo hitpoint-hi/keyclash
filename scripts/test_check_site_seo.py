@@ -5,6 +5,7 @@ import importlib.util
 from io import StringIO
 import json
 from pathlib import Path
+import tempfile
 import unittest
 
 
@@ -116,6 +117,45 @@ class SiteSeoTests(unittest.TestCase):
                 block = json.dumps({"@context": "https://schema.org", "@type": kind})
                 with self.assertRaisesRegex(ValueError, "needs a non-empty @type"):
                     seo.schema_types(block)
+
+    def test_llms_txt_missing_file_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = Path(directory) / "llms.txt"
+            self.assertEqual(
+                seo.check_llms(missing, {f"{seo.ORIGIN}/guides/raycast-hotkey-conflict/"}, {}, set()),
+                ["llms.txt: missing file"],
+            )
+
+    def test_llms_txt_requires_all_sitemap_guide_urls(self):
+        guide = f"{seo.ORIGIN}/guides/raycast-hotkey-conflict/"
+        with tempfile.TemporaryDirectory() as directory:
+            llms = Path(directory) / "llms.txt"
+            llms.write_text("# Keyclash\n\n- [Website](https://keyclash.app/)\n", encoding="utf-8")
+            self.assertEqual(
+                seo.check_llms(llms, {f"{seo.ORIGIN}/", guide}, {}, set()),
+                [f"llms.txt: missing guide URL {guide}"],
+            )
+
+    def test_llms_txt_rejects_broken_and_non_canonical_links(self):
+        guide = f"{seo.ORIGIN}/guides/raycast-hotkey-conflict/"
+        with tempfile.TemporaryDirectory() as directory:
+            llms = Path(directory) / "llms.txt"
+            llms.write_text(
+                "\n".join([
+                    "# Keyclash",
+                    f"- [Raycast]({guide})",
+                    "- [Broken](https://keyclash.app/guides/missing/)",
+                    "- [HTTP](http://keyclash.app/)",
+                ]),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                seo.check_llms(llms, {f"{seo.ORIGIN}/", guide}, {}, set()),
+                [
+                    "llms.txt:3: missing local link or asset 'https://keyclash.app/guides/missing/'",
+                    "llms.txt:4: expected a URL at https://keyclash.app: 'http://keyclash.app/'",
+                ],
+            )
 
 
 if __name__ == "__main__":
