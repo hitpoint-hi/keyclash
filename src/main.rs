@@ -48,6 +48,14 @@ fn write_stdout(write: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Result<()>) {
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
+    // Validate `--lang` / `KEYCLASH_LANG` upfront so invalid values fail fast on every subcommand.
+    let forced_lang = match i18n::forced_pref_from_args(&args, std::env::var("KEYCLASH_LANG").ok().as_deref()) {
+        Ok(pref) => pref,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(1);
+        }
+    };
     let screenshot = args
         .iter()
         .position(|a| a == "--screenshot")
@@ -166,13 +174,6 @@ fn main() -> eframe::Result {
     }
 
     // Language follows the saved setting unless `--lang` or `KEYCLASH_LANG` overrides it.
-    let forced_lang = match i18n::forced_pref_from_args(&args, std::env::var("KEYCLASH_LANG").ok().as_deref()) {
-        Ok(pref) => pref,
-        Err(message) => {
-            eprintln!("{message}");
-            std::process::exit(1);
-        }
-    };
     i18n::init(forced_lang, settings::get().language);
 
     let mut viewport = eframe::egui::ViewportBuilder::default()

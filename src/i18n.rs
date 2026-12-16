@@ -75,6 +75,56 @@ fn pref_code(pref: LanguagePref) -> u8 {
     }
 }
 
+/// Pure language-preference state machine, shared by runtime atomics and isolated unit tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LangState {
+    active: Lang,
+    pref: LanguagePref,
+    forced: Option<LanguagePref>,
+}
+
+impl LangState {
+    fn from_init(forced: Option<LanguagePref>, saved: LanguagePref, system: Lang) -> Self {
+        let effective = forced.unwrap_or(saved);
+        Self { active: resolve_with(effective, system), pref: effective, forced }
+    }
+
+    fn apply_saved(&mut self, saved: LanguagePref, system: Lang) {
+        let effective = self.forced.unwrap_or(saved);
+        self.pref = effective;
+        self.active = resolve_with(effective, system);
+    }
+
+    fn set_user_pref(&mut self, pref: LanguagePref, system: Lang) {
+        self.forced = None;
+        self.pref = pref;
+        self.active = resolve_with(pref, system);
+    }
+}
+
+fn resolve_with(pref: LanguagePref, system: Lang) -> Lang {
+    match pref {
+        LanguagePref::En => Lang::En,
+        LanguagePref::ZhHans => Lang::ZhHans,
+        LanguagePref::Auto => system,
+    }
+}
+
+fn store_state(state: LangState) {
+    FORCED.store(forced_code(state.forced), Ordering::Relaxed);
+    PREF.store(pref_code(state.pref), Ordering::Relaxed);
+    set_lang(state.active);
+}
+
+fn load_forced() -> Option<LanguagePref> {
+    match FORCED.load(Ordering::Relaxed) {
+        1 => Some(LanguagePref::Auto),
+        2 => Some(LanguagePref::En),
+        3 => Some(LanguagePref::ZhHans),
+        _ => None,
+    }
+}
+
 fn forced_code(forced: Option<LanguagePref>) -> u8 {
     match forced {
         None => 0,
@@ -144,7 +194,7 @@ pub fn forced_pref_from_args(args: &[String], env_value: Option<&str>) -> Result
         }
         i += 1;
     }
-    if let Some(value) = env_value.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(value) = env_value.filter(|s| !s.is_empty()) {
         return parse_pref(value)
             .map(Some)
             .ok_or_else(|| format!("Unknown language {value:?}. Use auto, en, or zh."));
@@ -154,38 +204,21 @@ pub fn forced_pref_from_args(args: &[String], env_value: Option<&str>) -> Result
 
 /// Initialize the active language from an optional CLI/env override and the saved setting.
 pub fn init(forced: Option<LanguagePref>, saved: LanguagePref) {
-    FORCED.store(forced_code(forced), Ordering::Relaxed);
-    let effective = forced.unwrap_or(saved);
-    PREF.store(pref_code(effective), Ordering::Relaxed);
-    set_lang(resolve(effective));
+    store_state(LangState::from_init(forced, saved, detect_system_lang()));
 }
 
 /// Apply an updated saved preference unless a CLI/env override is active.
 pub fn apply_saved(saved: LanguagePref) {
-    let effective = match FORCED.load(Ordering::Relaxed) {
-        1 => LanguagePref::Auto,
-        2 => LanguagePref::En,
-        3 => LanguagePref::ZhHans,
-        _ => saved,
-    };
-    PREF.store(pref_code(effective), Ordering::Relaxed);
-    set_lang(resolve(effective));
+    let mut state = LangState { active: lang(), pref: pref(), forced: load_forced() };
+    state.apply_saved(saved, detect_system_lang());
+    store_state(state);
 }
 
 /// Apply an explicit choice made in Settings immediately (superseding any startup `--lang`).
 pub fn set_user_pref(pref: LanguagePref) {
-    FORCED.store(0, Ordering::Relaxed);
-    PREF.store(pref_code(pref), Ordering::Relaxed);
-    set_lang(resolve(pref));
-}
-
-/// Resolve a `LanguagePref` into a concrete `Lang`.
-pub fn resolve(pref: LanguagePref) -> Lang {
-    match pref {
-        LanguagePref::En => Lang::En,
-        LanguagePref::ZhHans => Lang::ZhHans,
-        LanguagePref::Auto => detect_system_lang(),
-    }
+    let mut state = LangState { active: lang(), pref: self::pref(), forced: load_forced() };
+    state.set_user_pref(pref, detect_system_lang());
+    store_state(state);
 }
 
 /// Pick a supported language from an ordered list of BCP 47 / POSIX locale tags.
@@ -332,7 +365,49 @@ pub fn source_note_status(status: &str) -> Cow<'_, str> {
         "Accessibility permission not granted — running apps' live menus skipped" => {
             return Cow::Borrowed("未授予辅助功能权限——已跳过运行中应用的实时菜单");
         }
+        "BetterTouchTool is disabled in preferences" => {
+            return Cow::Borrowed("BetterTouchTool 已在偏好设置中禁用");
+        }
+        "Active BetterTouchTool database could not be identified" => {
+            return Cow::Borrowed("无法确定当前正在使用的 BetterTouchTool 数据库");
+        }
+        "The BetterTouchTool database named in preferences is unavailable" => {
+            return Cow::Borrowed("偏好设置中指定的 BetterTouchTool 数据库不可用");
+        }
+        "Enabled keyboard shortcuts from the BetterTouchTool database" => {
+            return Cow::Borrowed("已从 BetterTouchTool 数据库读取启用的键盘快捷键");
+        }
+        "BetterTouchTool database unavailable, changing, or using an unsupported schema" => {
+            return Cow::Borrowed("BetterTouchTool 数据库不可用、正在变更，或结构版本不受支持");
+        }
+        "Read exported preset snapshots. Verify that each preset is enabled in BetterTouchTool" => {
+            return Cow::Borrowed("已读取导出的预设快照，请在 BetterTouchTool 中确认各预设是否启用");
+        }
+        "Could not read BetterTouchTool preset exports" => {
+            return Cow::Borrowed("无法读取 BetterTouchTool 导出的预设文件");
+        }
+        "Enabled hot keys in Keyboard Maestro Macros.plist" => {
+            return Cow::Borrowed("已从 Keyboard Maestro Macros.plist 读取启用的快捷键");
+        }
+        "Could not read Keyboard Maestro Macros.plist" => {
+            return Cow::Borrowed("无法读取 Keyboard Maestro Macros.plist");
+        }
+        "Read the launcher preference. Command and extension hotkeys are unavailable from readable local files." => {
+            return Cow::Borrowed("已读取启动器偏好设置；命令与扩展快捷键无法从本地可读文件中读取。");
+        }
+        "Stored launcher hotkey is empty or uses an unsupported format. Command and extension hotkeys are unavailable from readable local files." => {
+            return Cow::Borrowed("已保存的启动器快捷键为空或格式不受支持；命令与扩展快捷键无法从本地可读文件中读取。");
+        }
+        "Could not read com.raycast.macos.plist. Command and extension hotkeys are unavailable from readable local files." => {
+            return Cow::Borrowed("无法读取 com.raycast.macos.plist；命令与扩展快捷键无法从本地可读文件中读取。");
+        }
+        "No plaintext launcher hotkey found. Command and extension hotkeys are unavailable from readable local files." => {
+            return Cow::Borrowed("未找到明文保存的启动器快捷键；命令与扩展快捷键无法从本地可读文件中读取。");
+        }
         _ => {}
+    }
+    if let Some(err) = status.strip_prefix("Could not read BetterTouchTool configuration directory (").and_then(|s| s.strip_suffix(')')) {
+        return Cow::Owned(format!("无法读取 BetterTouchTool 配置目录（{err}）"));
     }
     if let Some(rest) = status.strip_suffix(" macOS defaults you never changed (guess)")
         && let Some((set_count, defaults)) = rest.split_once(" set in your Keyboard Shortcuts settings, ")
@@ -415,31 +490,25 @@ mod tests {
         assert!(forced_pref_from_args(&args(&["keyclash", "--lang"]), Some("zh")).is_err());
         assert!(forced_pref_from_args(&args(&["keyclash", "--lang", "klingon"]), Some("zh")).is_err());
         assert!(forced_pref_from_args(&args(&["keyclash"]), Some("klingon")).is_err());
+        assert!(forced_pref_from_args(&args(&["keyclash"]), Some("   ")).is_err());
+        assert_eq!(forced_pref_from_args(&args(&["keyclash"]), Some("")), Ok(None));
     }
 
     #[test]
     fn forced_auto_override_survives_saved_settings_updates() {
-        let prev_active = ACTIVE.load(Ordering::Relaxed);
-        let prev_pref = PREF.load(Ordering::Relaxed);
-        let prev_forced = FORCED.load(Ordering::Relaxed);
-
-        init(Some(LanguagePref::Auto), LanguagePref::ZhHans);
-        assert_eq!(pref(), LanguagePref::Auto);
-        assert_eq!(lang(), Lang::En);
+        let mut state = LangState::from_init(Some(LanguagePref::Auto), LanguagePref::ZhHans, Lang::En);
+        assert_eq!(state.pref, LanguagePref::Auto);
+        assert_eq!(state.active, Lang::En);
 
         // Background settings writes (such as update checks) must not undo `--lang auto`.
-        apply_saved(LanguagePref::ZhHans);
-        assert_eq!(pref(), LanguagePref::Auto);
-        assert_eq!(lang(), Lang::En);
+        state.apply_saved(LanguagePref::ZhHans, Lang::En);
+        assert_eq!(state.pref, LanguagePref::Auto);
+        assert_eq!(state.active, Lang::En);
 
         // Explicit choice in Settings replaces the startup override.
-        set_user_pref(LanguagePref::ZhHans);
-        assert_eq!(pref(), LanguagePref::ZhHans);
-        assert_eq!(lang(), Lang::ZhHans);
-
-        ACTIVE.store(prev_active, Ordering::Relaxed);
-        PREF.store(prev_pref, Ordering::Relaxed);
-        FORCED.store(prev_forced, Ordering::Relaxed);
+        state.set_user_pref(LanguagePref::ZhHans, Lang::En);
+        assert_eq!(state.pref, LanguagePref::ZhHans);
+        assert_eq!(state.active, Lang::ZhHans);
     }
 
     #[test]
@@ -465,6 +534,18 @@ mod tests {
                     "macOS blocked the settings of 3 sandboxed apps (Foo, Bar). Their hotkeys are not in the list. To read them, allow Keyclash in System Settings › Privacy & Security › Full Disk Access, then scan again."
                 )
                 .contains("完全磁盘访问权限")
+            );
+            assert_eq!(
+                source_note_status("Enabled hot keys in Keyboard Maestro Macros.plist"),
+                "已从 Keyboard Maestro Macros.plist 读取启用的快捷键"
+            );
+            assert!(
+                source_note_status("Read the launcher preference. Command and extension hotkeys are unavailable from readable local files.")
+                    .contains("启动器偏好设置")
+            );
+            assert!(
+                source_note_status("Could not read BetterTouchTool configuration directory (permission denied)")
+                    .contains("BetterTouchTool 配置目录")
             );
         }
         assert_eq!(lang(), Lang::En);

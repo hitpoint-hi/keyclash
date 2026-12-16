@@ -287,16 +287,29 @@ pub enum Line {
 /// The rows to show, in groups: starred first, then system-wide, the menus, other tools, hidden rows.
 /// `query` keeps the rows whose action, menu or keys contain each of its words.
 pub fn entries<'a>(items: &'a [Shortcut], extra: &'a [Shortcut], query: &str, show_hidden: bool) -> Vec<Entry<'a>> {
+    entries_with(items, extra, query, show_hidden, crate::favorites::is_starred, crate::favorites::is_hidden)
+}
+
+fn entries_with<'a>(
+    items: &'a [Shortcut],
+    extra: &'a [Shortcut],
+    query: &str,
+    show_hidden: bool,
+    is_starred: impl Fn(&Shortcut) -> bool,
+    is_hidden: impl Fn(&Shortcut) -> bool,
+) -> Vec<Entry<'a>> {
     let words: Vec<String> = query.to_lowercase().split_whitespace().map(String::from).collect();
-    let keep = |s: &Shortcut, group: &str| {
+    let keep = |s: &Shortcut, orig_group: &str, final_group: &str| {
         if words.is_empty() {
             return true;
         }
         let hay = format!(
-            "{} {} {} {} {} {}",
+            "{} {} {} {} {} {} {} {}",
             s.action,
-            group,
-            group_display(group),
+            orig_group,
+            group_display(orig_group),
+            final_group,
+            group_display(final_group),
             s.detail,
             trigger_words(&s.trigger),
             trigger_text(&s.trigger)
@@ -307,26 +320,26 @@ pub fn entries<'a>(items: &'a [Shortcut], extra: &'a [Shortcut], query: &str, sh
     };
     let mut out: Vec<Entry> = Vec::new();
     for s in items {
-        let hidden = crate::favorites::is_hidden(s);
+        let hidden = is_hidden(s);
         if hidden && !show_hidden {
             continue;
         }
-        let (group, sub) = group_of(s);
-        if !keep(s, &group) {
-            continue;
-        }
+        let (orig_group, orig_sub) = group_of(s);
         // Starred first: shown at the start of the list.
         let (group, sub) = if hidden {
             (HIDDEN.to_string(), None)
-        } else if crate::favorites::is_starred(s) {
+        } else if is_starred(s) {
             (STARRED.to_string(), None)
         } else {
-            (group, sub)
+            (orig_group.clone(), orig_sub)
         };
+        if !keep(s, &orig_group, &group) {
+            continue;
+        }
         out.push(Entry { s, group, sub, other_tool: false });
     }
     for s in extra {
-        if keep(s, ALSO_ACTIVE) && !crate::favorites::is_hidden(s) {
+        if keep(s, ALSO_ACTIVE, ALSO_ACTIVE) && !is_hidden(s) {
             out.push(Entry { s, group: ALSO_ACTIVE.to_string(), sub: None, other_tool: true });
         }
     }
@@ -1808,5 +1821,18 @@ mod tests {
         let extra_matched = entries(&[], &extra, "在此也生效", false);
         assert_eq!(extra_matched.len(), 1);
         assert_eq!(extra_matched[0].group, ALSO_ACTIVE);
+
+        // Starred and hidden rows also match their displayed Chinese group headings.
+        let starred_item = Shortcut::new("Finder", "StarredActionZh", Trigger::combo(CMD, "J"), Scope::App, Origin::LiveMenu);
+        let hidden_item = Shortcut::new("Finder", "HiddenActionZh", Trigger::combo(CMD, "K"), Scope::App, Origin::LiveMenu);
+        let items = [starred_item, hidden_item];
+        let is_star = |s: &Shortcut| s.action == "StarredActionZh";
+        let is_hide = |s: &Shortcut| s.action == "HiddenActionZh";
+        let starred_hits = entries_with(&items, &[], "已收藏", true, is_star, is_hide);
+        let hidden_hits = entries_with(&items, &[], "已隐藏", true, is_star, is_hide);
+        assert_eq!(starred_hits.len(), 1);
+        assert_eq!(starred_hits[0].group, STARRED);
+        assert_eq!(hidden_hits.len(), 1);
+        assert_eq!(hidden_hits[0].group, HIDDEN);
     }
 }
