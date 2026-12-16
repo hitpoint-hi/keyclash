@@ -102,6 +102,8 @@ impl Drop for GlowWinitRunning<'_> {
 /// `new` fn on all platforms. only on android, do we get multiple resumed events because app can be suspended.
 struct GlutinWindowContext {
     egui_ctx: egui::Context,
+    #[cfg(feature = "accesskit")]
+    accesskit_proxy: EventLoopProxy<UserEvent>,
 
     swap_interval: glutin::surface::SwapInterval,
     gl_config: glutin::config::Config,
@@ -151,6 +153,7 @@ struct Viewport {
     gl_surface: Option<glutin::surface::Surface<glutin::surface::WindowSurface>>,
     window: Option<Arc<Window>>,
     egui_winit: Option<egui_winit::State>,
+    pending_show: bool,
 }
 
 impl Viewport {
@@ -259,6 +262,7 @@ impl<'app> GlowWinitApp<'app> {
         event_loop: &ActiveEventLoop,
         storage: Option<&dyn Storage>,
         native_options: &mut NativeOptions,
+        #[cfg(feature = "accesskit")] accesskit_proxy: EventLoopProxy<UserEvent>,
     ) -> Result<(GlutinWindowContext, egui_glow::Painter)> {
         profiling::function_scope!();
         let mut window_settings = epi_integration::load_window_settings(storage);
@@ -272,7 +276,14 @@ impl<'app> GlowWinitApp<'app> {
         .with_visible(false); // Start hidden until we render the first frame to fix white flash on startup (https://github.com/emilk/egui/pull/3631)
 
         let mut glutin_window_context = unsafe {
-            GlutinWindowContext::new(egui_ctx, winit_window_builder, native_options, event_loop)?
+            GlutinWindowContext::new(
+                egui_ctx,
+                winit_window_builder,
+                native_options,
+                event_loop,
+                #[cfg(feature = "accesskit")]
+                accesskit_proxy,
+            )?
         };
 
         // Creates the window - must come before we create our glow context
@@ -332,6 +343,8 @@ impl<'app> GlowWinitApp<'app> {
             event_loop,
             storage.as_deref(),
             &mut self.native_options,
+            #[cfg(feature = "accesskit")]
+            self.repaint_proxy.lock().clone(),
         )?;
         let gl = Arc::clone(painter.gl());
 
@@ -1170,6 +1183,7 @@ impl GlutinWindowContext {
         viewport_builder: ViewportBuilder,
         native_options: &NativeOptions,
         event_loop: &ActiveEventLoop,
+        #[cfg(feature = "accesskit")] accesskit_proxy: EventLoopProxy<UserEvent>,
     ) -> Result<Self> {
         profiling::function_scope!();
 
@@ -1322,6 +1336,7 @@ impl GlutinWindowContext {
                 gl_surface: None,
                 window: window.map(Arc::new),
                 egui_winit: None,
+                pending_show: false,
             },
         );
 
@@ -1332,6 +1347,8 @@ impl GlutinWindowContext {
 
         let mut slf = Self {
             egui_ctx: egui_ctx.clone(),
+            #[cfg(feature = "accesskit")]
+            accesskit_proxy,
             swap_interval,
             gl_config,
             current_gl_context: None,
@@ -1379,17 +1396,24 @@ impl GlutinWindowContext {
             .get_mut(&viewport_id)
             .expect("viewport doesn't exist");
 
+        let created_child = viewport.window.is_none() && viewport_id != ViewportId::ROOT;
         let window = if let Some(window) = &mut viewport.window {
             window
         } else {
             log::debug!("Creating a window for viewport {viewport_id:?}");
+            let builder = if created_child {
+                viewport.builder.clone().with_visible(false)
+            } else {
+                viewport.builder.clone()
+            };
             let (window, viewport_info) = create_window_for_viewport(
                 &self.egui_ctx,
                 &self.gl_config,
-                &viewport.builder,
+                &builder,
                 event_loop,
             )?;
             viewport.info = viewport_info;
+            viewport.pending_show = created_child;
             viewport.window.insert(window)
         };
 
@@ -1404,6 +1428,10 @@ impl GlutinWindowContext {
                 self.max_texture_side,
             );
             egui_winit.set_clipboard_shortcuts(self.clipboard_shortcuts);
+            #[cfg(feature = "accesskit")]
+            if viewport_id != ViewportId::ROOT {
+                egui_winit.init_accesskit(event_loop, window, self.accesskit_proxy.clone());
+            }
             egui_winit
         });
 
@@ -1462,6 +1490,25 @@ impl GlutinWindowContext {
             viewport.gl_surface = Some(gl_surface);
 
             self.current_gl_context = Some(current_gl_context);
+        }
+
+        if viewport.pending_show {
+            let visible = viewport.builder.visible.unwrap_or(true);
+            #[cfg(target_os = "macos")]
+            let shown_without_focus = visible
+                && viewport.builder.active == Some(false)
+                && window
+                    .window_handle()
+                    .ok()
+                    .and_then(|handle| super::macos::show_without_focus(&handle.as_raw()))
+                    .is_some();
+            #[cfg(not(target_os = "macos"))]
+            let shown_without_focus = false;
+            if !shown_without_focus {
+                window.set_visible(visible);
+            }
+            egui_winit::update_viewport_info(&mut viewport.info, &self.egui_ctx, window, true);
+            viewport.pending_show = false;
         }
 
         self.viewport_from_window.insert(window.id(), viewport_id);
@@ -1647,6 +1694,7 @@ fn initialize_or_update_viewport<'a>(
                 window: None,
                 egui_winit: None,
                 gl_surface: None,
+                pending_show: false,
             })
         }
 
@@ -1669,6 +1717,7 @@ fn initialize_or_update_viewport<'a>(
                 viewport.window = None;
                 viewport.egui_winit = None;
                 viewport.gl_surface = None;
+                viewport.pending_show = false;
                 if *current_viewport == Some(ids.this) {
                     *current_viewport = None;
                 }
