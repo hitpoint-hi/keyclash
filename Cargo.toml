@@ -6,7 +6,7 @@ license = "MIT"
 repository = "https://github.com/hitpoint-hi/keyclash"
 
 [dependencies]
-eframe = "0.37.0"
+eframe = { version = "0.37.0", features = ["glow"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 memchr = "2.8.3"
 plist = { version = "=1.10.3", features = ["enable_unstable_features_that_may_break_with_minor_version_bumps"] }

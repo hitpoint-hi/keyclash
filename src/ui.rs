@@ -2660,7 +2660,7 @@ impl eframe::App for AtlasApp {
     }
 
     /// Counts that are still only in memory go to the file.
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         crate::usage::flush();
     }
 
