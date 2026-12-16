@@ -606,15 +606,29 @@ fn checked_input(input: &str) -> Result<(Trigger, bool), String> {
         return Err(String::new());
     }
     let t = scan_typed(input);
+    let zh = crate::i18n::is_zh();
     if !t.unknown.is_empty() {
-        let words: Vec<String> = t.unknown.iter().map(|w| format!("\"{w}\"")).collect();
-        return Err(format!("Keyclash cannot read {}.", words.join(" and ")));
+        let words: Vec<String> = t.unknown.iter().map(|w| if zh { format!("“{w}”") } else { format!("\"{w}\"") }).collect();
+        return Err(if zh {
+            format!("Keyclash 无法识别 {}。", words.join("、"))
+        } else {
+            format!("Keyclash cannot read {}.", words.join(" and "))
+        });
     }
     if t.keys.len() > 1 {
-        return Err(format!("A shortcut has one key. This text names {}.", t.keys.join(" and ")));
+        return Err(if zh {
+            format!("一个快捷键只能包含一个主按键，当前输入包含 {}。", t.keys.join("、"))
+        } else {
+            format!("A shortcut has one key. This text names {}.", t.keys.join(" and "))
+        });
     }
-    t.trigger.map(|trigger| (trigger, t.modifiers_only))
-        .ok_or_else(|| "Add a key or a modifier key, for example cmd t or double option.".to_string())
+    t.trigger.map(|trigger| (trigger, t.modifiers_only)).ok_or_else(|| {
+        crate::i18n::pick(
+            "Add a key or a modifier key, for example cmd t or double option.",
+            "请输入按键或修饰键，例如 cmd t 或 double option。",
+        )
+        .to_string()
+    })
 }
 
 pub fn modifier_text(mods: u8) -> String {

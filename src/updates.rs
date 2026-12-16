@@ -68,7 +68,11 @@ impl Manifest {
     pub fn download_label(&self) -> String {
         let path = self.dmg_url.split(['?', '#']).next().unwrap_or_default();
         let suffix = if path.ends_with(".dmg") { " DMG" } else { "" };
-        format!("Download v{}{suffix}", self.version)
+        if crate::i18n::is_zh() {
+            format!("下载 v{}{suffix}", self.version)
+        } else {
+            format!("Download v{}{suffix}", self.version)
+        }
     }
 }
 

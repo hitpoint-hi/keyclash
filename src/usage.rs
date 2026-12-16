@@ -244,7 +244,13 @@ pub fn day_words(key: &str) -> String {
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let mut p = key.split('-').filter_map(|x| x.parse::<usize>().ok());
     match (p.next(), p.next(), p.next()) {
-        (Some(y), Some(m), Some(d)) if (1..=12).contains(&m) => format!("{d} {} {y}", MONTHS[m - 1]),
+        (Some(y), Some(m), Some(d)) if (1..=12).contains(&m) => {
+            if crate::i18n::is_zh() {
+                format!("{y}年{m}月{d}日")
+            } else {
+                format!("{d} {} {y}", MONTHS[m - 1])
+            }
+        }
         _ => key.to_string(),
     }
 }

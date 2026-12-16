@@ -8,6 +8,7 @@ mod electron;
 mod favorites;
 mod fix;
 mod hotkey;
+mod i18n;
 mod icons;
 mod keyboard;
 mod keys;
@@ -163,6 +164,16 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+
+    // Language follows the saved setting unless `--lang` or `KEYCLASH_LANG` overrides it.
+    let forced_lang = match i18n::forced_pref_from_args(&args, std::env::var("KEYCLASH_LANG").ok().as_deref()) {
+        Ok(pref) => pref,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(1);
+        }
+    };
+    i18n::init(forced_lang, settings::get().language);
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([1240.0, 820.0])

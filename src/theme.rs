@@ -262,15 +262,24 @@ pub fn setup(ctx: &egui::Context, forced: Option<Pref>) {
         }
     }
     // Fallbacks for symbols the interface font lacks (⎋ ⌫ ⇥ …).
-    for (name, path) in [
-        ("symbols", "/System/Library/Fonts/Apple Symbols.ttf"),
-        ("unicode", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
-    ] {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
-            for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts.families.entry(fam).or_default().push(name.into());
-            }
+    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/Apple Symbols.ttf") {
+        fonts.font_data.insert("symbols".into(), Arc::new(egui::FontData::from_owned(bytes)));
+        for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts.families.entry(fam).or_default().push("symbols".into());
+        }
+    }
+    // Native macOS Simplified Chinese UI font (PingFang SC -> Hiragino Sans GB -> STHeiti) before
+    // Arial Unicode so Chinese UI labels and Chinese app menus render crisply.
+    if let Some(cjk) = load_macos_cjk_font() {
+        fonts.font_data.insert("cjk".into(), Arc::new(cjk));
+        for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts.families.entry(fam).or_default().push("cjk".into());
+        }
+    }
+    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/Supplemental/Arial Unicode.ttf") {
+        fonts.font_data.insert("unicode".into(), Arc::new(egui::FontData::from_owned(bytes)));
+        for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts.families.entry(fam).or_default().push("unicode".into());
         }
     }
     ctx.set_fonts(fonts);
@@ -294,6 +303,179 @@ pub fn setup(ctx: &egui::Context, forced: Option<Pref>) {
     });
     let saved = std::fs::read_to_string(pref_path()).ok().and_then(|s| parse_pref(&s));
     set_pref(ctx, forced.or(saved).unwrap_or(Pref::System), false);
+}
+
+const CJK_PREFERRED_FACES: &[&str] = &[
+    ".PingFangUITextSC-Default",
+    "PingFangSC-Regular",
+    "HiraginoSansGB-W3",
+    "STHeitiSC-Light",
+    "STHeitiSC-Medium",
+];
+
+#[cfg(target_os = "macos")]
+fn coretext_font_path(postscript_name: &str) -> Option<std::path::PathBuf> {
+    use std::ffi::{CStr, CString, c_char, c_void};
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithCString(alloc: *const c_void, c_str: *const c_char, encoding: u32) -> *const c_void;
+        fn CFURLGetFileSystemRepresentation(url: *const c_void, resolve_against_base: bool, buf: *mut u8, max_buf_len: isize) -> bool;
+        fn CFRelease(cf: *const c_void);
+    }
+    #[link(name = "CoreText", kind = "framework")]
+    unsafe extern "C" {
+        static kCTFontURLAttribute: *const c_void;
+        fn CTFontDescriptorCreateWithNameAndSize(name: *const c_void, size: f64) -> *const c_void;
+        fn CTFontDescriptorCopyAttribute(descriptor: *const c_void, attribute: *const c_void) -> *const c_void;
+    }
+
+    let c_name = CString::new(postscript_name).ok()?;
+    // SAFETY: Every CF object returned by a Create/Copy function is released before returning.
+    unsafe {
+        let cf_name = CFStringCreateWithCString(std::ptr::null(), c_name.as_ptr(), K_CF_STRING_ENCODING_UTF8);
+        if cf_name.is_null() {
+            return None;
+        }
+        let desc = CTFontDescriptorCreateWithNameAndSize(cf_name, 0.0);
+        CFRelease(cf_name);
+        if desc.is_null() {
+            return None;
+        }
+        let url = CTFontDescriptorCopyAttribute(desc, kCTFontURLAttribute);
+        CFRelease(desc);
+        if url.is_null() {
+            return None;
+        }
+        let mut buf = [0u8; 1024];
+        let ok = CFURLGetFileSystemRepresentation(url, true, buf.as_mut_ptr(), buf.len() as isize);
+        CFRelease(url);
+        if !ok {
+            return None;
+        }
+        let path = CStr::from_ptr(buf.as_ptr().cast::<c_char>()).to_str().ok()?;
+        Some(std::path::PathBuf::from(path))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn coretext_font_path(_postscript_name: &str) -> Option<std::path::PathBuf> {
+    None
+}
+
+fn load_macos_cjk_font() -> Option<egui::FontData> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    for ps_name in ["PingFangSC-Regular", "HiraginoSansGB-W3", "STHeitiSC-Light"] {
+        if let Some(p) = coretext_font_path(ps_name)
+            && !candidates.contains(&p)
+        {
+            candidates.push(p);
+        }
+    }
+    for fallback in [
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/STHeiti Light.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+    ] {
+        let p = std::path::PathBuf::from(fallback);
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(&path)
+            && let Some(index) = find_renderable_cjk_face_index(&bytes, CJK_PREFERRED_FACES)
+        {
+            let mut data = egui::FontData::from_owned(bytes);
+            data.index = index;
+            return Some(data);
+        }
+    }
+    None
+}
+
+/// Find the face index in a `.ttf`/`.otf`/`.ttc` whose PostScript name (name ID 6)
+/// matches one of `preferred_names`, requiring a standard outline table (`glyf`, `CFF `, or `CFF2`).
+/// macOS 15+ `PingFangUI.ttc` stores outlines in Apple's private `hvgl` table, which `epaint`
+/// cannot rasterize; returning `None` lets the loader fall through to a renderable CJK font
+/// such as `Hiragino Sans GB.ttc` or `STHeiti Light.ttc`.
+fn find_renderable_cjk_face_index(bytes: &[u8], preferred_names: &[&str]) -> Option<u32> {
+    let read_u16 = |off: usize| -> Option<u16> {
+        let s: [u8; 2] = bytes.get(off..off + 2)?.try_into().ok()?;
+        Some(u16::from_be_bytes(s))
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let s: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
+        Some(u32::from_be_bytes(s))
+    };
+
+    let face_offsets: Vec<usize> = if bytes.get(0..4) == Some(b"ttcf") {
+        let num_fonts = read_u32(8)? as usize;
+        (0..num_fonts.min(128))
+            .filter_map(|i| read_u32(12 + i * 4).map(|o| o as usize))
+            .collect()
+    } else {
+        vec![0]
+    };
+
+    let mut best: Option<(usize, u32)> = None;
+    let mut first_renderable: Option<u32> = None;
+
+    for (idx, face_off) in face_offsets.into_iter().enumerate() {
+        let Some(num_tables) = read_u16(face_off + 4).map(usize::from) else { continue };
+        let mut has_outlines = false;
+        let mut name_off = None;
+        for t in 0..num_tables.min(64) {
+            let rec = face_off + 12 + t * 16;
+            let Some(tag) = bytes.get(rec..rec + 4) else { break };
+            if matches!(tag, b"glyf" | b"CFF " | b"CFF2") {
+                has_outlines = true;
+            } else if tag == b"name" {
+                name_off = read_u32(rec + 8).map(|o| o as usize);
+            }
+        }
+        if !has_outlines {
+            continue;
+        }
+        first_renderable.get_or_insert(idx as u32);
+
+        let Some(name_off) = name_off else { continue };
+        let (Some(count), Some(str_off)) = (read_u16(name_off + 2).map(usize::from), read_u16(name_off + 4).map(usize::from)) else {
+            continue;
+        };
+        for r in 0..count.min(256) {
+            let ro = name_off + 6 + r * 12;
+            let (Some(pid), Some(nid)) = (read_u16(ro), read_u16(ro + 6)) else { continue };
+            if nid != 6 {
+                continue;
+            }
+            let (Some(len), Some(soff)) = (read_u16(ro + 8).map(usize::from), read_u16(ro + 10).map(usize::from)) else {
+                continue;
+            };
+            let Some(start) = name_off.checked_add(str_off).and_then(|v| v.checked_add(soff)) else { continue };
+            let Some(raw) = start.checked_add(len).and_then(|end| bytes.get(start..end)) else { continue };
+            let ps_name = if pid == 0 || pid == 3 {
+                let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+                match String::from_utf16(&units) {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                }
+            } else if pid == 1 {
+                String::from_utf8_lossy(raw).into_owned()
+            } else {
+                continue;
+            };
+            if let Some(rank) = preferred_names.iter().position(|&want| want == ps_name)
+                && best.is_none_or(|(best_rank, _)| rank < best_rank)
+            {
+                best = Some((rank, idx as u32));
+            }
+        }
+    }
+    best.map(|(_, idx)| idx).or(first_renderable)
 }
 
 fn visuals(t: &Theme) -> egui::Visuals {
@@ -645,5 +827,22 @@ mod tests {
         assert_eq!(num(7), "7");
         assert_eq!(num(1234), "1,234");
         assert_eq!(num(1234567), "1,234,567");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn loads_native_macos_cjk_font_with_simplified_chinese_face() {
+        let font = load_macos_cjk_font().expect("macOS ships a renderable CJK font");
+        let bytes = (*font.font).as_ref();
+        assert!(!bytes.is_empty());
+        assert_eq!(find_renderable_cjk_face_index(bytes, CJK_PREFERRED_FACES), Some(font.index));
+        // Check that STHeiti Light (where index 0 is TC and index 1 is SC) resolves to SC when present.
+        if let Ok(st_bytes) = std::fs::read("/System/Library/Fonts/STHeiti Light.ttc") {
+            assert_eq!(find_renderable_cjk_face_index(&st_bytes, &["STHeitiSC-Light"]), Some(1));
+        }
+        // Check that Apple's private-outline PingFangUI.ttc (hvgl only) is rejected cleanly.
+        if let Ok(pf_bytes) = std::fs::read("/System/Library/PrivateFrameworks/FontServices.framework/Resources/Reserved/PingFangUI.ttc") {
+            assert_eq!(find_renderable_cjk_face_index(&pf_bytes, CJK_PREFERRED_FACES), None);
+        }
     }
 }

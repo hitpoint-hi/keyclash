@@ -62,6 +62,11 @@ fn info_plist() -> String {
     <key>LSMinimumSystemVersion</key><string>11.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSAppSleepDisabled</key><true/>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>en</string>
+        <string>zh_CN</string>
+    </array>
     <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
 </dict>
 </plist>
@@ -156,8 +161,16 @@ pub fn repair_permission() -> String {
     crate::ax::request_trust();
     open_accessibility_settings();
     if ok {
-        "Old permission cleared. Turn on \"Keyclash\" in the list that just opened.".into()
+        crate::i18n::pick(
+            "Old permission cleared. Turn on \"Keyclash\" in the list that just opened.",
+            "已清除旧权限。请在刚打开的列表中开启“Keyclash”。",
+        )
+        .into()
     } else {
-        "Could not clear the old entry. In the list, select Keyclash, press − to remove it, then press \"Ask macOS for permission\".".into()
+        crate::i18n::pick(
+            "Could not clear the old entry. In the list, select Keyclash, press − to remove it, then press \"Ask macOS for permission\".",
+            "无法清除旧条目。请在列表中选中 Keyclash，按 − 将其移除，然后点击“向 macOS 请求权限”。",
+        )
+        .into()
     }
 }
