@@ -3,6 +3,7 @@
 //! The keyboard stays beside a separately scrollable shortcut list, grouped by app.
 
 use crate::conflicts::{Conflict, Kind};
+use crate::i18n::{is_zh, pick};
 use crate::keys::{key_symbol, mod_symbols};
 use crate::model::*;
 use crate::theme::{card, chip, medium, overline, semi, th, Theme};
@@ -195,8 +196,11 @@ impl KeyboardMap {
         }
 
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Hold modifiers, or press a full shortcut").color(t.text2))
-                .on_hover_text("Click modifiers to switch them on. Press a full shortcut to keep its matches visible after you release the keys.");
+            ui.label(RichText::new(pick("Hold modifiers, or press a full shortcut", "按住修饰键，或直接按下完整快捷键")).color(t.text2))
+                .on_hover_text(pick(
+                    "Click modifiers to switch them on. Press a full shortcut to keep its matches visible after you release the keys.",
+                    "点击修饰键可将其锁定。按下完整快捷键后，松开按键仍会保留匹配结果。",
+                ));
             ui.add_space(4.0);
             for (bit, name, color) in [(CTRL, "⌃  control", t.ctrl), (OPT, "⌥  option", t.opt), (SHIFT, "⇧  shift", t.shift), (CMD, "⌘  command", t.cmd), (FN, "fn", t.fnk)] {
                 if chip(ui, mods & bit != 0, name, color).clicked() {
@@ -204,25 +208,41 @@ impl KeyboardMap {
                     self.selected = None;
                 }
             }
-            if (self.locked != 0 || self.selected.is_some()) && ui.add(egui::Button::new(RichText::new("Clear").size(12.5)).small()).clicked() {
+            if (self.locked != 0 || self.selected.is_some()) && ui.add(egui::Button::new(RichText::new(pick("Clear", "清除")).size(12.5)).small()).clicked() {
                 self.locked = 0;
                 self.selected = None;
             }
             if let Some(layout) = crate::layout::active_name() {
                 ui.add_space(4.0);
-                ui.label(RichText::new(format!("Layout: {layout}")).size(12.5).color(t.muted))
-                    .on_hover_text("The keys show what they type in the macOS keyboard layout that is selected now. A keyboard that changes the letters by itself is not visible to macOS.");
+                let layout_label = if is_zh() { format!("键盘布局：{layout}") } else { format!("Layout: {layout}") };
+                ui.label(RichText::new(layout_label).size(12.5).color(t.muted))
+                    .on_hover_text(pick(
+                        "The keys show what they type in the macOS keyboard layout that is selected now. A keyboard that changes the letters by itself is not visible to macOS.",
+                        "按键显示当前 macOS 所选键盘布局对应的字符。由硬件自行改键的键盘无法被 macOS 感知。",
+                    ));
             }
             ui.add_space(8.0);
-            ui.checkbox(&mut self.starred_only, RichText::new(format!("★ Starred only ({})", crate::favorites::count())).size(12.5).color(t.text2));
+            let starred_label = if is_zh() {
+                format!("★ 仅显示已收藏（{}）", crate::favorites::count())
+            } else {
+                format!("★ Starred only ({})", crate::favorites::count())
+            };
+            ui.checkbox(&mut self.starred_only, RichText::new(starred_label).size(12.5).color(t.text2));
         });
         ui.add_space(2.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Colors").size(12.5).color(t.muted));
-            crate::theme::segmented(ui, &mut self.heat, &[(false, "Status", "Colors show free keys and clashes"), (true, "Use", "Colors show how many times you press each key")]);
+            ui.label(RichText::new(pick("Colors", "着色")).size(12.5).color(t.muted));
+            crate::theme::segmented(
+                ui,
+                &mut self.heat,
+                &[
+                    (false, pick("Status", "状态"), pick("Colors show free keys and clashes", "按空闲与冲突状态着色")),
+                    (true, pick("Use", "使用频率"), pick("Colors show how many times you press each key", "按各按键使用次数着色")),
+                ],
+            );
             if self.heat {
                 ui.add_space(10.0);
-                ui.label(RichText::new("Presses from").size(12.5).color(t.muted));
+                ui.label(RichText::new(pick("Presses from", "统计范围")).size(12.5).color(t.muted));
                 usev.range_switch(ui);
             }
         });
@@ -242,25 +262,37 @@ impl KeyboardMap {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         if heat {
-                            let label = if mods == 0 { "All combinations".to_string() } else { format!("{} + key", mod_symbols(mods).join("")) };
                             let sum: u32 = presses.values().sum();
-                            ui.label(semi(format!("{label}: {} presses on {} keys", crate::theme::num(sum as usize), presses.len())).color(t.text));
+                            let heading = if is_zh() {
+                                let label = if mods == 0 { "全部组合".to_string() } else { format!("{} + 按键", mod_symbols(mods).join("")) };
+                                format!("{label}：{} 个按键共 {} 次", presses.len(), crate::theme::num(sum as usize))
+                            } else {
+                                let label = if mods == 0 { "All combinations".to_string() } else { format!("{} + key", mod_symbols(mods).join("")) };
+                                format!("{label}: {} presses on {} keys", crate::theme::num(sum as usize), presses.len())
+                            };
+                            ui.label(semi(heading).color(t.text));
                             ui.add_space(10.0);
-                            ui.label(RichText::new("fewer").color(t.muted).size(12.0));
+                            ui.label(RichText::new(pick("fewer", "较少")).color(t.muted).size(12.0));
                             for level in [0.0, 0.25, 0.5, 0.75, 1.0] {
                                 let (fill, line) = crate::use_tab::heat_colors(t, level);
                                 let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
                                 ui.painter().rect(r, 4.0, fill, Stroke::new(1.0, line), egui::StrokeKind::Inside);
                             }
-                            ui.label(RichText::new("more presses").color(t.muted).size(12.0));
+                            ui.label(RichText::new(pick("more presses", "较多")).color(t.muted).size(12.0));
                             if mods == 0 {
                                 ui.add_space(8.0);
-                                ui.label(RichText::new("Hold or click modifier keys to see one combination.").color(t.muted).size(12.0));
+                                ui.label(RichText::new(pick("Hold or click modifier keys to see one combination.", "按住或点击修饰键以查看特定组合。")).color(t.muted).size(12.0));
                             }
                         }
-                        let label = if mods == 0 { "Keys used by themselves".to_string() } else { format!("{} + key", mod_symbols(mods).join("")) };
                         if !heat {
-                            ui.label(semi(format!("{label}: {} keys in use", on_key.len())).color(t.text));
+                            let heading = if is_zh() {
+                                let label = if mods == 0 { "单独使用的按键".to_string() } else { format!("{} + 按键", mod_symbols(mods).join("")) };
+                                format!("{label}：{} 个按键已占用", on_key.len())
+                            } else {
+                                let label = if mods == 0 { "Keys used by themselves".to_string() } else { format!("{} + key", mod_symbols(mods).join("")) };
+                                format!("{label}: {} keys in use", on_key.len())
+                            };
+                            ui.label(semi(heading).color(t.text));
                             ui.add_space(10.0);
                         }
                     });
@@ -291,7 +323,11 @@ impl KeyboardMap {
                                 let face = egui::Rect::from_min_max(rect.min, rect.max - egui::vec2(0.0, 1.5));
                                 if let Some(bit) = modifier_bit(name) {
                                     let on = mods & bit != 0;
-                                    let name = format!("{} modifier", crate::keys::mod_words(bit));
+                                    let name = if is_zh() {
+                                        format!("{} 修饰键", crate::keys::mod_words(bit))
+                                    } else {
+                                        format!("{} modifier", crate::keys::mod_words(bit))
+                                    };
                                     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), on, &name));
                                     let color = match bit {
                                         CTRL => t.ctrl,
@@ -331,13 +367,17 @@ impl KeyboardMap {
                                 let (fill, line) = if heat { crate::use_tab::heat_colors(t, crate::use_tab::heat_level(pressed, most)) } else { key_colors(t, usage) };
                                 let selected = self.selected.as_deref() == Some(name);
                                 let status = match usage {
-                                    Use::Free => "free",
-                                    Use::Apps(_) => "used inside an app",
-                                    Use::Shared => "shared by apps",
-                                    Use::Blocks => "blocked by a global shortcut",
-                                    Use::Clash => "conflicting global shortcuts",
+                                    Use::Free => pick("free", "空闲"),
+                                    Use::Apps(_) => pick("used inside an app", "应用内使用"),
+                                    Use::Shared => pick("shared by apps", "多应用共用"),
+                                    Use::Blocks => pick("blocked by a global shortcut", "被全局快捷键拦截"),
+                                    Use::Clash => pick("conflicting global shortcuts", "全局快捷键冲突"),
                                 };
-                                let accessible = format!("{}: {status}, {} apps, {pressed} presses", crate::keys::trigger_words(&trig), owners.len());
+                                let accessible = if is_zh() {
+                                    format!("{}：{status}，{} 个应用，按过 {pressed} 次", crate::keys::trigger_words(&trig), owners.len())
+                                } else {
+                                    format!("{}: {status}, {} apps, {pressed} presses", crate::keys::trigger_words(&trig), owners.len())
+                                };
                                 resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, &accessible));
                                 // Preserve the status outline when drawing hover, selection, and focus.
                                 let width = if resp.hovered() { 2.0 } else { 1.0 };
@@ -374,7 +414,12 @@ impl KeyboardMap {
                                 let resp = resp.on_hover_ui(|ui| {
                                     ui.label(semi(format!("{}{}", mod_symbols(mods).join(""), key_symbol(name))));
                                     if heat {
-                                        ui.label(format!("{} presses", crate::theme::num(pressed as usize)));
+                                        let p_label = if is_zh() {
+                                            format!("{} 次按键", crate::theme::num(pressed as usize))
+                                        } else {
+                                            format!("{} presses", crate::theme::num(pressed as usize))
+                                        };
+                                        ui.label(p_label);
                                         if mods == 0 {
                                             // The combinations with this key, most pressed first.
                                             let mut combos: Vec<(&Trigger, u32)> = used
@@ -391,13 +436,18 @@ impl KeyboardMap {
                                         }
                                     }
                                     if users.is_empty() {
-                                        ui.label("Free: no app we read uses it.");
+                                        ui.label(pick("Free: no app we read uses it.", "空闲：已扫描的应用中未使用此按键。"));
                                     }
                                     for s in users.iter().take(10) {
                                         ui.label(format!("{} — {}", s.app, s.action));
                                     }
                                     if users.len() > 10 {
-                                        ui.label(format!("+{} more", users.len() - 10));
+                                        let more = if is_zh() {
+                                            format!("还有 {} 项", users.len() - 10)
+                                        } else {
+                                            format!("+{} more", users.len() - 10)
+                                        };
+                                        ui.label(more);
                                     }
                                 });
                                 if resp.clicked() {
@@ -422,11 +472,11 @@ impl KeyboardMap {
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
                         for (u, name) in if heat { Vec::new() } else { vec![
-                            (Use::Free, "free"),
-                            (Use::Apps(2), "inside an app"),
-                            (Use::Shared, "several apps, each in its own app"),
-                            (Use::Blocks, "a system-wide tool takes it"),
-                            (Use::Clash, "clash"),
+                            (Use::Free, pick("free", "空闲")),
+                            (Use::Apps(2), pick("inside an app", "应用内")),
+                            (Use::Shared, pick("several apps, each in its own app", "多应用共用（互不干扰）")),
+                            (Use::Blocks, pick("a system-wide tool takes it", "全局工具拦截")),
+                            (Use::Clash, pick("clash", "冲突")),
                         ] } {
                             let (fill, line) = key_colors(t, u);
                             let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
@@ -445,7 +495,7 @@ impl KeyboardMap {
                         if !solo.is_empty() {
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("By itself").color(t.muted).size(12.5));
+                                ui.label(RichText::new(pick("By itself", "单独按键")).color(t.muted).size(12.5));
                                 for s in solo {
                                     keycaps(ui, &s.trigger, 11.0);
                                     ui.label(RichText::new(format!("{} — {}", s.app, s.action)).color(t.text2).size(12.5));
@@ -477,19 +527,40 @@ impl KeyboardMap {
             }
         }
         let title = match &self.selected {
-            Some(k) => format!("Apps using {}{}", mod_symbols(mods).join(""), key_symbol(k)),
-            None => format!("All {} shortcuts", if mods == 0 { "plain-key".to_string() } else { mod_symbols(mods).join("") }),
+            Some(k) => {
+                if is_zh() {
+                    format!("使用 {}{} 的应用", mod_symbols(mods).join(""), key_symbol(k))
+                } else {
+                    format!("Apps using {}{}", mod_symbols(mods).join(""), key_symbol(k))
+                }
+            }
+            None => {
+                if is_zh() {
+                    if mods == 0 {
+                        "全部单键快捷键".to_string()
+                    } else {
+                        format!("全部 {} 快捷键", mod_symbols(mods).join(""))
+                    }
+                } else {
+                    format!("All {} shortcuts", if mods == 0 { "plain-key".to_string() } else { mod_symbols(mods).join("") })
+                }
+            }
         };
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.label(semi(title).size(15.0).color(t.text));
-                if self.selected.is_some() && ui.small_button("Show all keys").clicked() {
+                if self.selected.is_some() && ui.small_button(pick("Show all keys", "显示全部按键")).clicked() {
                     self.selected = None;
                 }
             });
             let count: usize = by_app.values().map(Vec::len).sum();
-            ui.label(RichText::new(format!("{} shortcuts · {} apps", crate::theme::num(count), by_app.len())).size(12.5).color(t.muted));
+            let count_text = if is_zh() {
+                format!("{} 个快捷键 · {} 个应用", crate::theme::num(count), by_app.len())
+            } else {
+                format!("{} shortcuts · {} apps", crate::theme::num(count), by_app.len())
+            };
+            ui.label(RichText::new(count_text).size(12.5).color(t.muted));
             ui.add_space(8.0);
             let filter = (mods, self.selected.clone(), self.starred_only);
             egui::ScrollArea::vertical()
@@ -499,7 +570,13 @@ impl KeyboardMap {
                 .max_height(ui.available_height())
                 .show(ui, |ui| {
                     if by_app.is_empty() {
-                        ui.label(RichText::new("No matching shortcuts. Hold or click a modifier, select another key, or turn off Starred only.").color(t.muted));
+                        ui.label(
+                            RichText::new(pick(
+                                "No matching shortcuts. Hold or click a modifier, select another key, or turn off Starred only.",
+                                "没有匹配的快捷键。请按住或点击修饰键、选择其他按键，或关闭“仅显示已收藏”。",
+                            ))
+                            .color(t.muted),
+                        );
                     }
                     for (app, mut items) in by_app {
                         items.sort_by(|a, b| a.trigger.cmp(&b.trigger).then_with(|| a.action.cmp(&b.action)));

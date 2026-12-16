@@ -72,15 +72,15 @@ pub enum Origin {
 impl Origin {
     pub fn label(self) -> &'static str {
         match self {
-            Origin::LiveMenu => "Live menu",
-            Origin::RememberedMenu => "Menu (remembered)",
-            Origin::MenuFile => "Menu file in app",
-            Origin::ElectronBundle => "App code (Electron)",
-            Origin::SystemSettings => "macOS settings",
-            Origin::AppSettings => "App settings",
-            Origin::ConfigFile => "Config file",
-            Origin::KeyRemap => "Key remapper",
-            Origin::BuiltInDefault => "App default (guess)",
+            Origin::LiveMenu => crate::i18n::pick("Live menu", "实时菜单"),
+            Origin::RememberedMenu => crate::i18n::pick("Menu (remembered)", "菜单（已记住）"),
+            Origin::MenuFile => crate::i18n::pick("Menu file in app", "应用内菜单文件"),
+            Origin::ElectronBundle => crate::i18n::pick("App code (Electron)", "应用代码（Electron）"),
+            Origin::SystemSettings => crate::i18n::pick("macOS settings", "macOS 设置"),
+            Origin::AppSettings => crate::i18n::pick("App settings", "应用设置"),
+            Origin::ConfigFile => crate::i18n::pick("Config file", "配置文件"),
+            Origin::KeyRemap => crate::i18n::pick("Key remapper", "改键工具"),
+            Origin::BuiltInDefault => crate::i18n::pick("App default (guess)", "应用默认（推测）"),
         }
     }
 }
@@ -250,7 +250,7 @@ impl Shortcut {
     }
 
     pub fn source_label(&self) -> &'static str {
-        if self.retained_menu { "Menu (unverified)" } else { self.origin.label() }
+        if self.retained_menu { crate::i18n::pick("Menu (unverified)", "菜单（未验证）") } else { self.origin.label() }
     }
 }
 

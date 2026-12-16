@@ -21,20 +21,35 @@ pub enum Kind {
 impl Kind {
     pub fn title(self) -> &'static str {
         match self {
-            Kind::Clash => "Clash",
-            Kind::Blocks => "Blocks an app",
-            Kind::SameModifier => "Same key by itself",
-            Kind::InsideApp => "Twice in one app",
-            Kind::Shared => "Shared by apps",
+            Kind::Clash => crate::i18n::pick("Clash", "冲突"),
+            Kind::Blocks => crate::i18n::pick("Blocks an app", "拦截应用"),
+            Kind::SameModifier => crate::i18n::pick("Same key by itself", "同修饰键单按"),
+            Kind::InsideApp => crate::i18n::pick("Twice in one app", "应用内重复"),
+            Kind::Shared => crate::i18n::pick("Shared by apps", "多应用共用"),
         }
     }
     pub fn explain(self) -> &'static str {
         match self {
-            Kind::Clash => "Two system-wide shortcuts use these keys. Only one of them will run.",
-            Kind::Blocks => "An active system-wide shortcut can take these keys before another app receives them.",
-            Kind::SameModifier => "Several tools listen to this modifier key by itself. Taps and holds can trigger each other.",
-            Kind::InsideApp => "Two shortcuts use these keys in the same app. The active window or app settings can decide which one runs.",
-            Kind::Shared => "Each app uses these keys only while it is in front. This is normal.",
+            Kind::Clash => crate::i18n::pick(
+                "Two system-wide shortcuts use these keys. Only one of them will run.",
+                "有两个全局快捷键使用同一组按键，实际只会触发其中一个。",
+            ),
+            Kind::Blocks => crate::i18n::pick(
+                "An active system-wide shortcut can take these keys before another app receives them.",
+                "某个生效中的全局快捷键会先截获这组按键，导致前台应用收不到它。",
+            ),
+            Kind::SameModifier => crate::i18n::pick(
+                "Several tools listen to this modifier key by itself. Taps and holds can trigger each other.",
+                "多个工具都在监听单独按下或长按这个修饰键，彼此可能会误触发。",
+            ),
+            Kind::InsideApp => crate::i18n::pick(
+                "Two shortcuts use these keys in the same app. The active window or app settings can decide which one runs.",
+                "同一个应用中有两个快捷键使用这组按键，具体执行哪一个取决于当前窗口或应用设置。",
+            ),
+            Kind::Shared => crate::i18n::pick(
+                "Each app uses these keys only while it is in front. This is normal.",
+                "各应用仅在处于前台时使用这组按键，属于正常现象。",
+            ),
         }
     }
 }
