@@ -101,6 +101,75 @@ pub fn peek_rect(saved: Option<Rect>, size_hint: Vec2, screens: &[Rect], anchor:
     Rect::from_min_size(pos, size)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RendererChoice {
+    Auto,
+    Wgpu,
+    Glow,
+}
+
+pub fn parse_renderer_choice(value: &str) -> Result<RendererChoice, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(RendererChoice::Auto),
+        "wgpu" | "metal" => Ok(RendererChoice::Wgpu),
+        "glow" | "opengl" | "gl" => Ok(RendererChoice::Glow),
+        other => Err(format!("Unknown renderer {other:?}. Use auto, wgpu, or glow.")),
+    }
+}
+
+pub fn renderer_choice_from_args(args: &[String], env_value: Option<&str>) -> Result<RendererChoice, String> {
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--renderer" {
+            let value = args.get(i + 1).ok_or_else(|| "Use --renderer <auto|wgpu|glow>.".to_owned())?;
+            return parse_renderer_choice(value);
+        }
+        if let Some(value) = args[i].strip_prefix("--renderer=") {
+            return parse_renderer_choice(value);
+        }
+        i += 1;
+    }
+    if let Some(value) = env_value.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_renderer_choice(value);
+    }
+    Ok(RendererChoice::Auto)
+}
+
+#[cfg(target_os = "macos")]
+pub fn has_metal_device() -> bool {
+    #[link(name = "Metal", kind = "framework")]
+    unsafe extern "C" {
+        fn MTLCreateSystemDefaultDevice() -> *mut objc2::runtime::AnyObject;
+    }
+    // SAFETY: `MTLCreateSystemDefaultDevice` returns a +1 retained `id<MTLDevice>` or null.
+    // Wrapping it in `Retained::from_raw` releases it immediately if non-null.
+    let device = unsafe { objc2::rc::Retained::from_raw(MTLCreateSystemDefaultDevice()) };
+    device.is_some()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn has_metal_device() -> bool {
+    true
+}
+
+pub fn renderer_plan(choice: RendererChoice, metal_available: bool) -> Vec<eframe::Renderer> {
+    match choice {
+        RendererChoice::Wgpu => vec![eframe::Renderer::Wgpu],
+        RendererChoice::Glow => vec![eframe::Renderer::Glow],
+        RendererChoice::Auto => {
+            if metal_available {
+                vec![eframe::Renderer::Wgpu, eframe::Renderer::Glow]
+            } else {
+                vec![eframe::Renderer::Glow]
+            }
+        }
+    }
+}
+
+pub fn should_fallback_to_glow(err: &eframe::Error) -> bool {
+    matches!(err, eframe::Error::Wgpu(_))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +215,27 @@ mod tests {
             assert!(external.contains_rect(rect));
             assert_eq!(peek_rect(Some(rect), rect.size(), &[primary, external], primary.center()), rect);
         }
+    }
+
+    #[test]
+    fn auto_renderer_picks_glow_when_metal_is_unavailable() {
+        assert_eq!(renderer_plan(RendererChoice::Auto, false), vec![eframe::Renderer::Glow]);
+        assert_eq!(
+            renderer_plan(RendererChoice::Auto, true),
+            vec![eframe::Renderer::Wgpu, eframe::Renderer::Glow]
+        );
+        assert_eq!(renderer_plan(RendererChoice::Wgpu, false), vec![eframe::Renderer::Wgpu]);
+        assert_eq!(renderer_plan(RendererChoice::Glow, true), vec![eframe::Renderer::Glow]);
+    }
+
+    #[test]
+    fn renderer_choice_parses_cli_and_env_overrides() {
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(renderer_choice_from_args(&args(&["keyclash"]), None), Ok(RendererChoice::Auto));
+        assert_eq!(renderer_choice_from_args(&args(&["keyclash"]), Some("opengl")), Ok(RendererChoice::Glow));
+        assert_eq!(renderer_choice_from_args(&args(&["keyclash", "--renderer", "glow"]), Some("wgpu")), Ok(RendererChoice::Glow));
+        assert_eq!(renderer_choice_from_args(&args(&["keyclash", "--renderer=metal"]), None), Ok(RendererChoice::Wgpu));
+        assert!(renderer_choice_from_args(&args(&["keyclash", "--renderer"]), None).is_err());
+        assert!(renderer_choice_from_args(&args(&["keyclash", "--renderer", "vulkan"]), None).is_err());
     }
 }

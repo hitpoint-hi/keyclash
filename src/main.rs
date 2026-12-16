@@ -176,17 +176,42 @@ fn main() -> eframe::Result {
     // Language follows the saved setting unless `--lang` or `KEYCLASH_LANG` overrides it.
     i18n::init(forced_lang, settings::get().language);
 
-    let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_inner_size([1240.0, 820.0])
-        .with_min_inner_size([900.0, 560.0])
-        .with_title("Keyclash");
-    if let Some(icon) = bundle::window_icon() {
-        viewport = viewport.with_icon(icon);
+    let renderer_choice = match window::renderer_choice_from_args(
+        &args,
+        std::env::var("KEYCLASH_RENDERER").ok().as_deref(),
+    ) {
+        Ok(choice) => choice,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(1);
+        }
+    };
+    let metal_available = renderer_choice == window::RendererChoice::Auto && window::has_metal_device();
+    let plan = window::renderer_plan(renderer_choice, metal_available);
+    let icon = bundle::window_icon();
+    let mut last_err = None;
+    for (idx, &renderer) in plan.iter().enumerate() {
+        let mut viewport = eframe::egui::ViewportBuilder::default()
+            .with_inner_size([1240.0, 820.0])
+            .with_min_inner_size([900.0, 560.0])
+            .with_title("Keyclash");
+        if let Some(icon) = icon.clone() {
+            viewport = viewport.with_icon(icon);
+        }
+        let options = eframe::NativeOptions { viewport, renderer, ..Default::default() };
+        let shot = screenshot.clone();
+        match eframe::run_native(
+            "Keyclash",
+            options,
+            Box::new(move |cc| Ok(Box::new(ui::AtlasApp::new(cc, shot)))),
+        ) {
+            Ok(()) => return Ok(()),
+            Err(err) if idx + 1 < plan.len() && window::should_fallback_to_glow(&err) => {
+                eprintln!("Metal/WGPU renderer unavailable ({err}); falling back to OpenGL.");
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
     }
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native(
-        "Keyclash",
-        options,
-        Box::new(move |cc| Ok(Box::new(ui::AtlasApp::new(cc, screenshot)))),
-    )
+    Err(last_err.expect("renderer plan is never empty"))
 }
