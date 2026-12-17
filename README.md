@@ -41,7 +41,7 @@ Download [Keyclash.zip](https://github.com/hitpoint-hi/keyclash/releases/latest/
 
 ## Updates
 
-The installed app checks `keyclash.app/version.json` automatically at most once every 24 hours. When an update is available, use the banner to copy the Homebrew upgrade command or download the new version. **Skip this version** hides that release. You can check manually or turn off automatic checks under **Settings → Updates**.
+The installed app checks `keyclash.app/version.json` automatically at most once every 24 hours. When an update is available, direct installs can click **Update to vX.Y.Z** to download, verify (SHA-256 and Apple Developer ID signature), replace `Keyclash.app` in place, and relaunch. Homebrew installs show a button to copy `brew upgrade --cask keyclash`. **Skip this version** hides that release. You can check manually or turn off automatic checks under **Settings → Updates**.
 
 Quit Keyclash before you update.
 

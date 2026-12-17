@@ -2688,10 +2688,16 @@ impl AtlasApp {
         egui::Panel::top("header")
             .frame(egui::Frame::new().fill(t.surface).inner_margin(egui::Margin { left: 20, right: 20, top: 0, bottom: 0 }))
             .show(ui, |ui| self.header(ui));
-        if let Some(release) = self.updates.banner(&crate::settings::get())
-            && update_notice(ui, release, self.updates.install_method)
-        {
-            crate::settings::update(|s| s.dismissed_update = Some(release.version.to_string()));
+        if let Some(release) = self.updates.banner(&crate::settings::get()) {
+            let version = release.version.to_string();
+            match update_notice(ui, release, &self.updates) {
+                BannerAction::None => {}
+                BannerAction::Install => self.updates.start_install(ui.ctx(), settings_viewport()),
+                BannerAction::Skip => {
+                    self.updates.clear_install_failure();
+                    crate::settings::update(|s| s.dismissed_update = Some(version));
+                }
+            }
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(t.bg).inner_margin(egui::Margin::symmetric(20, 14)))
@@ -2734,7 +2740,14 @@ impl AtlasApp {
     }
 }
 
-fn update_notice(ui: &mut egui::Ui, release: &crate::updates::Manifest, method: crate::updates::InstallMethod) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BannerAction {
+    None,
+    Install,
+    Skip,
+}
+
+fn update_notice(ui: &mut egui::Ui, release: &crate::updates::Manifest, updates: &crate::updates::Checker) -> BannerAction {
     let t = th();
     egui::Panel::top("update_notice")
         .frame(egui::Frame::new().fill(t.raised).inner_margin(egui::Margin::symmetric(20, 7)))
@@ -2750,8 +2763,17 @@ fn update_notice(ui: &mut egui::Ui, release: &crate::updates::Manifest, method: 
                 if let Some(highlight) = release.short_highlight() {
                     ui.label(RichText::new(highlight).color(t.text2));
                 }
-                crate::welcome::release_actions(ui, release, method);
-                ui.small_button(pick("Skip this version", "跳过此版本")).clicked()
+                let mut action = if crate::welcome::release_actions(ui, release, updates) {
+                    BannerAction::Install
+                } else {
+                    BannerAction::None
+                };
+                if !updates.is_installing()
+                    && ui.small_button(pick("Skip this version", "跳过此版本")).clicked()
+                {
+                    action = BannerAction::Skip;
+                }
+                action
             }).inner
         }).inner
 }
@@ -2787,6 +2809,7 @@ impl AtlasApp {
         });
         match change {
             crate::welcome::Change::CheckForUpdates => self.updates.check(crate::updates::Check::Manual, ctx, settings_viewport()),
+            crate::welcome::Change::InstallUpdate => self.updates.start_install(ctx, settings_viewport()),
             crate::welcome::Change::ScanAgain if !self.scanning => self.start_scan(ctx),
             crate::welcome::Change::ShowWelcome => {
                 self.welcome_count = crate::settings::get().count_keys;
@@ -2864,6 +2887,11 @@ impl eframe::App for AtlasApp {
         self.poll_learn();
         self.poll_hotkey(ctx);
         self.updates.receive();
+        if self.updates.take_relaunch() {
+            self.settings_open = false;
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+            return;
+        }
         if self.screenshot.is_none() && !self.show_welcome {
             if ctx.cumulative_frame_nr() > 0 {
                 self.updates.check(crate::updates::Check::Automatic, ctx, settings_viewport());
@@ -2954,7 +2982,7 @@ mod tests {
 
     #[test]
     fn update_banner_exposes_the_release_and_responds_to_accessible_actions() {
-        use crate::updates::{InstallMethod, parse_manifest};
+        use crate::updates::{Checker, InstallError, InstallMethod, InstallStatus, parse_manifest};
         use egui::accesskit::{Action, ActionRequest, Live, Role, TreeId};
 
         let release = parse_manifest(br#"{
@@ -2963,20 +2991,23 @@ mod tests {
         }"#).unwrap();
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
-        let frame = |method, time, target: Option<egui::accesskit::NodeId>| {
+        let frame = |checker: &Checker, rel: &crate::updates::Manifest, time, target: Option<egui::accesskit::NodeId>| {
             let events = target.into_iter().map(|id| egui::Event::AccessKitActionRequest(ActionRequest {
                 action: Action::Click, target_tree: TreeId::ROOT, target_node: id, data: None,
             })).collect();
-            let mut skip = false;
+            let mut action = BannerAction::None;
             let mut output = ctx.run_ui(egui::RawInput { events, time: Some(time), ..Default::default() }, |ui| {
-                skip = update_notice(ui, &release, method);
+                action = update_notice(ui, rel, checker);
             });
             output.textures_delta.clear();
             assert!(!output.shapes.is_empty());
-            (output.platform_output, skip)
+            (output.platform_output, action)
         };
 
-        let (output, _) = frame(InstallMethod::Direct, 0.0, None);
+        let mut direct = Checker::default();
+        direct.install_method = InstallMethod::Direct;
+        direct.target_bundle = None;
+        let (output, _) = frame(&direct, &release, 0.0, None);
         let nodes = output.accesskit_update.unwrap().nodes;
         let has_text = |node: &egui::accesskit::Node, text| node.label() == Some(text) || node.value() == Some(text);
         assert!(nodes.iter().any(|(_, n)| has_text(n, "Keyclash v0.1.6 is available") && n.live() == Some(Live::Polite)));
@@ -2985,14 +3016,36 @@ mod tests {
             assert!(nodes.iter().any(|(_, n)| n.role() == Role::Link && has_text(n, name)));
         }
         let (skip, _) = nodes.iter().find(|(_, n)| n.label() == Some("Skip this version")).unwrap();
-        assert!(frame(InstallMethod::Direct, 0.1, Some(*skip)).1);
+        assert_eq!(frame(&direct, &release, 0.1, Some(*skip)).1, BannerAction::Skip);
 
-        let nodes = frame(InstallMethod::Homebrew, 1.0, None).0.accesskit_update.unwrap().nodes;
+        // Verified ZIP + direct .app bundle shows the in-place Update button and hides Skip while installing.
+        let verified = parse_manifest(format!(
+            r#"{{"version":"0.1.7","dmg_url":"https://keyclash.app/Keyclash-0.1.7.zip","sha256":"{}","release_notes_url":"https://keyclash.app/notes"}}"#,
+            "a".repeat(64)
+        ).as_bytes()).unwrap();
+        direct.target_bundle = Some(std::path::PathBuf::from("/Applications/Keyclash.app"));
+        let nodes = frame(&direct, &verified, 0.2, None).0.accesskit_update.unwrap().nodes;
+        let (update_btn, _) = nodes.iter().find(|(_, n)| n.label() == Some("Update to v0.1.7")).unwrap();
+        assert_eq!(frame(&direct, &verified, 0.3, Some(*update_btn)).1, BannerAction::Install);
+
+        direct.install = InstallStatus::Installing(verified.version);
+        let installing = frame(&direct, &verified, 0.4, None).0.accesskit_update.unwrap().nodes;
+        assert!(installing.iter().any(|(_, n)| has_text(n, "Updating to v0.1.7…") && n.live() == Some(Live::Polite)));
+        assert!(!installing.iter().any(|(_, n)| n.label() == Some("Skip this version")));
+
+        direct.install = InstallStatus::Failed(InstallError::PermissionDenied);
+        let failed = frame(&direct, &verified, 0.5, None).0.accesskit_update.unwrap().nodes;
+        assert!(failed.iter().any(|(_, n)| has_text(n, InstallError::PermissionDenied.message()) && n.live() == Some(Live::Polite)));
+        assert!(failed.iter().any(|(_, n)| n.role() == Role::Link && has_text(n, "Download v0.1.7")));
+
+        let mut brew = Checker::default();
+        brew.install_method = InstallMethod::Homebrew;
+        let nodes = frame(&brew, &release, 1.0, None).0.accesskit_update.unwrap().nodes;
         let (copy, _) = nodes.iter().find(|(_, n)| n.label() == Some("Copy brew upgrade --cask keyclash")).unwrap();
-        let copied = frame(InstallMethod::Homebrew, 1.1, Some(*copy)).0;
+        let copied = frame(&brew, &release, 1.1, Some(*copy)).0;
         assert!(copied.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == "brew upgrade --cask keyclash")));
         assert!(copied.accesskit_update.unwrap().nodes.iter().any(|(_, n)| has_text(n, "Copied") && n.live() == Some(Live::Polite)));
-        let expired = frame(InstallMethod::Homebrew, 3.2, None).0;
+        let expired = frame(&brew, &release, 3.2, None).0;
         assert!(!expired.accesskit_update.unwrap().nodes.iter().any(|(_, n)| has_text(n, "Copied")));
     }
 
