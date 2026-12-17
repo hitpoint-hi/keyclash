@@ -23,7 +23,7 @@ Keyclash is a free, MIT-licensed Mac utility for Apple Silicon and Intel. It is 
 
 ## Install
 
-The current release is **v0.1.6**. It runs on macOS 11 or later. The universal app supports Apple Silicon and Intel, is signed with an Apple Developer ID, and is notarized by Apple. Testing so far covers one Apple Silicon Mac on macOS 27.
+The current release is **v0.1.7**. It runs on macOS 11 or later. The universal app supports Apple Silicon and Intel, is signed with an Apple Developer ID, and is notarized by Apple. Testing so far covers one Apple Silicon Mac on macOS 27.
 
 **Homebrew**
 
@@ -65,6 +65,12 @@ If you upgrade from 0.1.0, macOS may ask for Accessibility permission again beca
 - Menu files inside app bundles, shortcuts found in Electron app code, and live menus of open apps with Accessibility permission. Keyclash can reuse previously read menus for the same installed app version.
 
 **Where we looked** shows the scan results for each source. A shortcut assignment can exist even when the app or action is inactive.
+
+### New in v0.1.7
+
+- **Simplified Chinese interface.** Switch between automatic macOS language detection, English, and Simplified Chinese (`简体中文`) under **Settings → Language**, or override for one run with `--lang` / `KEYCLASH_LANG`. Native macOS CJK fonts render Chinese labels and Peek search terms without bundling extra font files. [Issue #28](https://github.com/hitpoint-hi/keyclash/issues/28), [#31](https://github.com/hitpoint-hi/keyclash/pull/31)
+- **OpenGL fallback for non-Metal Macs.** Keyclash detects whether a Metal device is available and automatically falls back to OpenGL (`glow`) on older non-Metal Macs so the main window, Settings, and Peek still open. Use `--renderer glow` or `KEYCLASH_RENDERER=glow` to force OpenGL directly. [Issue #26](https://github.com/hitpoint-hi/keyclash/issues/26), [#30](https://github.com/hitpoint-hi/keyclash/pull/30)
+- **Security and site metadata.** Patched `serde_json` and `url` advisories and added `llms.txt` site metadata and PR CI checks. [#27](https://github.com/hitpoint-hi/keyclash/pull/27), [#29](https://github.com/hitpoint-hi/keyclash/pull/29)
 
 ### New in v0.1.6
 
@@ -132,7 +138,7 @@ Keyclash keeps its data in `~/Library/Application Support/Keyclash/`:
 
 | File | Content |
 |---|---|
-| `settings.json` | The panel key, the use counter choice, and that you read the welcome page |
+| `settings.json` | The panel key, language preference, update check settings, use counter choice, and welcome state |
 | `usage.json` | Press counts per day, app and key combination. No typed text. |
 | `favorites.json` | Starred shortcuts |
 | `menus.json` | Menus read from apps on earlier scans |
@@ -159,6 +165,8 @@ cargo run -- --bundle dist                  # make dist/Keyclash.app, for a down
 cargo run -- --screenshot shots/now.png     # draw the window to a PNG and exit
 cargo run -- --screenshot x.png --tab lookup --lookup "cmd shift t"   # a tab, with lookup text
 cargo run -- --screenshot x.png --tab apps --app bobko.aerospace        # By app with one app selected
+cargo run -- --lang zh                      # run with Simplified Chinese UI (auto, en, or zh)
+cargo run -- --renderer glow                # force the OpenGL fallback renderer (auto, wgpu, or glow)
 ```
 
 The commands above use the source on `main`. The `--custom-only` flag also works with plain `--report` and `--report --dump`.
