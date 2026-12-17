@@ -23,7 +23,7 @@ Keyclash is a free, MIT-licensed Mac utility for Apple Silicon and Intel. It is 
 
 ## Install
 
-The current release is **v0.1.7**. It runs on macOS 11 or later. The universal app supports Apple Silicon and Intel, is signed with an Apple Developer ID, and is notarized by Apple. Testing so far covers one Apple Silicon Mac on macOS 27.
+The current release is **v0.1.8**. It runs on macOS 11 or later. The universal app supports Apple Silicon and Intel, is signed with an Apple Developer ID, and is notarized by Apple. Testing so far covers one Apple Silicon Mac on macOS 27.
 
 **Homebrew**
 
@@ -65,6 +65,10 @@ If you upgrade from 0.1.0, macOS may ask for Accessibility permission again beca
 - Menu files inside app bundles, shortcuts found in Electron app code, and live menus of open apps with Accessibility permission. Keyclash can reuse previously read menus for the same installed app version.
 
 **Where we looked** shows the scan results for each source. A shortcut assignment can exist even when the app or action is inactive.
+
+### New in v0.1.8
+
+- **In-place self-updates.** Direct installs can now click **Update to vX.Y.Z** in the update banner or **Settings → Updates** to download over HTTPS, verify the release SHA-256 and Apple Developer ID signature, atomically replace `Keyclash.app` in place, and relaunch—instead of downloading a separate copy to `~/Downloads`. Homebrew installs continue to offer a copyable `brew upgrade --cask keyclash` button. [#33](https://github.com/hitpoint-hi/keyclash/pull/33)
 
 ### New in v0.1.7
 
