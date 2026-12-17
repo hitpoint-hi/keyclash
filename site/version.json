@@ -1,6 +1,7 @@
 {
   "version": "0.1.7",
   "dmg_url": "https://github.com/hitpoint-hi/keyclash/releases/download/v0.1.7/Keyclash-0.1.7.zip",
+  "sha256": "88c57e8bc671bb7d033df7cb9392728623c51100a8f700ff1cab0bb993812548",
   "release_notes_url": "https://github.com/hitpoint-hi/keyclash/releases/tag/v0.1.7",
   "highlights": [
     "Simplified Chinese UI and OpenGL fallback for non-Metal Macs."

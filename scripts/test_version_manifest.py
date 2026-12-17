@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -15,12 +16,14 @@ class VersionManifestTest(unittest.TestCase):
             output.write_text(json.dumps({"version": "0.1.5", "highlights": ["New actions"]}))
             for version, highlights in [("0.1.5", ["New actions"]), ("0.1.6", [])]:
                 archive = root / f"Keyclash-{version}.zip"
-                archive.touch()
+                payload = f"archive-{version}".encode()
+                archive.write_bytes(payload)
                 subprocess.run([sys.executable, writer, version, archive, output], check=True)
                 releases = "https://github.com/hitpoint-hi/keyclash/releases"
                 self.assertEqual(json.loads(output.read_text()), {
                     "version": version,
                     "dmg_url": f"{releases}/download/v{version}/{archive.name}",
+                    "sha256": hashlib.sha256(payload).hexdigest(),
                     "release_notes_url": f"{releases}/tag/v{version}",
                     "highlights": highlights,
                 })

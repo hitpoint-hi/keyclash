@@ -3,7 +3,7 @@
 use crate::i18n::{LanguagePref, is_zh, pick};
 use crate::settings::{self, PanelKey};
 use crate::theme::{card, dot, medium, overline, segmented, semi, th};
-use crate::updates::{Check, Checker, InstallMethod, Manifest, Status as UpdateStatus};
+use crate::updates::{Check, Checker, InstallMethod, InstallStatus, Manifest, Status as UpdateStatus};
 use crate::usage;
 use eframe::egui::{self, RichText};
 
@@ -119,10 +119,13 @@ pub enum Change {
     ScanAgain,
     ShowWelcome,
     CheckForUpdates,
+    InstallUpdate,
 }
 
-pub(super) fn release_actions(ui: &mut egui::Ui, release: &Manifest, method: InstallMethod) {
-    match method {
+/// Render release action controls; returns `true` when the user clicks to install an update in place.
+pub(super) fn release_actions(ui: &mut egui::Ui, release: &Manifest, updates: &Checker) -> bool {
+    let mut install_clicked = false;
+    match updates.install_method {
         InstallMethod::Homebrew => {
             let command = "brew upgrade --cask keyclash";
             let id = ui.scope_id().with("brew_copied_until");
@@ -137,15 +140,59 @@ pub(super) fn release_actions(ui: &mut egui::Ui, release: &Manifest, method: Ins
                 let copied = ui.label(RichText::new(pick("Copied", "已复制")).color(th().text2));
                 ui.ctx().accesskit_node_builder(copied.id, |node| node.set_live(egui::accesskit::Live::Polite));
             }
+            ui.hyperlink_to(pick("Release notes", "更新日志"), &release.release_notes_url);
         }
-        InstallMethod::Direct => {
-            ui.hyperlink_to(release.download_label(), &release.dmg_url);
-        }
+        InstallMethod::Direct => match &updates.install {
+            InstallStatus::Installing(version) => {
+                ui.spinner();
+                let text = if is_zh() {
+                    format!("正在更新到 v{version}…")
+                } else {
+                    format!("Updating to v{version}…")
+                };
+                let status = ui.label(RichText::new(text).color(th().text2));
+                ui.ctx().accesskit_node_builder(status.id, |node| node.set_live(egui::accesskit::Live::Polite));
+                ui.hyperlink_to(pick("Release notes", "更新日志"), &release.release_notes_url);
+            }
+            InstallStatus::ReadyToRelaunch => {
+                let status = ui.label(RichText::new(pick("Relaunching Keyclash…", "正在重启 Keyclash…")).color(th().text2));
+                ui.ctx().accesskit_node_builder(status.id, |node| node.set_live(egui::accesskit::Live::Polite));
+            }
+            InstallStatus::Failed(err) => {
+                let msg = ui.label(RichText::new(err.message()).color(th().text));
+                ui.ctx().accesskit_node_builder(msg.id, |node| node.set_live(egui::accesskit::Live::Polite));
+                if err.retryable() && updates.can_install_in_place(release)
+                    && ui.small_button(pick("Try again", "重试")).clicked()
+                {
+                    install_clicked = true;
+                }
+                if *err != crate::updates::InstallError::RelaunchFailed {
+                    ui.hyperlink_to(release.download_label(), &release.dmg_url);
+                }
+                ui.hyperlink_to(pick("Release notes", "更新日志"), &release.release_notes_url);
+            }
+            InstallStatus::Idle => {
+                if updates.can_install_in_place(release) {
+                    let button = ui
+                        .small_button(release.update_label())
+                        .on_hover_text(pick(
+                            "Download, verify, replace Keyclash.app, and relaunch",
+                            "下载、校验并替换当前 Keyclash.app，然后重启",
+                        ));
+                    if button.clicked() {
+                        install_clicked = true;
+                    }
+                } else {
+                    ui.hyperlink_to(release.download_label(), &release.dmg_url);
+                }
+                ui.hyperlink_to(pick("Release notes", "更新日志"), &release.release_notes_url);
+            }
+        },
     }
-    ui.hyperlink_to(pick("Release notes", "更新日志"), &release.release_notes_url);
+    install_clicked
 }
 
-fn update_settings(ui: &mut egui::Ui, s: &settings::Settings, updates: &Checker) -> bool {
+fn update_settings(ui: &mut egui::Ui, s: &settings::Settings, updates: &Checker) -> Change {
     let t = th();
     card().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -164,13 +211,19 @@ fn update_settings(ui: &mut egui::Ui, s: &settings::Settings, updates: &Checker)
             .color(t.text2),
         );
         ui.horizontal_wrapped(|ui| {
-            let checking = matches!(updates.status, UpdateStatus::Checking(Check::Manual));
-            let requested = ui.add_enabled(!checking, egui::Button::new(pick("Check for Updates…", "检查更新…"))).clicked();
+            let busy = matches!(updates.status, UpdateStatus::Checking(Check::Manual)) || updates.is_installing();
+            let mut action = if ui.add_enabled(!busy, egui::Button::new(pick("Check for Updates…", "检查更新…"))).clicked() {
+                Change::CheckForUpdates
+            } else {
+                Change::Nothing
+            };
             let status = match &updates.status {
                 UpdateStatus::Current => Some(pick("You’re up to date.", "已是最新版本。").into()),
                 UpdateStatus::Checking(Check::Manual) => Some(pick("Checking…", "正在检查…").into()),
                 UpdateStatus::Failed => Some(pick("Couldn’t reach keyclash.app. Try again.", "无法连接 keyclash.app，请重试。").into()),
-                UpdateStatus::Available(release, kind) if *kind == Check::Manual || updates.banner(s).is_some() => {
+                UpdateStatus::Available(release, kind)
+                    if *kind == Check::Manual || updates.banner(s).is_some() || updates.install != InstallStatus::Idle =>
+                {
                     Some(if is_zh() {
                         format!("发现新版本 Keyclash v{}", release.version)
                     } else {
@@ -182,11 +235,13 @@ fn update_settings(ui: &mut egui::Ui, s: &settings::Settings, updates: &Checker)
             if let Some(status) = status {
                 let label = ui.label(RichText::new(status).size(13.0).color(t.text2));
                 ui.ctx().accesskit_node_builder(label.id, |node| node.set_live(egui::accesskit::Live::Polite));
-                if let UpdateStatus::Available(release, _) = &updates.status {
-                    release_actions(ui, release, updates.install_method);
+                if let UpdateStatus::Available(release, _) = &updates.status
+                    && release_actions(ui, release, updates)
+                {
+                    action = Change::InstallUpdate;
                 }
             }
-            requested
+            action
         }).inner
     }).inner
 }
@@ -236,8 +291,9 @@ pub fn settings_content(ui: &mut egui::Ui, save_appearance: bool, updates: &Chec
         });
         ui.add_space(8.0);
 
-        if update_settings(ui, &s, updates) {
-            change = Change::CheckForUpdates;
+        let update_change = update_settings(ui, &s, updates);
+        if update_change != Change::Nothing {
+            change = update_change;
         }
         ui.add_space(8.0);
 
@@ -357,20 +413,20 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let frame = |checker: &Checker, events| {
-            let mut requested = false;
+            let mut action = Change::Nothing;
             let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                requested = update_settings(ui, &s, checker);
+                action = update_settings(ui, &s, checker);
             });
             output.textures_delta.clear();
             assert!(!output.shapes.is_empty());
-            (output.platform_output.accesskit_update.unwrap().nodes, requested)
+            (output.platform_output.accesskit_update.unwrap().nodes, action)
         };
         let (idle, _) = frame(&checker, vec![]);
         assert!(idle.iter().any(|(_, n)| n.label() == Some("Check for updates automatically")
             && n.toggled() == Some(egui::accesskit::Toggled::False)));
         let (button, _) = idle.iter().find(|(_, n)| n.label() == Some("Check for Updates…")).unwrap();
         let click = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: *button, data: None };
-        assert!(frame(&checker, vec![egui::Event::AccessKitActionRequest(click)]).1);
+        assert_eq!(frame(&checker, vec![egui::Event::AccessKitActionRequest(click)]).1, Change::CheckForUpdates);
 
         checker.status = UpdateStatus::Failed;
         let (failed, _) = frame(&checker, vec![]);
@@ -384,5 +440,17 @@ mod tests {
         for label in ["Download v0.1.6", "Release notes"] {
             assert!(available.iter().any(|(_, n)| n.role() == Role::Link && n.label() == Some(label)));
         }
+
+        // Direct bundle install with a verified SHA-256 exposes the in-place Update button.
+        let verified = crate::updates::parse_manifest(format!(
+            r#"{{"version":"0.1.7","dmg_url":"https://keyclash.app/Keyclash-0.1.7.zip","sha256":"{}","release_notes_url":"https://keyclash.app/notes"}}"#,
+            "a".repeat(64)
+        ).as_bytes()).unwrap();
+        checker.target_bundle = Some(std::path::PathBuf::from("/Applications/Keyclash.app"));
+        checker.status = UpdateStatus::Available(verified, Check::Manual);
+        let (in_place, _) = frame(&checker, vec![]);
+        let (update_btn, _) = in_place.iter().find(|(_, n)| n.label() == Some("Update to v0.1.7")).unwrap();
+        let click_update = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: *update_btn, data: None };
+        assert_eq!(frame(&checker, vec![egui::Event::AccessKitActionRequest(click_update)]).1, Change::InstallUpdate);
     }
 }
