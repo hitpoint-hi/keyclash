@@ -1706,7 +1706,7 @@ dependencies = [
 
 [[package]]
 name = "keyclash"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "block2 0.6.2",
  "eframe",
