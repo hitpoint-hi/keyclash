@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Fix VS Code and Cursor Shortcut Conflicts on Mac | Keyclash</title>
+    <meta name="description" content="Fix macOS shortcuts that block VS Code and Cursor: Command-Shift-A Services, Control-Space Input Sources, Mission Control arrows, and Option-Command clashes." />
+    <link rel="canonical" href="https://keyclash.app/guides/vscode-cursor-mac-shortcut-conflicts/" />
+    <meta property="og:type" content="article" />
+    <meta property="og:site_name" content="Keyclash" />
+    <meta property="og:title" content="Fix VS Code and Cursor Shortcut Conflicts on Mac | Keyclash" />
+    <meta property="og:description" content="Fix macOS shortcuts that block VS Code and Cursor: Command-Shift-A Services, Control-Space Input Sources, Mission Control arrows, and Option-Command clashes." />
+    <meta property="og:url" content="https://keyclash.app/guides/vscode-cursor-mac-shortcut-conflicts/" />
+    <meta property="og:image" content="https://keyclash.app/share.jpg?v=0.1.8" />
+    <meta property="og:image:type" content="image/jpeg" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Keyclash for Mac social preview" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Fix VS Code and Cursor Shortcut Conflicts on Mac | Keyclash" />
+    <meta name="twitter:description" content="Fix macOS shortcuts that block VS Code and Cursor: Command-Shift-A Services, Control-Space Input Sources, Mission Control arrows, and Option-Command clashes." />
+    <meta name="twitter:image" content="https://keyclash.app/share.jpg?v=0.1.8" />
+    <meta name="twitter:image:alt" content="Keyclash for Mac social preview" />
+    <link rel="icon" href="/logo-192.png" type="image/png" />
+    <link rel="apple-touch-icon" href="/icon-512.png" />
+    <meta name="theme-color" content="#f4f6fa" />
+    <link rel="preload" href="/fonts/schibsted-grotesk.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="/homepage.css?v=0.1.8" />
+    <link rel="stylesheet" href="/guides/guides.css?v=0.1.8" />
+    <script defer src="/u/script.js?v=1" data-host-url="/u" data-website-id="75675da5-19d4-4112-b9b1-626fb2ae05ee" data-domains="keyclash.app" data-exclude-search="true" data-exclude-hash="true" data-performance="true"></script>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "Article",
+            "@id": "https://keyclash.app/guides/vscode-cursor-mac-shortcut-conflicts/#article",
+            "headline": "Fix VS Code and Cursor shortcut conflicts on Mac",
+            "description": "Fix macOS shortcuts that block VS Code and Cursor: Command-Shift-A Services, Control-Space Input Sources, Mission Control arrows, and Option-Command clashes.",
+            "mainEntityOfPage": {
+              "@type": "WebPage",
+              "@id": "https://keyclash.app/guides/vscode-cursor-mac-shortcut-conflicts/"
+            },
+            "image": "https://keyclash.app/media/01-shortcut-conflict.png",
+            "datePublished": "2026-12-20",
+            "dateModified": "2026-12-20",
+            "author": {
+              "@type": "Organization",
+              "name": "Keyclash",
+              "url": "https://keyclash.app/"
+            },
+            "publisher": {
+              "@type": "Organization",
+              "name": "Keyclash",
+              "url": "https://keyclash.app/",
+              "logo": {
+                "@type": "ImageObject",
+                "url": "https://keyclash.app/logo-192.png"
+              }
+            }
+          },
+          {
+            "@type": "BreadcrumbList",
+            "itemListElement": [
+              {
+                "@type": "ListItem",
+                "position": 1,
+                "name": "Keyclash",
+                "item": "https://keyclash.app/"
+              },
+              {
+                "@type": "ListItem",
+                "position": 2,
+                "name": "Guides",
+                "item": "https://keyclash.app/guides/"
+              },
+              {
+                "@type": "ListItem",
+                "position": 3,
+                "name": "Fix VS Code and Cursor shortcut conflicts on Mac",
+                "item": "https://keyclash.app/guides/vscode-cursor-mac-shortcut-conflicts/"
+              }
+            ]
+          }
+        ]
+      }
+    </script>
+  </head>
+  <body class="guide-page">
+    <a class="skip" href="#content">Skip to content</a>
+    <header class="mast wrap">
+      <a class="brand" href="/"><img src="/logo-192.png" width="35" height="35" alt="" />Keyclash</a>
+      <nav aria-label="Main">
+        <a href="/guides/" data-umami-event="guide-click">Guides</a>
+      </nav>
+      <a class="repo-link" href="https://github.com/hitpoint-hi/keyclash" data-umami-event="github-click">GitHub <span aria-hidden="true">↗</span></a>
+    </header>
+    <main class="guide wrap" id="content">
+      <nav class="guide-breadcrumb" aria-label="Breadcrumb"><a href="/">Keyclash</a> / <a href="/guides/" data-umami-event="guide-click">Guides</a> / <span aria-current="page">Fix VS Code and Cursor shortcut conflicts on Mac</span></nav>
+      <article>
+        <h1>Fix VS Code and Cursor shortcut conflicts on Mac</h1>
+        <p class="guide-lead">macOS system shortcuts and global hotkey tools capture keys before VS Code or Cursor ever sees them. If an editor binding opens Terminal, switches keyboard layouts, or jumps Spaces instead, disable the system binding or move the conflicting tool.</p>
+        <h2>Common macOS shortcuts that block editors</h2>
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Shortcut</th>
+              <th scope="col">What blocks VS Code / Cursor</th>
+              <th scope="col">Where to change it</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><kbd>⌘⇧A</kbd></td>
+              <td>macOS Service <strong>Search man Page Index in Terminal</strong> (opens Terminal when text is selected)</td>
+              <td><strong>System Settings → Keyboard → Keyboard Shortcuts → Services → Text</strong> (stored in <code>pbs.plist</code>)</td>
+            </tr>
+            <tr>
+              <td><kbd>⌃Space</kbd></td>
+              <td><strong>Select the previous input source</strong> blocks IntelliSense and autocomplete</td>
+              <td><strong>System Settings → Keyboard → Keyboard Shortcuts → Input Sources</strong></td>
+            </tr>
+            <tr>
+              <td><kbd>⌃↑</kbd> <kbd>⌃↓</kbd> <kbd>⌃←</kbd> <kbd>⌃→</kbd></td>
+              <td><strong>Mission Control</strong>, <strong>Application windows</strong>, and switching Spaces hijack editor and terminal navigation</td>
+              <td><strong>System Settings → Keyboard → Keyboard Shortcuts → Mission Control</strong></td>
+            </tr>
+            <tr>
+              <td><kbd>⌥⌘</kbd> combinations</td>
+              <td>Finder search (<kbd>⌥⌘Space</kbd>), Dock hiding (<kbd>⌥⌘D</kbd>), window managers (AeroSpace, OmniWM, skhd, Rectangle), or macro tools</td>
+              <td><strong>System Settings → Keyboard</strong> or the window manager / launcher config</td>
+            </tr>
+          </tbody>
+        </table>
+        <h2>Unblock the four biggest clashes</h2>
+        <ol>
+          <li><strong>Fix <kbd>⌘⇧A</kbd> opening Terminal:</strong> In <strong>System Settings → Keyboard → Keyboard Shortcuts → Services</strong>, expand <strong>Text</strong> and uncheck <strong>Search man Page Index in Terminal</strong>. See the <a href="/guides/macos-services-pbs-plist-shortcuts/" data-umami-event="guide-click">Services and pbs.plist guide</a> for inspecting <code>NSServicesStatus</code> directly.</li>
+          <li><strong>Fix <kbd>⌃Space</kbd> blocking autocomplete:</strong> Open <strong>System Settings → Keyboard → Keyboard Shortcuts → Input Sources</strong> and uncheck <strong>Select the previous input source</strong> (or move it to another combination) so <kbd>⌃Space</kbd> triggers IntelliSense.</li>
+          <li><strong>Fix <kbd>⌃↑</kbd>, <kbd>⌃↓</kbd>, <kbd>⌃←</kbd>, and <kbd>⌃→</kbd>:</strong> Open <strong>Mission Control</strong> in Keyboard Shortcuts and uncheck or rebind <strong>Mission Control</strong>, <strong>Application windows</strong>, <strong>Move left a space</strong>, and <strong>Move right a space</strong>.</li>
+          <li><strong>Check <kbd>⌥⌘</kbd> bindings:</strong> Multi-cursor (<kbd>⌥⌘↑</kbd> / <kbd>⌥⌘↓</kbd>), code folding (<kbd>⌥⌘[</kbd> / <kbd>⌥⌘]</kbd>), and sidebar toggles often collide with Dock hiding (<kbd>⌥⌘D</kbd>), tiling window managers, Keyboard Maestro, or BetterTouchTool.</li>
+        </ol>
+        <h2>Scan VS Code, Cursor, and Windsurf bindings with Keyclash</h2>
+        <p>
+          Keyclash performs a read-only scan of your editor user keybindings—including JSONC files with comments—from:
+        </p>
+        <ul>
+          <li><code>~/Library/Application Support/Code/User/keybindings.json</code></li>
+          <li><code>~/Library/Application Support/Cursor/User/keybindings.json</code></li>
+          <li><code>~/Library/Application Support/Windsurf/User/keybindings.json</code></li>
+        </ul>
+        <p>
+          Open <strong>Conflicts</strong> in Keyclash to see where macOS settings, Services in <code>pbs.plist</code>, window managers, or launcher hotkeys block your editor shortcuts. Switch to <strong>By app</strong> to inspect what Keyclash found for Visual Studio Code, Cursor, or Windsurf, or turn on <strong>Custom only</strong> to review your own bindings without built-in menus.
+        </p>
+        <figure class="guide-figure">
+          <picture>
+            <source srcset="/media/01-shortcut-conflict.webp" type="image/webp" />
+            <img
+              src="/media/01-shortcut-conflict.png"
+              width="1270"
+              height="760"
+              alt="Keyclash Conflicts showing two system-wide bindings clashing on one shortcut and listing free alternative keys."
+              loading="lazy"
+            />
+          </picture>
+          <figcaption>Keyclash surfaces system-wide conflicts alongside free alternative keys so you can remap without introducing a new clash.</figcaption>
+        </figure>
+        <p>
+          If a default editor shortcut is not in <code>keybindings.json</code>, use <strong>Look up keys</strong> in Keyclash to check whether macOS or another background tool owns that combination globally, and use <strong>Keyboard map</strong> to verify free keys before adding a custom binding.
+        </p>
+      </article>
+      <section class="guide-cta" aria-labelledby="download">
+        <h2 id="download">Get Keyclash</h2>
+        <p>Install with Homebrew:</p>
+        <div class="command-row">
+          <code>brew install --cask hitpoint-hi/tap/keyclash</code>
+          <button
+            type="button"
+            class="copy-btn"
+            data-copy-text="brew install --cask hitpoint-hi/tap/keyclash"
+            data-umami-event="copy-brew"
+            aria-label="Copy Homebrew install command"
+          >Copy</button>
+        </div>
+        <div class="guide-cta-actions">
+          <a class="button" href="https://github.com/hitpoint-hi/keyclash/releases/latest/download/Keyclash.zip" data-umami-event="download-zip">Download Keyclash.zip</a>
+          <a class="guide-secondary-link" href="https://github.com/hitpoint-hi/keyclash/releases/latest" data-umami-event="github-click">View GitHub Releases ↗</a>
+        </div>
+      </section>
+      <nav aria-labelledby="related">
+        <h2 id="related">Related guides</h2>
+        <ul>
+          <li><a href="/guides/macos-services-pbs-plist-shortcuts/" data-umami-event="guide-click">Fix macOS Services shortcut conflicts</a></li>
+          <li><a href="/guides/command-space-not-working-mac/" data-umami-event="guide-click">Fix Command-Space not working on Mac</a></li>
+          <li><a href="/guides/find-macos-shortcut-conflicts/" data-umami-event="guide-click">Find what uses a Mac shortcut</a></li>
+          <li><a href="/guides/raycast-hotkey-conflict/" data-umami-event="guide-click">Fix a Raycast hotkey conflict</a></li>
+          <li><a href="/guides/shortcutdetective-alternative/" data-umami-event="guide-click">ShortcutDetective alternatives for macOS</a></li>
+          <li><a href="/guides/" data-umami-event="guide-click">All macOS shortcut guides</a></li>
+        </ul>
+      </nav>
+    </main>
+    <footer class="wrap">
+      <a class="brand" href="/">Keyclash</a>
+      <a href="/guides/" data-umami-event="guide-click">All troubleshooting guides</a>
+      <a href="/#privacy">Privacy</a>
+    </footer>
+    <script src="/site.js?v=0.1.8" defer></script>
+  </body>
+</html>

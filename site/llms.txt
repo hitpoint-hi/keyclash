@@ -2,11 +2,11 @@
 
 > Keyclash is a free, open-source macOS utility for finding keyboard shortcut conflicts and seeing which key combinations are free.
 
-Keyclash scans installed apps, macOS settings, and supported tool configurations. The keyboard map shows which combinations are assigned. Press Command twice to open Peek, a searchable shortcut list for the frontmost app. Accessibility permission enables live menu reads and Peek.
+Keyclash scans installed apps, macOS settings, Services (`pbs.plist`), and supported launcher, window manager, and editor configurations (including Keyboard Maestro, BetterTouchTool, Raycast plaintext launcher preferences, VS Code, Cursor, and Windsurf). The keyboard map shows which combinations are assigned. Press Command twice to open Peek, a searchable shortcut list for the frontmost app. Accessibility permission enables live menu reads and Peek.
 
-Keyclash requires macOS 11 or later and supports Apple Silicon and Intel Macs.
+Keyclash requires macOS 11 or later and ships as a signed, notarized universal app for Apple Silicon and Intel Macs with verified in-place updates.
 
-Shortcut scans, optional press counts, and backups stay on your Mac. Keyclash collects no telemetry. Update checks fetch public release information without sending shortcut data. You can turn off automatic checks in Settings. A connected external agent can receive tool results.
+Shortcut scans, optional press counts, and backups stay on your Mac. The Keyclash Mac app collects no telemetry. Update checks fetch public release information without sending shortcut data. You can turn off automatic checks in Settings. This website uses cookieless, self-hosted analytics to count page views and download clicks, with no cookies or third-party trackers. A connected external agent can receive tool results.
 
 ## Install
 
@@ -17,10 +17,13 @@ With Homebrew, run `brew install --cask hitpoint-hi/tap/keyclash`. To install ma
 
 ## Guides
 
+- [macOS Keyboard Shortcut Guides](https://keyclash.app/guides/): Hub of troubleshooting guides for macOS keyboard shortcut conflicts.
 - [Find macOS Keyboard Shortcut Conflicts](https://keyclash.app/guides/find-macos-shortcut-conflicts/): Check macOS settings, Services, and hotkey tools to see which app uses a shortcut and find free keys.
+- [Fix Command-Space Not Working on Mac](https://keyclash.app/guides/command-space-not-working-mac/): Resolve conflicts between Spotlight, Input Sources, Siri, Dictation, Raycast, Alfred, and ChatGPT desktop.
+- [Fix VS Code and Cursor Shortcut Conflicts on Mac](https://keyclash.app/guides/vscode-cursor-mac-shortcut-conflicts/): Fix Command-Shift-A Services, Control-Space Input Sources, Mission Control arrows, and Option-Command clashes, and scan editor `keybindings.json` files.
 - [Fix macOS Services Shortcuts and Inspect pbs.plist](https://keyclash.app/guides/macos-services-pbs-plist-shortcuts/): Find and disable macOS Services shortcuts in Keyboard settings or `NSServicesStatus` in `pbs.plist`.
-- [ShortcutDetective Alternatives for macOS](https://keyclash.app/guides/shortcutdetective-alternative/): Compare ShortcutDetective, Keyclash, HotkeyClash, KeyClu, and KeyCue.
 - [Fix Raycast Hotkey Conflicts on macOS](https://keyclash.app/guides/raycast-hotkey-conflict/): Check Spotlight, Input Sources, Services, and window manager settings when a Raycast hotkey is blocked.
+- [ShortcutDetective Alternatives for macOS](https://keyclash.app/guides/shortcutdetective-alternative/): Compare ShortcutDetective, Keyclash, HotkeyClash, KeyClu, and KeyCue.
 
 ## Project links
 

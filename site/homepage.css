@@ -536,6 +536,47 @@ video + details {
   font: 13px/1.6 var(--mono);
   overflow-wrap: anywhere;
 }
+.command-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  margin-block: 8px 10px;
+  padding: 10px 12px 10px 14px;
+  border: 1px solid var(--rule);
+  border-radius: 7px;
+  background: #eaedf3;
+}
+.command-row .install-command,
+.command-row code {
+  margin: 0;
+  flex: 1 1 220px;
+  color: var(--ink);
+  font: 13px/1.55 var(--mono);
+  overflow-wrap: anywhere;
+}
+.copy-btn {
+  flex: 0 0 auto;
+  border: 1px solid #9aa1b0;
+  border-radius: 6px;
+  background: var(--paper);
+  color: var(--ink);
+  padding: 5px 11px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+}
+.copy-btn:hover {
+  border-color: var(--blue-deep);
+  color: var(--blue-deep);
+}
+.copy-btn[data-copied="true"] {
+  background: var(--blue-deep);
+  border-color: var(--blue-deep);
+  color: #fff;
+}
 .peek-section {
   background: #dfe8f8;
 }

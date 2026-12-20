@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Fix Command-Space Not Working on Mac | Keyclash</title>
+    <meta name="description" content="Fix Command-Space when Spotlight, Raycast, or Alfred stops opening. Check Input Sources, Siri, Dictation, ChatGPT desktop, and other Mac shortcut conflicts." />
+    <link rel="canonical" href="https://keyclash.app/guides/command-space-not-working-mac/" />
+    <meta property="og:type" content="article" />
+    <meta property="og:site_name" content="Keyclash" />
+    <meta property="og:title" content="Fix Command-Space Not Working on Mac | Keyclash" />
+    <meta property="og:description" content="Fix Command-Space when Spotlight, Raycast, or Alfred stops opening. Check Input Sources, Siri, Dictation, ChatGPT desktop, and other Mac shortcut conflicts." />
+    <meta property="og:url" content="https://keyclash.app/guides/command-space-not-working-mac/" />
+    <meta property="og:image" content="https://keyclash.app/share.jpg?v=0.1.8" />
+    <meta property="og:image:type" content="image/jpeg" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Keyclash for Mac social preview" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Fix Command-Space Not Working on Mac | Keyclash" />
+    <meta name="twitter:description" content="Fix Command-Space when Spotlight, Raycast, or Alfred stops opening. Check Input Sources, Siri, Dictation, ChatGPT desktop, and other Mac shortcut conflicts." />
+    <meta name="twitter:image" content="https://keyclash.app/share.jpg?v=0.1.8" />
+    <meta name="twitter:image:alt" content="Keyclash for Mac social preview" />
+    <link rel="icon" href="/logo-192.png" type="image/png" />
+    <link rel="apple-touch-icon" href="/icon-512.png" />
+    <meta name="theme-color" content="#f4f6fa" />
+    <link rel="preload" href="/fonts/schibsted-grotesk.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="/homepage.css?v=0.1.8" />
+    <link rel="stylesheet" href="/guides/guides.css?v=0.1.8" />
+    <script defer src="/u/script.js?v=1" data-host-url="/u" data-website-id="75675da5-19d4-4112-b9b1-626fb2ae05ee" data-domains="keyclash.app" data-exclude-search="true" data-exclude-hash="true" data-performance="true"></script>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "Article",
+            "@id": "https://keyclash.app/guides/command-space-not-working-mac/#article",
+            "headline": "Fix Command-Space not working on Mac",
+            "description": "Fix Command-Space when Spotlight, Raycast, or Alfred stops opening. Check Input Sources, Siri, Dictation, ChatGPT desktop, and other Mac shortcut conflicts.",
+            "mainEntityOfPage": {
+              "@type": "WebPage",
+              "@id": "https://keyclash.app/guides/command-space-not-working-mac/"
+            },
+            "image": "https://keyclash.app/media/02-keyboard-map.png",
+            "datePublished": "2026-12-20",
+            "dateModified": "2026-12-20",
+            "author": {
+              "@type": "Organization",
+              "name": "Keyclash",
+              "url": "https://keyclash.app/"
+            },
+            "publisher": {
+              "@type": "Organization",
+              "name": "Keyclash",
+              "url": "https://keyclash.app/",
+              "logo": {
+                "@type": "ImageObject",
+                "url": "https://keyclash.app/logo-192.png"
+              }
+            }
+          },
+          {
+            "@type": "BreadcrumbList",
+            "itemListElement": [
+              {
+                "@type": "ListItem",
+                "position": 1,
+                "name": "Keyclash",
+                "item": "https://keyclash.app/"
+              },
+              {
+                "@type": "ListItem",
+                "position": 2,
+                "name": "Guides",
+                "item": "https://keyclash.app/guides/"
+              },
+              {
+                "@type": "ListItem",
+                "position": 3,
+                "name": "Fix Command-Space not working on Mac",
+                "item": "https://keyclash.app/guides/command-space-not-working-mac/"
+              }
+            ]
+          }
+        ]
+      }
+    </script>
+  </head>
+  <body class="guide-page">
+    <a class="skip" href="#content">Skip to content</a>
+    <header class="mast wrap">
+      <a class="brand" href="/"><img src="/logo-192.png" width="35" height="35" alt="" />Keyclash</a>
+      <nav aria-label="Main">
+        <a href="/guides/" data-umami-event="guide-click">Guides</a>
+      </nav>
+      <a class="repo-link" href="https://github.com/hitpoint-hi/keyclash" data-umami-event="github-click">GitHub <span aria-hidden="true">↗</span></a>
+    </header>
+    <main class="guide wrap" id="content">
+      <nav class="guide-breadcrumb" aria-label="Breadcrumb"><a href="/">Keyclash</a> / <a href="/guides/" data-umami-event="guide-click">Guides</a> / <span aria-current="page">Fix Command-Space not working on Mac</span></nav>
+      <article>
+        <h1>Fix Command-Space not working on Mac</h1>
+        <p class="guide-lead">When <kbd>Command-Space</kbd> stops opening Spotlight, Raycast, or Alfred, another macOS setting or launcher is usually intercepting the Space bar combination first. Check what happens on screen when you press it, then clear the overlapping owner.</p>
+        <h2>Match the symptom to the owner</h2>
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">What happens on <kbd>⌘Space</kbd></th>
+              <th scope="col">Likely owner</th>
+              <th scope="col">Where to check</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Keyboard layout switcher flashes or changes language</td>
+              <td>macOS Input Sources (legacy <kbd>⌘Space</kbd> or <kbd>⌃Space</kbd>)</td>
+              <td><strong>System Settings → Keyboard → Keyboard Shortcuts → Input Sources</strong></td>
+            </tr>
+            <tr>
+              <td>Siri listens when you tap or hold <kbd>⌘Space</kbd></td>
+              <td>Siri keyboard shortcut</td>
+              <td><strong>System Settings → Apple Intelligence &amp; Siri</strong> (or <strong>Siri &amp; Spotlight</strong>)</td>
+            </tr>
+            <tr>
+              <td>Microphone indicator appears or dictation starts</td>
+              <td>macOS Dictation or a dictation app</td>
+              <td><strong>System Settings → Keyboard → Dictation</strong>, ChatGPT desktop, or Wispr Flow</td>
+            </tr>
+            <tr>
+              <td>Spotlight opens instead of Raycast or Alfred</td>
+              <td>Spotlight search shortcut</td>
+              <td><strong>System Settings → Keyboard → Keyboard Shortcuts → Spotlight</strong></td>
+            </tr>
+            <tr>
+              <td>Raycast, Alfred, or ChatGPT prompt opens instead</td>
+              <td>Third-party launcher hotkey</td>
+              <td><strong>Raycast Settings → General</strong>, <strong>Alfred Preferences → General</strong>, or <strong>ChatGPT Settings</strong></td>
+            </tr>
+            <tr>
+              <td>Finder search window opens</td>
+              <td>Spotlight Finder search (<kbd>⌥⌘Space</kbd>)</td>
+              <td><strong>System Settings → Keyboard → Keyboard Shortcuts → Spotlight</strong></td>
+            </tr>
+          </tbody>
+        </table>
+        <h2>Clear built-in macOS conflicts first</h2>
+        <ol>
+          <li>Open <strong>System Settings → Keyboard → Keyboard Shortcuts → Spotlight</strong>. Confirm whether <strong>Show Spotlight search</strong> is checked and bound to <kbd>⌘Space</kbd>. Uncheck it if you want Raycast or Alfred to own <kbd>⌘Space</kbd>, or re-enable it if Spotlight stopped responding.</li>
+          <li>Open <strong>Input Sources</strong> in the same Keyboard Shortcuts window. Modern macOS defaults to <kbd>⌃Space</kbd> for <strong>Select the previous input source</strong>, but Macs migrated from older macOS versions can still assign <kbd>⌘Space</kbd> here and silently override Spotlight.</li>
+          <li>Open <strong>System Settings → Apple Intelligence &amp; Siri</strong> (or <strong>Siri &amp; Spotlight</strong>) and check <strong>Keyboard Shortcut</strong>. Holding <kbd>⌘Space</kbd> is a common Siri trigger that steals slow presses.</li>
+          <li>Open <strong>System Settings → Keyboard → Dictation</strong> and check the <strong>Shortcut</strong> menu, along with the <strong>Press 🌐 key to</strong> setting if your Space or modifier presses trigger dictation.</li>
+        </ol>
+        <h2>Check Raycast, Alfred, and ChatGPT desktop</h2>
+        <p>
+          If built-in macOS shortcuts are clear, check each launcher and assistant that registers a global Space bar shortcut:
+        </p>
+        <ul>
+          <li><strong>Raycast:</strong> Open <strong>Raycast Settings → General</strong> and verify the <strong>Raycast Hotkey</strong>. If it still fails, see the <a href="/guides/raycast-hotkey-conflict/" data-umami-event="guide-click">Raycast hotkey conflict guide</a>.</li>
+          <li><strong>Alfred:</strong> Open <strong>Alfred Preferences → General</strong> and inspect <strong>Alfred Hotkey</strong>.</li>
+          <li><strong>ChatGPT desktop and dictation tools:</strong> Check ChatGPT’s launcher shortcut (often <kbd>⌥Space</kbd> or a custom <kbd>⌘Space</kbd> binding) and its dictation shortcut, plus tools like Wispr Flow, Keyboard Maestro, or BetterTouchTool.</li>
+        </ul>
+        <h2>Identify the owner in Keyclash</h2>
+        <ol>
+          <li>Open Keyclash and switch to <strong>Look up keys</strong>. Press or enter <kbd>Command-Space</kbd> to see every scanned source claiming that combination, including macOS Spotlight, Input Sources, Keyboard Maestro, BetterTouchTool, and Raycast’s plaintext launcher preference.</li>
+          <li>Check <kbd>Control-Space</kbd> and <kbd>Option-Space</kbd> as well if your modifiers are remapped in Karabiner-Elements or if ChatGPT dictation or Wispr Flow is active.</li>
+          <li>Open <strong>Conflicts</strong> to see system-wide clashes side by side, or inspect <strong>Keyboard map</strong> to pick an unused Space bar combination.</li>
+        </ol>
+        <figure class="guide-figure">
+          <picture>
+            <source srcset="/media/02-keyboard-map.webp" type="image/webp" />
+            <img
+              src="/media/02-keyboard-map.png"
+              width="1270"
+              height="760"
+              alt="Keyclash keyboard map showing free keys, app shortcuts, system-wide bindings, and conflicts across modifiers including the Space bar."
+              loading="lazy"
+            />
+          </picture>
+          <figcaption>Use Keyboard map to check who owns Space under each modifier combination and spot free keys immediately.</figcaption>
+        </figure>
+        <p>
+          Check <strong>Where we looked</strong> if a tool is missing from the scan. Keyclash reads macOS settings, ChatGPT desktop dictation settings, and Raycast’s launcher hotkey when stored in plaintext preferences; check Alfred and Raycast command or extension hotkeys in those apps’ own settings.
+        </p>
+      </article>
+      <section class="guide-cta" aria-labelledby="download">
+        <h2 id="download">Get Keyclash</h2>
+        <p>Install with Homebrew:</p>
+        <div class="command-row">
+          <code>brew install --cask hitpoint-hi/tap/keyclash</code>
+          <button
+            type="button"
+            class="copy-btn"
+            data-copy-text="brew install --cask hitpoint-hi/tap/keyclash"
+            data-umami-event="copy-brew"
+            aria-label="Copy Homebrew install command"
+          >Copy</button>
+        </div>
+        <div class="guide-cta-actions">
+          <a class="button" href="https://github.com/hitpoint-hi/keyclash/releases/latest/download/Keyclash.zip" data-umami-event="download-zip">Download Keyclash.zip</a>
+          <a class="guide-secondary-link" href="https://github.com/hitpoint-hi/keyclash/releases/latest" data-umami-event="github-click">View GitHub Releases ↗</a>
+        </div>
+      </section>
+      <nav aria-labelledby="related">
+        <h2 id="related">Related guides</h2>
+        <ul>
+          <li><a href="/guides/raycast-hotkey-conflict/" data-umami-event="guide-click">Fix a Raycast hotkey conflict</a></li>
+          <li><a href="/guides/find-macos-shortcut-conflicts/" data-umami-event="guide-click">Find what uses a Mac shortcut</a></li>
+          <li><a href="/guides/vscode-cursor-mac-shortcut-conflicts/" data-umami-event="guide-click">Fix VS Code and Cursor shortcut conflicts on Mac</a></li>
+          <li><a href="/guides/macos-services-pbs-plist-shortcuts/" data-umami-event="guide-click">Fix macOS Services shortcut conflicts</a></li>
+          <li><a href="/guides/shortcutdetective-alternative/" data-umami-event="guide-click">ShortcutDetective alternatives for macOS</a></li>
+          <li><a href="/guides/" data-umami-event="guide-click">All macOS shortcut guides</a></li>
+        </ul>
+      </nav>
+    </main>
+    <footer class="wrap">
+      <a class="brand" href="/">Keyclash</a>
+      <a href="/guides/" data-umami-event="guide-click">All troubleshooting guides</a>
+      <a href="/#privacy">Privacy</a>
+    </footer>
+    <script src="/site.js?v=0.1.8" defer></script>
+  </body>
+</html>

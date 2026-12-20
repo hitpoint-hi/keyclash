@@ -21,8 +21,13 @@
 }
 .guide-page .mast {
   justify-content: space-between;
-  gap: 12px;
+  gap: 12px 24px;
   border-color: var(--guide-line);
+}
+.guide-page .mast nav {
+  margin-left: auto;
+  display: flex;
+  gap: 22px;
 }
 .guide-page .mast a:hover,
 .guide-page footer a:hover,
@@ -39,6 +44,7 @@
 .guide-breadcrumb {
   margin-bottom: clamp(20px, 4vw, 38px);
   font-size: 14px;
+  color: var(--guide-muted);
 }
 .guide h1 {
   font-size: clamp(36px, 7vw, 66px);
@@ -88,11 +94,53 @@
 .guide pre code {
   font-size: inherit;
 }
+.guide .command-row {
+  margin-block: 0.85rem 1.15rem;
+  border-color: var(--guide-line);
+  background: var(--guide-background);
+}
+.guide .command-row code {
+  color: var(--guide-text);
+}
+.guide .copy-btn {
+  border-color: var(--guide-line);
+  background: var(--guide-panel);
+  color: var(--guide-text);
+}
+.guide .copy-btn:hover {
+  border-color: var(--guide-link);
+  color: var(--guide-link);
+}
+.guide .copy-btn[data-copied="true"] {
+  background: var(--blue-deep);
+  border-color: var(--blue-deep);
+  color: #fff;
+}
+.guide-figure {
+  margin-block: 1.5rem 1.75rem;
+  border: 1px solid var(--guide-line);
+  border-radius: 8px;
+  background: var(--guide-panel);
+  padding: 8px 8px 0;
+  overflow: hidden;
+}
+.guide-figure img {
+  width: 100%;
+  height: auto;
+  border-radius: 4px;
+}
+.guide-figure figcaption {
+  display: block;
+  padding: 10px 6px;
+  color: var(--guide-muted);
+  font: 12px/1.5 var(--mono);
+}
 .guide table {
   width: 100%;
   border-collapse: collapse;
   font-size: 0.95rem;
   text-align: left;
+  margin-block: 1rem 1.25rem;
 }
 .guide th,
 .guide td {
@@ -100,11 +148,53 @@
   border-bottom: 1px solid var(--guide-line);
   vertical-align: top;
 }
+.guide-cards {
+  list-style: none;
+  margin: 1.5rem 0 0;
+  padding: 0;
+  display: grid;
+  gap: 14px;
+}
+.guide-card {
+  margin: 0;
+}
+.guide-card a {
+  display: block;
+  padding: 18px 20px;
+  border: 1px solid var(--guide-line);
+  border-radius: 8px;
+  background: var(--guide-panel);
+  text-decoration: none;
+  transition: border-color 0.15s;
+}
+.guide-card a:hover {
+  border-color: var(--guide-link);
+}
+.guide-card strong {
+  display: block;
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  color: var(--guide-text);
+}
+.guide-card span {
+  display: block;
+  margin-top: 6px;
+  font-size: 15px;
+  color: var(--guide-muted);
+}
 .guide-cta {
   margin-top: 2.25rem;
 }
 .guide-cta h2 {
   margin-top: 0;
+}
+.guide-cta-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 20px;
+  margin-top: 1rem;
 }
 .guide-cta .button {
   background: var(--blue-deep);
@@ -112,6 +202,16 @@
 .guide-cta .button:hover {
   background: var(--ink);
 }
+.guide-secondary-link {
+  font-size: 14px;
+  font-weight: 600;
+}
 .guide-page footer {
   border-top: 1px solid var(--guide-line);
+}
+@media (prefers-reduced-motion: reduce) {
+  .copy-btn,
+  .guide-card a {
+    transition: none;
+  }
 }

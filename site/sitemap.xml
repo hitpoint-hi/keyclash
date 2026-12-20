@@ -2,22 +2,34 @@
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url>
     <loc>https://keyclash.app/</loc>
-    <lastmod>2026-12-16</lastmod>
+    <lastmod>2026-12-20</lastmod>
+  </url>
+  <url>
+    <loc>https://keyclash.app/guides/</loc>
+    <lastmod>2026-12-20</lastmod>
+  </url>
+  <url>
+    <loc>https://keyclash.app/guides/command-space-not-working-mac/</loc>
+    <lastmod>2026-12-20</lastmod>
   </url>
   <url>
     <loc>https://keyclash.app/guides/find-macos-shortcut-conflicts/</loc>
-    <lastmod>2026-12-04</lastmod>
+    <lastmod>2026-12-20</lastmod>
   </url>
   <url>
     <loc>https://keyclash.app/guides/macos-services-pbs-plist-shortcuts/</loc>
-    <lastmod>2026-12-04</lastmod>
-  </url>
-  <url>
-    <loc>https://keyclash.app/guides/shortcutdetective-alternative/</loc>
-    <lastmod>2026-12-04</lastmod>
+    <lastmod>2026-12-20</lastmod>
   </url>
   <url>
     <loc>https://keyclash.app/guides/raycast-hotkey-conflict/</loc>
-    <lastmod>2026-12-04</lastmod>
+    <lastmod>2026-12-20</lastmod>
+  </url>
+  <url>
+    <loc>https://keyclash.app/guides/shortcutdetective-alternative/</loc>
+    <lastmod>2026-12-20</lastmod>
+  </url>
+  <url>
+    <loc>https://keyclash.app/guides/vscode-cursor-mac-shortcut-conflicts/</loc>
+    <lastmod>2026-12-20</lastmod>
   </url>
 </urlset>
