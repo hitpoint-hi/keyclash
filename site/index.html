@@ -12,6 +12,7 @@
     <meta property="og:title" content="Keyclash | macOS Keyboard Shortcut Conflict Finder" />
     <meta property="og:description" content="Find which Mac apps use a shortcut, spot system-wide conflicts, and see free keys. Keyclash is free and open source for macOS." />
     <meta property="og:image" content="https://keyclash.app/share.jpg?v=0.1.8" />
+    <meta property="og:image:type" content="image/jpeg" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
     <meta property="og:image:alt" content="Keyclash for Mac social preview" />
@@ -25,10 +26,17 @@
     <meta name="theme-color" content="#f4f6fa" />
     <link rel="stylesheet" href="homepage.css?v=0.1.8" />
     <link rel="preload" href="fonts/schibsted-grotesk.woff2" as="font" type="font/woff2" crossorigin />
+    <script defer src="/u/script.js?v=1" data-host-url="/u" data-website-id="75675da5-19d4-4112-b9b1-626fb2ae05ee" data-domains="keyclash.app" data-exclude-search="true" data-exclude-hash="true" data-performance="true"></script>
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
         "@graph": [
+          {
+            "@type": "WebSite",
+            "@id": "https://keyclash.app/#website",
+            "name": "Keyclash",
+            "url": "https://keyclash.app/"
+          },
           {
             "@type": ["SoftwareApplication", "SoftwareSourceCode"],
             "@id": "https://keyclash.app/#software",
@@ -39,7 +47,35 @@
             "applicationCategory": "UtilitiesApplication",
             "operatingSystem": "macOS 11 or later",
             "softwareVersion": "0.1.8",
+            "isAccessibleForFree": true,
+            "programmingLanguage": "Rust",
             "image": "https://keyclash.app/share.jpg?v=0.1.8",
+            "screenshot": [
+              "https://keyclash.app/media/01-shortcut-conflict.png",
+              "https://keyclash.app/media/02-keyboard-map.png",
+              "https://keyclash.app/media/03-peek-in-safari.png"
+            ],
+            "featureList": [
+              "Scan macOS settings, Services (pbs.plist), app menus, and supported launcher and editor configs for shortcut conflicts",
+              "Interactive free-key keyboard map by modifier combination",
+              "Double-Command Peek overlay with live search and Return to run",
+              "CLI reports, Markdown and CSV export, and local MCP server with undo",
+              "Universal Apple Silicon and Intel build with verified in-place updates"
+            ],
+            "author": {
+              "@type": "Organization",
+              "name": "Keyclash",
+              "url": "https://keyclash.app/"
+            },
+            "publisher": {
+              "@type": "Organization",
+              "name": "Keyclash",
+              "url": "https://keyclash.app/",
+              "logo": {
+                "@type": "ImageObject",
+                "url": "https://keyclash.app/logo-192.png"
+              }
+            },
             "license": "https://github.com/hitpoint-hi/keyclash/blob/main/LICENSE",
             "codeRepository": "https://github.com/hitpoint-hi/keyclash",
             "downloadUrl": "https://github.com/hitpoint-hi/keyclash/releases/latest/download/Keyclash.zip",
@@ -51,8 +87,29 @@
             },
             "sameAs": [
               "https://github.com/hitpoint-hi/keyclash",
-              "https://www.producthunt.com/products/keyclash-2"
+              "https://github.com/hitpoint-hi/homebrew-tap",
+              "https://www.producthunt.com/products/keyclash-2",
+              "https://alternativeto.net/software/keyclash/about/"
             ]
+          },
+          {
+            "@type": "VideoObject",
+            "@id": "https://keyclash.app/#launch-video",
+            "name": "Keyclash for macOS launch video",
+            "description": "See Keyclash flag a Control-Option-Space conflict between AeroSpace and Wispr Flow, map free keys on a keyboard, and open Peek in Safari by pressing Command twice.",
+            "thumbnailUrl": "https://keyclash.app/media/keyclash-launch.jpg",
+            "contentUrl": "https://keyclash.app/media/keyclash-launch.mp4",
+            "duration": "PT24S",
+            "uploadDate": "2026-11-20T15:05:44Z",
+            "publisher": {
+              "@type": "Organization",
+              "name": "Keyclash",
+              "url": "https://keyclash.app/",
+              "logo": {
+                "@type": "ImageObject",
+                "url": "https://keyclash.app/logo-192.png"
+              }
+            }
           },
           {
             "@type": "FAQPage",
@@ -79,7 +136,7 @@
                 "name": "Does Keyclash collect telemetry or upload shortcuts?",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "Keyclash includes no telemetry. Scans, optional press counts, and backups stay on your Mac. The optional update check reads public release information from keyclash.app/version.json. An external agent you connect can receive tool results."
+                  "text": "The Keyclash Mac app collects no telemetry. Scans, optional press counts, and backups stay on your Mac. The optional update check reads public release information from keyclash.app/version.json. This website uses cookieless, self-hosted analytics to count page views and download clicks, with no cookies or third-party trackers. An external agent you connect can receive tool results."
                 }
               },
               {
@@ -109,9 +166,9 @@
     <header class="mast wrap">
       <a class="brand" href="#top"><img src="logo-192.png" width="35" height="35" alt="" />Keyclash</a>
       <nav aria-label="Main">
-        <a href="#map">Keyboard map</a><a href="#setup">Setup</a><a href="#guides">Guides</a><a href="#privacy">Privacy</a>
+        <a href="#map">Keyboard map</a><a href="#setup">Setup</a><a href="/guides/" data-umami-event="guide-click">Guides</a><a href="#privacy">Privacy</a>
       </nav>
-      <a class="repo-link" href="https://github.com/hitpoint-hi/keyclash"
+      <a class="repo-link" href="https://github.com/hitpoint-hi/keyclash" data-umami-event="github-click"
         >GitHub <span aria-hidden="true">↗</span></a
       >
     </header>
@@ -127,6 +184,7 @@
             <a
               class="button"
               href="https://github.com/hitpoint-hi/keyclash/releases/latest/download/Keyclash.zip"
+              data-umami-event="download-zip"
               ><svg aria-hidden="true" viewBox="0 0 24 24">
                 <path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4" /></svg
               >Download for Mac</a
@@ -138,19 +196,22 @@
             >
           </div>
           <p class="release">
-            <span class="dot"></span>v0.1.8 <span>·</span> macOS 11+ <span>·</span> Free &amp; open source
+            <span class="dot"></span>v0.1.8 <span>·</span> macOS 11+ (Apple Silicon &amp; Intel) <span>·</span> Signed &amp; notarized <span>·</span> Free &amp; open source
           </p>
-          <a class="product-hunt-link" href="https://www.producthunt.com/products/keyclash-2">Featured on Product Hunt ↗</a>
+          <a class="product-hunt-link" href="https://www.producthunt.com/products/keyclash-2" data-umami-event="producthunt-click">Featured on Product Hunt ↗</a>
         </div>
         <figure class="plate">
           <div class="photo">
-            <img
-              src="media/modifier-keys.jpg?v=logo-palette"
-              width="1200"
-              height="900"
-              alt="Red Command, black Option, and white Shift keycaps suspended above one another."
-              fetchpriority="high"
-            />
+            <picture>
+              <source srcset="media/modifier-keys.webp?v=logo-palette" type="image/webp" />
+              <img
+                src="media/modifier-keys.jpg?v=logo-palette"
+                width="1200"
+                height="900"
+                alt="Red Command, black Option, and white Shift keycaps suspended above one another."
+                fetchpriority="high"
+              />
+            </picture>
           </div>
           <figcaption>
             <span>Modifier keys</span><span>⌘ Command &nbsp; ⌥ Option &nbsp; ⇧ Shift</span>
@@ -172,10 +233,13 @@
         <div>ChatGPT dictation</div>
         <div>Maccy</div>
         <div>Zethos</div>
+        <div>Keyboard Maestro</div>
+        <div>BetterTouchTool</div>
+        <div>Raycast</div>
         <div>VS Code, Cursor, and Windsurf</div>
         <div>Keyclash Peek</div>
         <p class="sources-next">
-          Keyclash scans <a href="/guides/macos-services-pbs-plist-shortcuts/">macOS Services and Quick Actions (pbs.plist)</a>.
+          Keyclash scans <a href="/guides/macos-services-pbs-plist-shortcuts/" data-umami-event="guide-click">macOS Services and Quick Actions (pbs.plist)</a>.
         </p>
       </div>
       <section class="launch wrap section" id="launch" aria-labelledby="launch-h">
@@ -258,9 +322,18 @@
         <ol>
           <li>
             Install with Homebrew.
-            <code class="install-command">brew install --cask hitpoint-hi/tap/keyclash</code>
-            Or <a href="https://github.com/hitpoint-hi/keyclash/releases/latest/download/Keyclash.zip">download the signed, notarized ZIP</a>,
-            unzip it, and move Keyclash to Applications. Open Keyclash.
+            <div class="command-row">
+              <code class="install-command">brew install --cask hitpoint-hi/tap/keyclash</code>
+              <button
+                type="button"
+                class="copy-btn"
+                data-copy-text="brew install --cask hitpoint-hi/tap/keyclash"
+                data-umami-event="copy-brew"
+                aria-label="Copy Homebrew install command"
+              >Copy</button>
+            </div>
+            Or <a href="https://github.com/hitpoint-hi/keyclash/releases/latest/download/Keyclash.zip" data-umami-event="download-zip">download the universal Apple Silicon &amp; Intel ZIP</a>
+            (signed and notarized by Apple), unzip it, and move Keyclash to Applications. Open Keyclash.
           </li>
           <li>
             To use Peek, click <strong>Ask macOS for permission</strong>. Enable Keyclash in System
@@ -315,6 +388,11 @@
             Use Custom only or <code>--custom-only</code> to see user bindings.
             Reports include the active keyboard layout and its input source ID when available.
           </dd>
+          <dt>Update in place</dt>
+          <dd>
+            Direct installs verify the release SHA-256 and Apple Developer ID signature and replace the app in
+            place. Homebrew installs offer a one-click copy for <code>brew upgrade --cask keyclash</code>.
+          </dd>
           <dt>Review remaps with an agent</dt>
           <dd>
             Connect an MCP client to propose changes. Review each diff before applying it, and undo it when
@@ -327,7 +405,7 @@
           <h2>Your Mac.<br />Your data.</h2>
           <div>
             <p>
-              Shortcut scans, counts, and backups stay in a folder you control.
+              The Keyclash Mac app collects no telemetry. Shortcut scans, counts, and backups stay in a folder you control.
             </p>
             <code>~/Library/Application Support/Keyclash/</code>
             <p class="aside">
@@ -335,17 +413,23 @@
               day. Your typed text stays out of the log.
             </p>
             <p class="aside">Update checks read keyclash.app/version.json. You can turn off automatic checks in Settings.</p>
+            <p class="aside">This website uses cookieless, self-hosted analytics to count page views and download clicks, with no cookies or third-party trackers.</p>
             <p class="aside">If you connect an external agent, its client receives the tool results.</p>
           </div>
         </div>
       </section>
       <section id="guides" class="section wrap split">
-        <h2>Troubleshooting guides</h2>
+        <div>
+          <h2>Troubleshooting guides</h2>
+          <p class="aside"><a href="/guides/" data-umami-event="guide-click">Browse all guides →</a></p>
+        </div>
         <ul class="guide-links">
-          <li><a href="/guides/find-macos-shortcut-conflicts/">Find what uses a Mac shortcut</a></li>
-          <li><a href="/guides/macos-services-pbs-plist-shortcuts/">Fix a shortcut assigned to a macOS Service</a></li>
-          <li><a href="/guides/shortcutdetective-alternative/">Compare ShortcutDetective alternatives</a></li>
-          <li><a href="/guides/raycast-hotkey-conflict/">Fix a Raycast hotkey conflict</a></li>
+          <li><a href="/guides/find-macos-shortcut-conflicts/" data-umami-event="guide-click">Find what uses a Mac shortcut</a></li>
+          <li><a href="/guides/command-space-not-working-mac/" data-umami-event="guide-click">Fix Command-Space not working on Mac</a></li>
+          <li><a href="/guides/vscode-cursor-mac-shortcut-conflicts/" data-umami-event="guide-click">Fix VS Code and Cursor shortcut conflicts on Mac</a></li>
+          <li><a href="/guides/macos-services-pbs-plist-shortcuts/" data-umami-event="guide-click">Fix a shortcut assigned to a macOS Service</a></li>
+          <li><a href="/guides/raycast-hotkey-conflict/" data-umami-event="guide-click">Fix a Raycast hotkey conflict</a></li>
+          <li><a href="/guides/shortcutdetective-alternative/" data-umami-event="guide-click">Compare ShortcutDetective alternatives</a></li>
         </ul>
       </section>
       <section id="faq" class="section wrap split">
@@ -353,7 +437,7 @@
         <div class="questions">
           <details>
             <summary>How is Keyclash different from other Mac shortcut tools?</summary>
-            <p>Keyclash scans shortcuts across apps and settings, shows free keys on a keyboard map, and opens a searchable list for the current app when you press Command twice. See the <a href="/guides/shortcutdetective-alternative/">comparison with other shortcut tools</a>.</p>
+            <p>Keyclash scans shortcuts across apps and settings, shows free keys on a keyboard map, and opens a searchable list for the current app when you press Command twice. See the <a href="/guides/shortcutdetective-alternative/" data-umami-event="guide-click">comparison with other shortcut tools</a>.</p>
           </details>
           <details>
             <summary>Why does Keyclash ask for Accessibility and Full Disk Access?</summary>
@@ -361,11 +445,11 @@
           </details>
           <details>
             <summary>Does Keyclash collect telemetry or upload shortcuts?</summary>
-            <p>Keyclash includes no telemetry. Scans, optional press counts, and backups stay on your Mac. The optional update check reads public release information from keyclash.app/version.json. An external agent you connect can receive tool results.</p>
+            <p>The Keyclash Mac app collects no telemetry. Scans, optional press counts, and backups stay on your Mac. The optional update check reads public release information from keyclash.app/version.json. This website uses cookieless, self-hosted analytics to count page views and download clicks, with no cookies or third-party trackers. An external agent you connect can receive tool results.</p>
           </details>
           <details>
             <summary>Can Keyclash read Raycast hotkeys?</summary>
-            <p>Keyclash reads Raycast's launcher hotkey when it is stored in plaintext preferences. Check Raycast Settings for command and extension hotkeys. <a href="/guides/raycast-hotkey-conflict/">Fix a Raycast hotkey conflict.</a></p>
+            <p>Keyclash reads Raycast's launcher hotkey when it is stored in plaintext preferences. Check Raycast Settings for command and extension hotkeys. <a href="/guides/raycast-hotkey-conflict/" data-umami-event="guide-click">Fix a Raycast hotkey conflict.</a></p>
           </details>
           <details>
             <summary>Is this the Keyclash game on Steam?</summary>
@@ -378,7 +462,7 @@
           <div>
             <h2>Build from <em>source.</em></h2>
             <p>Keyclash runs on Rust and egui.</p>
-            <a href="https://github.com/hitpoint-hi/keyclash">Explore the repository ↗</a>
+            <a href="https://github.com/hitpoint-hi/keyclash" data-umami-event="github-click">Explore the repository ↗</a>
           </div>
           <pre><code>git clone https://github.com/hitpoint-hi/keyclash
 cd keyclash
@@ -388,11 +472,12 @@ cargo run</code></pre>
     </main>
     <footer class="wrap">
       <a class="brand" href="#top"><img src="logo-192.png" width="27" height="27" alt="" />Keyclash</a
-      ><a href="#guides">Troubleshooting guides</a
-      ><a href="https://github.com/hitpoint-hi/keyclash/issues">Report an issue ↗</a
+      ><a href="/guides/" data-umami-event="guide-click">Troubleshooting guides</a
+      ><a href="https://github.com/hitpoint-hi/keyclash/issues" data-umami-event="github-click">Report an issue ↗</a
       ><a href="https://github.com/hitpoint-hi/keyclash/blob/main/LICENSE">MIT license</a
       ><a href="#top">Back to top ↑</a>
     </footer>
     <script src="keymap.js?v=23e870e" defer></script>
+    <script src="site.js?v=0.1.8" defer></script>
   </body>
 </html>

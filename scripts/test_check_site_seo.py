@@ -157,6 +157,39 @@ class SiteSeoTests(unittest.TestCase):
                 ],
             )
 
+    def test_proxied_umami_script_is_allowlisted_only_for_same_origin_scripts(self):
+        for source in (
+            '<script defer src="/u/script.js"></script>',
+            '<script defer src="/u/script.js?v=1"></script>',
+            '<script defer src="https://keyclash.app/u/script.js?v=1"></script>',
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(self.reference_errors(seo.Page(source)), [])
+
+        for source in (
+            '<script src="/u/other.js"></script>',
+            '<script src="/u/script.js#frag"></script>',
+            '<script src="http://keyclash.app/u/script.js"></script>',
+            '<script src="https://example.com/u/script.js"></script>',
+            '<img src="/u/script.js">',
+            '<link rel="stylesheet" href="/u/script.js">',
+        ):
+            with self.subTest(source=source):
+                self.assertTrue(self.reference_errors(seo.Page(source)))
+
+    def test_guides_hub_requires_collection_schema_and_website_og_type(self):
+        page = seo.Page(
+            "<head>"
+            "<title>Guides | Keyclash</title>"
+            '<meta name="description" content="Guides hub">'
+            '<link rel="canonical" href="https://keyclash.app/guides/">'
+            '<meta property="og:type" content="article">'
+            "</head>"
+        )
+        seo.check_page(seo.SITE / "guides/index.html", page, set())
+        self.assertIn("incorrect og:type", page.errors)
+        self.assertIn("missing JSON-LD types: BreadcrumbList, CollectionPage, ItemList", page.errors)
+
 
 if __name__ == "__main__":
     unittest.main()

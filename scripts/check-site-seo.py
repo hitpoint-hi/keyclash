@@ -15,6 +15,7 @@ SITE = Path(__file__).resolve().parents[1] / "site"
 ORIGIN = "https://keyclash.app"
 HOST = urlsplit(ORIGIN).hostname
 HTTPS_AUTHORITIES = {HOST, f"{HOST}:443"}
+PROXIED_SCRIPTS = {"/u/script.js"}
 IMAGE_ATTRIBUTES = {
     "image": {"href", "xlink:href"},
     "img": {"src", "srcset"},
@@ -70,7 +71,7 @@ class Page(HTMLParser):
             self.in_title = True
         if tag == "meta" and self.in_head:
             key = attrs.get("property") or attrs.get("name")
-            if key in (*SOCIAL_TAGS, "description"):
+            if key in (*SOCIAL_TAGS, "description", "robots"):
                 if key in self.meta:
                     self.errors.append(f"duplicate meta tag {key}")
                 self.meta[key] = attrs.get("content", "").strip()
@@ -101,9 +102,14 @@ class Page(HTMLParser):
             if name in {"href", "xlink:href", "src", "poster", "action", "formaction"} or (
                 name == "data" and tag == "object"
             ):
-                asset = name in {"src", "poster", "data"} or tag in {"link", "image", "use"}
-                kind = "asset" if asset else "link"
-                self.references.append((line, value, "image" if name in image_attributes else kind))
+                if tag == "script" and name == "src":
+                    kind = "script"
+                elif name in image_attributes:
+                    kind = "image"
+                else:
+                    asset = name in {"src", "poster", "data"} or tag in {"link", "image", "use"}
+                    kind = "asset" if asset else "link"
+                self.references.append((line, value, kind))
             if name in {"srcset", "imagesrcset"}:
                 kind = "image" if name in image_attributes else "asset"
                 for url in srcset_urls(value):
@@ -228,6 +234,7 @@ def schema_types(block):
 def check_page(path, page, titles):
     expected = canonical_url(path)
     main = path == SITE / "index.html"
+    guides_hub = path == SITE / "guides/index.html"
     titles_found = [" ".join(title.split()) for title in page.title]
     if len(titles_found) != 1 or not 0 < len(titles_found[0]) <= 70:
         page.errors.append("expected one title of 1–70 characters")
@@ -245,7 +252,7 @@ def check_page(path, page, titles):
             page.errors.append(f"missing social tag {key}")
     if page.meta.get("og:url") != expected:
         page.errors.append("og:url must match the canonical URL")
-    if page.meta.get("og:type") != ("website" if main else "article"):
+    if page.meta.get("og:type") != ("website" if (main or guides_hub) else "article"):
         page.errors.append("incorrect og:type")
     if page.meta.get("twitter:card") != "summary_large_image":
         page.errors.append("expected a summary_large_image Twitter card")
@@ -259,7 +266,12 @@ def check_page(path, page, titles):
             types.update(schema_types(block))
         except ValueError as error:
             page.errors.append(f"invalid JSON-LD: {error}")
-    required = {"SoftwareApplication", "FAQPage"} if main else {"Article", "BreadcrumbList"}
+    if main:
+        required = {"WebSite", "SoftwareApplication", "VideoObject", "FAQPage"}
+    elif guides_hub:
+        required = {"CollectionPage", "ItemList", "BreadcrumbList"}
+    else:
+        required = {"Article", "BreadcrumbList"}
     if required - types:
         page.errors.append(f"missing JSON-LD types: {', '.join(sorted(required - types))}")
 
@@ -286,6 +298,9 @@ def check_reference(value, kind, base, pages, stylesheets):
             return f"expected a URL at {ORIGIN}: {value!r}"
         return f"external asset {value!r}" if kind != "link" else None
 
+    if kind == "script" and url.path in PROXIED_SCRIPTS and not url.fragment:
+        return None
+
     target = local_file(url.path)
     if target is None:
         return f"missing local link or asset {value!r}"
@@ -300,7 +315,12 @@ def check_reference(value, kind, base, pages, stylesheets):
 
 
 def main():
-    paths = [SITE / "index.html", *sorted((SITE / "guides").glob("*/index.html"))]
+    guides_hub = SITE / "guides/index.html"
+    paths = [
+        SITE / "index.html",
+        *([guides_hub] if guides_hub.is_file() else []),
+        *sorted((SITE / "guides").glob("*/index.html")),
+    ]
     errors, sitemap_urls = check_crawl(paths)
     pages = {path: Page(path.read_text(encoding="utf-8")) for path in paths}
     titles = set()
@@ -313,6 +333,21 @@ def main():
             if error:
                 page.errors.append(f"{line}: {error}")
         errors.extend(f"{path.relative_to(SITE)}: {error}" for error in page.errors)
+
+    not_found = SITE / "404.html"
+    checked_pages = len(pages)
+    if not_found.is_file():
+        checked_pages += 1
+        page_404 = Page(not_found.read_text(encoding="utf-8"))
+        robots_directives = {part.strip().lower() for part in page_404.meta.get("robots", "").split(",") if part.strip()}
+        if "noindex" not in robots_directives:
+            page_404.errors.append("404.html must include a noindex robots meta tag")
+        pages_with_404 = {**pages, not_found: page_404}
+        for line, value, kind in page_404.references:
+            error = check_reference(value, kind, f"{ORIGIN}/404.html", pages_with_404, stylesheets)
+            if error:
+                page_404.errors.append(f"{line}: {error}")
+        errors.extend(f"404.html: {error}" for error in page_404.errors)
 
     checked_css = set()
     while stylesheets - checked_css:
@@ -329,7 +364,7 @@ def main():
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1
-    print(f"Checked robots.txt, sitemap.xml, llms.txt, {len(pages)} HTML pages, and {len(checked_css)} stylesheets.")
+    print(f"Checked robots.txt, sitemap.xml, llms.txt, {checked_pages} HTML pages, and {len(checked_css)} stylesheets.")
     return 0
 
 
