@@ -208,6 +208,9 @@ pub fn omniwm_binding(t: &Trigger) -> Result<String, String> {
     if mods & FN != 0 {
         return Err("OmniWM bindings have no fn modifier.".into());
     }
+    if !known_key(key) {
+        return Err("Keyclash cannot write this key name for OmniWM. Pick a standard key.".into());
+    }
     let name = match key {
         "Left" | "Right" | "Up" | "Down" => format!("{key} Arrow"),
         k => k.to_string(),

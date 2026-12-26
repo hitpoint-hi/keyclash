@@ -28,6 +28,8 @@ pub struct KeyboardMap {
     pub heat: bool,
     /// Last physical modifier state, used to distinguish a new press from release.
     held_modifiers: u8,
+    /// Per-scan cache of remappable active conflicts for the selected free key (`(scan_gen, trigger, results)`).
+    free_remap_cache: Option<(u64, Trigger, Vec<(Shortcut, Kind)>)>,
 }
 
 /// What a key is used for with the current modifier keys; it picks the key's colors.
@@ -165,7 +167,7 @@ impl KeyboardMap {
     #[cfg(test)]
     pub fn show(&mut self, ui: &mut egui::Ui, list: &[Shortcut], conflicts: &[Conflict], usev: &mut crate::use_tab::UseView, used: &crate::usage::Report) {
         let cache = RefCell::new(HashMap::new());
-        let _ = self.show_with_remap(ui, list, conflicts, conflicts, &[], &cache, usev, used);
+        let _ = self.show_with_remap(ui, list, conflicts, conflicts, &[], &cache, 0, usev, used);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -177,6 +179,7 @@ impl KeyboardMap {
         active_conflicts: &[Conflict],
         apps: &[AppInfo],
         sandbox_cache: &RefCell<HashMap<String, bool>>,
+        scan_gen: u64,
         usev: &mut crate::use_tab::UseView,
         used: &crate::usage::Report,
     ) -> Option<KeyboardAction> {
@@ -335,8 +338,8 @@ impl KeyboardMap {
                     let unit = (ui.available_width() / ROW_UNITS).min(60.0);
                     let pad = ((ui.available_width() - unit * ROW_UNITS) / 2.0).max(0.0);
                     let row_gaps = 5.0 * ui.spacing().item_spacing.y;
-                    let room = height - (ui.cursor().top() - left.top()) - 12.0 - row_gaps;
-                    let key_h = (unit * 0.9).round().max(36.0).min((room / 6.0).floor().max(28.0));
+                    let room = height - (ui.cursor().top() - left.top()) - 14.0 - row_gaps;
+                    let key_h = (unit * 0.9).round().max(36.0).min((room / 6.0).floor().max(22.0));
                     let compact = unit < 36.0 || key_h < 36.0;
                     for &row in ANSI_ROWS {
                         ui.horizontal(|ui| {
@@ -542,7 +545,7 @@ impl KeyboardMap {
         let mut action = None;
         ui.scope_builder(egui::UiBuilder::new().id_salt("shortcut-pane").max_rect(right), |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(right));
-            action = self.show_matches(ui, mods, &on_key, list, active_conflicts, apps, sandbox_cache);
+            action = self.show_matches(ui, mods, &on_key, list, active_conflicts, apps, sandbox_cache, scan_gen);
         });
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(if held != 0 { 60 } else { 250 }));
         action
@@ -558,6 +561,7 @@ impl KeyboardMap {
         conflicts: &[Conflict],
         apps: &[AppInfo],
         sandbox_cache: &RefCell<HashMap<String, bool>>,
+        scan_gen: u64,
     ) -> Option<KeyboardAction> {
         let t = th();
         let mut action = None;
@@ -629,15 +633,22 @@ impl KeyboardMap {
                                 });
                                 ui.add_space(4.0);
                             }
-                            let targets = if safe_destination {
-                                crate::remap_ui::active_remappable_conflicts(
-                                    conflicts,
-                                    list,
-                                    apps,
-                                    sandbox_cache,
-                                    &candidate,
-                                    5,
-                                )
+                            let targets: Vec<(Shortcut, Kind)> = if safe_destination {
+                                match &self.free_remap_cache {
+                                    Some((g, trig, cached)) if *g == scan_gen && trig == &candidate => cached.clone(),
+                                    _ => {
+                                        let computed = crate::remap_ui::active_remappable_conflicts(
+                                            conflicts,
+                                            list,
+                                            apps,
+                                            sandbox_cache,
+                                            &candidate,
+                                            5,
+                                        );
+                                        self.free_remap_cache = Some((scan_gen, candidate.clone(), computed.clone()));
+                                        computed
+                                    }
+                                }
                             } else {
                                 Vec::new()
                             };
@@ -1104,7 +1115,7 @@ mod tests {
 
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                let _ = map.show_with_remap(ui, &list, &conflicts, &conflicts, &[], &cache, &mut Default::default(), &Default::default());
+                let _ = map.show_with_remap(ui, &list, &conflicts, &conflicts, &[], &cache, 1, &mut Default::default(), &Default::default());
             });
         });
         out.textures_delta.clear();
@@ -1125,7 +1136,7 @@ mod tests {
             egui::RawInput { screen_rect: Some(screen), events: vec![egui::Event::AccessKitActionRequest(click)], ..Default::default() },
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    got = map.show_with_remap(ui, &list, &conflicts, &conflicts, &[], &cache, &mut Default::default(), &Default::default());
+                    got = map.show_with_remap(ui, &list, &conflicts, &conflicts, &[], &cache, 1, &mut Default::default(), &Default::default());
                 });
             },
         );
@@ -1143,7 +1154,7 @@ mod tests {
         let mut shift_map = KeyboardMap { locked: SHIFT, selected: Some("J".into()), ..Default::default() };
         let mut out3 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                let _ = shift_map.show_with_remap(ui, &list, &conflicts, &conflicts, &[], &cache, &mut Default::default(), &Default::default());
+                let _ = shift_map.show_with_remap(ui, &list, &conflicts, &conflicts, &[], &cache, 1, &mut Default::default(), &Default::default());
             });
         });
         out3.textures_delta.clear();
@@ -1161,7 +1172,7 @@ mod tests {
         let mut opt_map = KeyboardMap { locked: OPT | SHIFT, selected: Some("J".into()), ..Default::default() };
         let mut out4 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                let _ = opt_map.show_with_remap(ui, &opt_list, &[], &[], &[], &cache, &mut Default::default(), &Default::default());
+                let _ = opt_map.show_with_remap(ui, &opt_list, &[], &[], &[], &cache, 1, &mut Default::default(), &Default::default());
             });
         });
         out4.textures_delta.clear();

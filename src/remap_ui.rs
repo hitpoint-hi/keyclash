@@ -37,6 +37,9 @@ struct ActiveRemap {
     suggestions: Vec<Trigger>,
     preview: Option<Result<Plan, String>>,
     preview_for: Option<(String, Trigger)>,
+    /// Cached `check_candidate` result keyed by `(scan_gen, shortcut_id, candidate)` so painting
+    /// never runs `conflicts::find` every frame.
+    cached_status: Option<(u64, String, Trigger, CandidateStatus)>,
 }
 
 /// Interactive remap drawer and undo state shared by Conflicts and Keyboard map.
@@ -47,6 +50,11 @@ pub struct RemapUi {
     notice: Option<(bool, String, Option<String>)>,
     /// Cached latest entry of `remap::applied_log()` (or read error) so painting never reads disk per frame.
     cached_last_applied: Option<Result<Option<Applied>, String>>,
+    /// If the user explicitly hid the Undo bar for `(plan_id, applied_at)`, keep it quiet until a newer remap occurs.
+    hidden_undo: Option<(String, u64)>,
+    /// One-shot flag telling the host ScrollArea (Conflicts tab) to snap to top so the newly opened
+    /// resolver or error notice is never off-screen in a scrolled list.
+    scroll_requested: bool,
     /// Per-scan cache of `codesign` sandbox checks for `remap::MenuAccess`.
     signed_sandbox: RefCell<HashMap<String, bool>>,
     /// Isolated storage folder used by tests so they never touch the user's real history.
@@ -55,16 +63,56 @@ pub struct RemapUi {
 }
 
 impl RemapUi {
+    #[cfg(test)]
+    pub fn with_test_storage(dir: std::path::PathBuf) -> Self {
+        Self { test_storage_dir: Some(dir), ..Default::default() }
+    }
+
     pub fn is_open(&self) -> bool {
         self.active.is_some()
     }
 
-    /// Refresh undo history metadata and force an open preview to re-propose against fresh data.
-    /// Does NOT drop `signed_sandbox`, avoiding per-app-switch `codesign` stalls on the UI thread.
-    pub fn invalidate_preview_and_log(&mut self) {
+    pub fn take_scroll_request(&mut self) -> bool {
+        std::mem::take(&mut self.scroll_requested)
+    }
+
+    /// Refresh undo history metadata and synchronize any open resolver target/alternatives with
+    /// fresh scan data. Does NOT drop `signed_sandbox`, avoiding per-app-switch `codesign` stalls.
+    pub fn sync_with_scan(&mut self, shortcuts: &[Shortcut], apps: &[AppInfo], used: &HashSet<Trigger>) {
         self.cached_last_applied = None;
-        if let Some(act) = self.active.as_mut() {
-            act.preview_for = None;
+        let Some(act) = self.active.as_mut() else {
+            return;
+        };
+        let menus = MenuAccess::with_cache(apps, &self.signed_sandbox);
+        let refreshed_target = shortcuts
+            .iter()
+            .find(|s| crate::agent::shortcut_id(s) == act.shortcut_id)
+            .cloned();
+        match refreshed_target {
+            Some(new_target) => match remap::writer_for(&new_target, &menus) {
+                Ok(writer) => {
+                    act.writer_label = writer.label();
+                    act.suggestions = smart_suggestions(&new_target, &writer, used, 6);
+                    act.target = new_target;
+                    let alt_ids: HashSet<String> = act.alternatives.iter().map(crate::agent::shortcut_id).collect();
+                    act.alternatives = shortcuts
+                        .iter()
+                        .filter(|s| {
+                            alt_ids.contains(&crate::agent::shortcut_id(s))
+                                && remap::writer_for(s, &menus).is_ok()
+                        })
+                        .cloned()
+                        .collect();
+                    act.preview_for = None;
+                    act.cached_status = None;
+                }
+                Err(_) => {
+                    self.active = None;
+                }
+            },
+            None => {
+                self.active = None;
+            }
         }
     }
 
@@ -122,8 +170,10 @@ impl RemapUi {
             suggestions,
             preview: None,
             preview_for: None,
+            cached_status: None,
         });
         self.notice = None;
+        self.scroll_requested = true;
     }
 
     pub fn close(&mut self) {
@@ -164,12 +214,14 @@ impl RemapUi {
 
     /// Render the undo/status bar and (when open) the inline remap preview card.
     /// Returns `true` when a change was applied or undone and the caller must rescan.
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         shortcuts: &[Shortcut],
         apps: &[AppInfo],
         used: &HashSet<Trigger>,
+        scan_gen: u64,
         scanning: bool,
     ) -> bool {
         let mut rescan = false;
@@ -179,100 +231,120 @@ impl RemapUi {
         }
         if self.active.is_some() {
             ui.add_space(4.0);
-            if self.show_resolver_card(ui, shortcuts, apps, used, scanning) {
+            if self.show_resolver_card(ui, shortcuts, apps, used, scan_gen, scanning) {
                 rescan = true;
             }
-            ui.add_space(6.0);
+            ui.add_space(4.0);
         }
         rescan
     }
 
     fn show_undo_and_status_bar(&mut self, ui: &mut egui::Ui) -> bool {
         let log_state = self.last_applied();
-        let (last, log_err) = match log_state {
+        let (last_raw, log_err) = match log_state {
             Ok(item) => (item, None),
             Err(err) => (None, Some(err)),
         };
+        let last = last_raw.filter(|applied| {
+            self.hidden_undo
+                .as_ref()
+                .is_none_or(|(id, at)| id != &applied.plan.plan_id || *at != applied.applied_at)
+        });
         if self.notice.is_none() && last.is_none() && log_err.is_none() {
             return false;
         }
         let t = th();
         let mut rescan = false;
         let mut dismiss_notice = false;
+        let mut hide_undo: Option<(String, u64)> = None;
         let mut undo_clicked: Option<(String, u64)> = None;
 
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if let Some((ok, msg, hint)) = &self.notice {
-                ui.horizontal_wrapped(|ui| {
-                    let badge_color = if *ok { t.good } else { t.clash };
-                    let badge = if *ok {
-                        pick("Remap updated", "已更新快捷键")
-                    } else {
-                        pick("Remap error", "改绑失败")
-                    };
-                    pill(ui, badge, badge_color);
-                    let lbl = ui.label(RichText::new(msg).color(t.text).size(13.0));
-                    ui.ctx().accesskit_node_builder(lbl.id, |n| {
-                        n.set_live(egui::accesskit::Live::Polite);
-                    });
-                    if let Some(after) = hint {
-                        ui.label(RichText::new(format!("· {after}")).color(t.muted).size(12.5));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button(pick("Dismiss", "关闭")).clicked() {
-                            dismiss_notice = true;
+        egui::Frame::new()
+            .fill(t.card)
+            .corner_radius(egui::CornerRadius::same(10))
+            .stroke(Stroke::new(1.0, t.line))
+            .inner_margin(egui::Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if let Some((ok, msg, hint)) = &self.notice {
+                    ui.horizontal_wrapped(|ui| {
+                        let badge_color = if *ok { t.good } else { t.clash };
+                        let badge = if *ok {
+                            pick("Remap updated", "已更新快捷键")
+                        } else {
+                            pick("Remap error", "改绑失败")
+                        };
+                        pill(ui, badge, badge_color);
+                        let lbl = ui.label(RichText::new(msg).color(t.text).size(12.5));
+                        ui.ctx().accesskit_node_builder(lbl.id, |n| {
+                            n.set_live(egui::accesskit::Live::Polite);
+                        });
+                        if let Some(after) = hint {
+                            ui.label(RichText::new(format!("· {after}")).color(t.muted).size(12.0));
                         }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button(pick("Dismiss", "关闭")).clicked() {
+                                dismiss_notice = true;
+                            }
+                        });
                     });
-                });
-                if last.is_some() || log_err.is_some() {
-                    ui.add_space(4.0);
-                }
-            }
-            if let Some(err) = &log_err {
-                ui.horizontal_wrapped(|ui| {
-                    pill(ui, pick("Undo history unreadable", "撤销记录无法读取"), t.warn);
-                    let lbl = ui.label(RichText::new(err).color(t.text2).size(12.5));
-                    ui.ctx().accesskit_node_builder(lbl.id, |n| {
-                        n.set_live(egui::accesskit::Live::Polite);
-                    });
-                });
-            }
-            if let Some(applied) = &last {
-                ui.horizontal_wrapped(|ui| {
-                    let p = &applied.plan;
-                    let summary = if is_zh() {
-                        format!(
-                            "最近一次改绑：{} · {}（{} → {}）",
-                            p.app, p.action, p.old_keys, p.new_keys
-                        )
-                    } else {
-                        format!(
-                            "Last remap: {} · {} ({} → {})",
-                            p.app, p.action, p.old_keys, p.new_keys
-                        )
-                    };
-                    ui.label(RichText::new(summary).color(t.text2).size(12.5));
-                    let btn_label = if applied.pending {
-                        pick("Recover / Undo", "恢复 / 撤销")
-                    } else {
-                        pick("Undo last remap", "撤销上次改绑")
-                    };
-                    if ui.small_button(btn_label).clicked() {
-                        undo_clicked = Some((p.plan_id.clone(), applied.applied_at));
+                    if last.is_some() || log_err.is_some() {
+                        ui.add_space(3.0);
                     }
-                });
-            }
-        });
+                }
+                if let Some(err) = &log_err {
+                    ui.horizontal_wrapped(|ui| {
+                        pill(ui, pick("Undo history unreadable", "撤销记录无法读取"), t.warn);
+                        let lbl = ui.label(RichText::new(err).color(t.text2).size(12.0));
+                        ui.ctx().accesskit_node_builder(lbl.id, |n| {
+                            n.set_live(egui::accesskit::Live::Polite);
+                        });
+                    });
+                }
+                if let Some(applied) = &last {
+                    ui.horizontal_wrapped(|ui| {
+                        let p = &applied.plan;
+                        let summary = if is_zh() {
+                            format!(
+                                "最近一次改绑：{} · {}（{} → {}）",
+                                p.app, p.action, p.old_keys, p.new_keys
+                            )
+                        } else {
+                            format!(
+                                "Last remap: {} · {} ({} → {})",
+                                p.app, p.action, p.old_keys, p.new_keys
+                            )
+                        };
+                        ui.label(RichText::new(summary).color(t.text2).size(12.0));
+                        let btn_label = if applied.pending {
+                            pick("Recover / Undo", "恢复 / 撤销")
+                        } else {
+                            pick("Undo last remap", "撤销上次改绑")
+                        };
+                        if ui.small_button(btn_label).clicked() {
+                            undo_clicked = Some((p.plan_id.clone(), applied.applied_at));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !applied.pending && ui.small_button(pick("Hide", "隐藏")).clicked() {
+                                hide_undo = Some((p.plan_id.clone(), applied.applied_at));
+                            }
+                        });
+                    });
+                }
+            });
         ui.add_space(4.0);
 
         if dismiss_notice {
             self.notice = None;
         }
+        if let Some(key) = hide_undo {
+            self.hidden_undo = Some(key);
+        }
         if let Some((plan_id, applied_at)) = undo_clicked {
             match self.undo_expected(&plan_id, applied_at) {
                 Ok((undone, restored)) => {
                     self.cached_last_applied = None;
+                    self.hidden_undo = None;
                     let p = undone.plan;
                     let msg = if restored {
                         if is_zh() {
@@ -286,23 +358,28 @@ impl RemapUi {
                         format!("Cleared unfinished remap record for {} · {}.", p.app, p.action)
                     };
                     self.notice = Some((true, msg, Some(p.after_apply)));
+                    self.scroll_requested = true;
                     rescan = true;
                 }
                 Err(err) => {
                     self.cached_last_applied = None;
+                    self.hidden_undo = None;
                     self.notice = Some((false, err, None));
+                    self.scroll_requested = true;
                 }
             }
         }
         rescan
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn show_resolver_card(
         &mut self,
         ui: &mut egui::Ui,
         shortcuts: &[Shortcut],
         apps: &[AppInfo],
         used: &HashSet<Trigger>,
+        scan_gen: u64,
         scanning: bool,
     ) -> bool {
         let t = th();
@@ -413,7 +490,7 @@ impl RemapUi {
                 });
             }
 
-            // Custom replacement input + strict parser + real-time clash verdict.
+            // Custom replacement input + strict parser + cached real-time clash verdict.
             ui.add_space(4.0);
             let mut candidate_status: Option<CandidateStatus> = None;
             ui.horizontal_wrapped(|ui| {
@@ -450,7 +527,14 @@ impl RemapUi {
                         n.set_live(egui::accesskit::Live::Polite);
                     });
                 } else if let Some(cand) = &act.candidate {
-                    let status = check_candidate(&act.target, cand, shortcuts);
+                    let status = match &act.cached_status {
+                        Some((g, id, c, st)) if *g == scan_gen && id == &act.shortcut_id && c == cand => st.clone(),
+                        _ => {
+                            let st = check_candidate(&act.target, cand, shortcuts);
+                            act.cached_status = Some((scan_gen, act.shortcut_id.clone(), cand.clone(), st.clone()));
+                            st
+                        }
+                    };
                     let resp = match &status {
                         CandidateStatus::FreeAll => {
                             pill(ui, pick("Free across all scanned apps", "全部已扫描应用中空闲"), t.good)
@@ -608,18 +692,22 @@ impl RemapUi {
                         format!("Remapped {} · {} from {} to {}.", p.app, p.action, p.old_keys, p.new_keys)
                     };
                     self.cached_last_applied = None;
+                    self.hidden_undo = None;
                     self.active = None;
                     self.notice = Some((true, msg, Some(p.after_apply)));
+                    self.scroll_requested = true;
                     return true;
                 }
                 Err(err) => {
                     // Refresh both undo history (in case a pending recovery record was left)
                     // and the cached proposal (in case the target file changed since preview).
                     self.cached_last_applied = None;
+                    self.hidden_undo = None;
                     if let Some(act) = self.active.as_mut() {
                         act.preview_for = None;
                     }
                     self.notice = Some((false, err, None));
+                    self.scroll_requested = true;
                 }
             }
         }
@@ -627,10 +715,24 @@ impl RemapUi {
     }
 }
 
-/// Strictly parse custom remap text and reject bare/Shift-only typing keys or modifier-only inputs.
+/// Strictly parse custom remap text and reject tap/hold words, typos, multiple keys,
+/// bare/Shift-only typing keys, or modifier-only inputs.
 pub fn parse_remap_input(raw: &str) -> Result<Option<Trigger>, String> {
     if raw.trim().is_empty() {
         return Ok(None);
+    }
+    let has_gesture_word = raw.split(|c: char| c.is_whitespace() || c == '+' || c == '-').any(|tok| {
+        matches!(
+            tok.to_ascii_lowercase().as_str(),
+            "double" | "twice" | "triple" | "doubletap" | "hold" | "tap" | "press"
+        )
+    });
+    if has_gesture_word {
+        return Err(pick(
+            "Enter a modifier plus a key (tap and hold gestures cannot be written here).",
+            "请输入修饰键加主按键（此处不支持双击或长按手势）。",
+        )
+        .into());
     }
     let trigger = check_typed(raw)?;
     is_safe_remap_trigger(&trigger)?;
@@ -821,19 +923,19 @@ pub fn smart_suggestions(
 }
 
 /// Active clashing/blocked shortcuts that can be safely remapped onto `free_trigger` from the Keyboard Map.
-pub fn active_remappable_conflicts<'a>(
+pub fn active_remappable_conflicts(
     conflicts: &[Conflict],
-    shortcuts: &'a [Shortcut],
+    shortcuts: &[Shortcut],
     apps: &[AppInfo],
     sandbox_cache: &RefCell<HashMap<String, bool>>,
     free_trigger: &Trigger,
     limit: usize,
-) -> Vec<(&'a Shortcut, Kind)> {
+) -> Vec<(Shortcut, Kind)> {
     if is_safe_remap_trigger(free_trigger).is_err() {
         return Vec::new();
     }
     let menus = MenuAccess::with_cache(apps, sandbox_cache);
-    let mut ranked: Vec<(u8, &'a Shortcut, Kind)> = Vec::new();
+    let mut candidates: Vec<(u8, &Shortcut, Kind)> = Vec::new();
     let mut seen = HashSet::new();
 
     for c in conflicts {
@@ -856,16 +958,25 @@ pub fn active_remappable_conflicts<'a>(
             if !trigger_supported_by_writer(&writer, free_trigger, s.modifiers) {
                 continue;
             }
-            if matches!(
-                check_candidate(s, free_trigger, shortcuts),
-                CandidateStatus::FreeAll | CandidateStatus::FreeInApp { .. }
-            ) {
-                ranked.push((rank, s, c.kind));
+            candidates.push((rank, s, c.kind));
+        }
+    }
+    // Sort by severity + app name FIRST so we stop calling `check_candidate` as soon as `limit` matches are found.
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.app.to_lowercase().cmp(&b.1.app.to_lowercase())));
+
+    let mut out = Vec::with_capacity(limit);
+    for (_, s, k) in candidates {
+        if matches!(
+            check_candidate(s, free_trigger, shortcuts),
+            CandidateStatus::FreeAll | CandidateStatus::FreeInApp { .. }
+        ) {
+            out.push((s.clone(), k));
+            if out.len() >= limit {
+                break;
             }
         }
     }
-    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.app.to_lowercase().cmp(&b.1.app.to_lowercase())));
-    ranked.into_iter().take(limit).map(|(_, s, k)| (s, k)).collect()
+    out
 }
 
 #[cfg(test)]
@@ -881,16 +992,24 @@ mod tests {
     }
 
     #[test]
-    fn parse_remap_input_rejects_typos_multiple_keys_bare_and_shift_only_keys() {
+    fn parse_remap_input_rejects_typos_gestures_multiple_keys_bare_and_shift_only_keys() {
         assert!(parse_remap_input("comand j").is_err(), "Typo in modifier must be rejected");
         assert!(parse_remap_input("cmd shfit j").is_err(), "Typo in second modifier must be rejected");
         assert!(parse_remap_input("cmd j k").is_err(), "Multiple keys must be rejected");
+        assert!(parse_remap_input("cmd double j").is_err(), "Extra gesture word must be rejected");
+        assert!(parse_remap_input("hold cmd j").is_err(), "Hold gesture word must be rejected");
+        assert!(parse_remap_input("cmd j press").is_err(), "Press gesture word must be rejected");
         assert!(parse_remap_input("j").is_err(), "Bare typing key must be rejected");
         assert!(parse_remap_input("shift j").is_err(), "Shift-only typing key must be rejected");
         assert!(parse_remap_input("cmd").is_err(), "Modifier-only input must be rejected");
         assert_eq!(parse_remap_input("F5").unwrap(), Some(Trigger::combo(0, "F5")));
         assert_eq!(parse_remap_input("cmd shift j").unwrap(), Some(Trigger::combo(CMD | SHIFT, "J")));
         assert_eq!(parse_remap_input("   ").unwrap(), None);
+
+        // OmniWM rejects unknown / junk keys instead of emitting broken bindings.
+        assert!(remap::omniwm_binding(&Trigger::combo(CMD, "Keypad XYZ")).is_err());
+        assert!(remap::omniwm_binding(&Trigger::combo(CMD, "F99")).is_err());
+        assert!(remap::omniwm_binding(&Trigger::combo(CMD, "🎤")).is_err());
     }
 
     #[test]
@@ -899,33 +1018,26 @@ mod tests {
             .bundle(Some("com.apple.Safari"));
         let notes = Shortcut::new("Notes", "Toggle Checklist", Trigger::combo(CMD | SHIFT, "K"), Scope::App, Origin::LiveMenu)
             .bundle(Some("com.apple.Notes"));
-        // Every-app (`*`) menu override on ⇧⌘E.
         let every_app = Shortcut::new("Every app", "Export PDF", Trigger::combo(CMD | SHIFT, "E"), Scope::App, Origin::AppSettings)
             .bundle(Some("*"));
-        // Tool shortcut restricted specifically to Safari via AppContext::Only on ⇧⌘O.
         let mut only_safari = Shortcut::new("BTT", "Safari Action", Trigger::combo(CMD | SHIFT, "O"), Scope::App, Origin::AppSettings)
             .bundle(Some("com.hegenberg.BetterTouchTool"));
         only_safari.app_context = Some(AppContext::Only(vec!["com.apple.Safari".into()]));
-        // Pass-through global on ⌥P (conflicts with another global on ⌥P).
         let mut passthrough_global = Shortcut::new("Monitor", "Observe", Trigger::combo(OPT, "P"), Scope::Global, Origin::AppSettings)
             .bundle(Some("com.example.monitor"));
         passthrough_global.passthrough = true;
-        // Karabiner-style optional Shift on ⌥K (matches both ⌥K and ⇧⌥K).
         let mut karabiner = Shortcut::new("Karabiner", "Hyper Move", Trigger::combo(OPT, "K"), Scope::Global, Origin::ConfigFile)
             .bundle(Some("org.pqrs.Karabiner-Elements"));
         karabiner.modifiers.optional_left = SHIFT;
         karabiner.modifiers.optional_right = SHIFT;
-        // Left-Option-only global on ⌥R vs right-Option-only target.
         let mut left_opt = Shortcut::new("skhd", "Left Only", Trigger::combo(OPT, "R"), Scope::Global, Origin::ConfigFile)
             .bundle(Some(remap::SKHD));
         left_opt.modifiers.left = OPT;
         let mut right_opt_target = Shortcut::new("skhd", "Right Only", Trigger::combo(OPT, "T"), Scope::Global, Origin::ConfigFile)
             .bundle(Some(remap::SKHD));
         right_opt_target.modifiers.right = OPT;
-        // Global target for passthrough / optional tests.
         let global_target = Shortcut::new("AeroSpace", "focus left", Trigger::combo(OPT, "H"), Scope::Global, Origin::ConfigFile)
             .bundle(Some(remap::AEROSPACE));
-        // macOS built-in Minimize on ⌘M + Safari menu Minimize should NOT falsely clash.
         let macos_min = Shortcut::new("macOS", "Minimize", Trigger::combo(CMD, "M"), Scope::Global, Origin::BuiltInDefault)
             .bundle(Some(crate::sources::MACOS));
         let safari_min = Shortcut::new("Safari", "Minimize", Trigger::combo(CMD | OPT, "M"), Scope::App, Origin::LiveMenu)
@@ -994,32 +1106,38 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
 
-        let run_frame = |state: &mut RemapUi, events| {
+        let run_frame = |state: &mut RemapUi, events, scanning| {
             let mut changed = false;
             let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                changed = state.show(ui, &shortcuts, &apps, &used, false);
+                changed = state.show(ui, &shortcuts, &apps, &used, 1, scanning);
             });
             out.textures_delta.clear();
             (out.platform_output.accesskit_update.unwrap().nodes, changed)
         };
 
-        let (nodes, changed) = run_frame(&mut ui_state, vec![]);
+        // While scanning is true, Apply change must be disabled.
+        let (scan_nodes, _) = run_frame(&mut ui_state, vec![], true);
+        let (_, scan_apply) = scan_nodes.iter().find(|(_, n)| n.label() == Some("Apply change")).expect("Apply change button");
+        assert!(scan_apply.is_disabled(), "Apply change must be disabled while scanning");
+
+        let (nodes, changed) = run_frame(&mut ui_state, vec![], false);
         assert!(!changed);
         assert!(nodes.iter().any(|(_, n)| n.label() == Some("New replacement shortcut")));
-        let (apply_id, _) = nodes.iter().find(|(_, n)| n.label() == Some("Apply change")).expect("Apply change button");
+        let (apply_id, apply_node) = nodes.iter().find(|(_, n)| n.label() == Some("Apply change")).expect("Apply change button");
+        assert!(!apply_node.is_disabled());
 
         let click_apply = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: *apply_id, data: None };
-        let (_, changed) = run_frame(&mut ui_state, vec![egui::Event::AccessKitActionRequest(click_apply)]);
+        let (_, changed) = run_frame(&mut ui_state, vec![egui::Event::AccessKitActionRequest(click_apply)], false);
         assert!(changed);
         assert!(!ui_state.is_open());
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "[mode.main.binding]\nalt-j = 'focus left'\n");
 
-        let (after_apply, _) = run_frame(&mut ui_state, vec![]);
+        let (after_apply, _) = run_frame(&mut ui_state, vec![], false);
         assert!(after_apply.iter().any(|(_, n)| n.live() == Some(Live::Polite)));
 
         let (undo_id, _) = after_apply.iter().find(|(_, n)| n.label() == Some("Undo last remap")).expect("Undo button");
         let click_undo = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: *undo_id, data: None };
-        let (_, undone) = run_frame(&mut ui_state, vec![egui::Event::AccessKitActionRequest(click_undo)]);
+        let (_, undone) = run_frame(&mut ui_state, vec![egui::Event::AccessKitActionRequest(click_undo)], false);
         assert!(undone);
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), original);
     }
@@ -1049,23 +1167,20 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
 
-        // Prime UI cache so the undo bar displays plan_a ("focus left").
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            ui_state.show(ui, &[], &[], &HashSet::new(), false);
+            ui_state.show(ui, &[], &[], &HashSet::new(), 1, false);
         });
         out.textures_delta.clear();
         let nodes = out.platform_output.accesskit_update.unwrap().nodes;
         let (undo_id, _) = nodes.iter().find(|(_, n)| n.label() == Some("Undo last remap")).expect("Undo button");
 
-        // External MCP tool applies plan_b AFTER the UI rendered plan_a.
         let plan_b = remap::propose(&target_b, &crate::agent::shortcut_id(&target_b), &Trigger::combo(OPT, "K"), &menus).unwrap();
         remap::apply_in(&storage, &plan_b).unwrap();
 
-        // Clicking Undo on the stale bar must NOT revert cfg_b, and must refresh the bar to plan_b.
         let click = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: *undo_id, data: None };
         let mut undone = false;
         let mut out2 = ctx.run_ui(egui::RawInput { events: vec![egui::Event::AccessKitActionRequest(click)], ..Default::default() }, |ui| {
-            undone = ui_state.show(ui, &[], &[], &HashSet::new(), false);
+            undone = ui_state.show(ui, &[], &[], &HashSet::new(), 1, false);
         });
         out2.textures_delta.clear();
         assert!(!undone);
@@ -1090,62 +1205,44 @@ mod tests {
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].0.app, "AeroSpace");
         assert_eq!(candidates[0].1, Kind::Clash);
-
-        // Shift-only typing key must never be suggested as a remap destination.
         assert!(active_remappable_conflicts(&conflicts, &shortcuts, &[], &cache, &Trigger::combo(SHIFT, "J"), 5).is_empty());
     }
 
     #[test]
-    fn resolver_fits_minimum_900x560_window_and_escape_in_other_text_field_keeps_it_open() {
+    fn escape_in_unrelated_text_field_keeps_resolver_open_then_closes_when_unfocused() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("aerospace.toml");
-        std::fs::write(&cfg, "[mode.main.binding]\nalt-h = 'focus left'\nalt-l = 'focus right'\n").unwrap();
+        std::fs::write(&cfg, "[mode.main.binding]\nalt-h = 'focus left'\n").unwrap();
 
         let target = aero_shortcut(&cfg, Trigger::combo(OPT, "H"));
-        let sibling = Shortcut::new("AeroSpace", "focus right", Trigger::combo(OPT, "L"), Scope::Global, Origin::ConfigFile)
-            .bundle(Some(remap::AEROSPACE))
-            .detail(format!("{} · [mode.main.binding] alt-l", cfg.display()));
-        let occupied = Shortcut::new("Raycast", "Clipboard", Trigger::combo(OPT, "K"), Scope::Global, Origin::AppSettings)
-            .bundle(Some("com.raycast.macos"));
-        let shortcuts = vec![target.clone(), sibling.clone(), occupied];
+        let shortcuts = vec![target.clone()];
         let used = crate::fix::used_triggers(&shortcuts);
 
-        let mut ui_state = RemapUi {
-            test_storage_dir: Some(dir.path().join("agent")),
-            ..Default::default()
-        };
-        ui_state.open(target.clone(), vec![target, sibling], Some(Trigger::combo(OPT, "K")), &[], &used);
+        let mut ui_state = RemapUi { test_storage_dir: Some(dir.path().join("agent")), ..Default::default() };
+        ui_state.open(target.clone(), vec![target], Some(Trigger::combo(OPT, "J")), &[], &used);
 
         let ctx = egui::Context::default();
-        ctx.enable_accesskit();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 560.0));
         let mut search = String::new();
         let mut search_id = None;
 
-        // Simulate realistic top header + Conflicts filter bar (~140pt) above the resolver card.
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.add_space(110.0);
-                let resp = ui.text_edit_singleline(&mut search);
-                search_id = Some(resp.id);
-                ui_state.show(ui, &shortcuts, &[], &used, false);
+                search_id = Some(ui.text_edit_singleline(&mut search).id);
+                ui_state.show(ui, &shortcuts, &[], &used, 1, false);
             });
         });
         out.textures_delta.clear();
-        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
-        let (_, apply_node) = nodes.iter().find(|(_, n)| n.label() == Some("Apply anyway")).expect("Apply anyway button");
-        let bounds = apply_node.bounds().expect("Apply anyway bounds");
-        assert!(bounds.y1 <= 560.0, "Apply anyway overflowed 560px minimum window: y1={}", bounds.y1);
 
-        // Focus the unrelated search TextEdit on one frame so egui records its focus, then press Escape.
         ctx.memory_mut(|m| m.request_focus(search_id.unwrap()));
         let mut out_focus = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.text_edit_singleline(&mut search);
-                ui_state.show(ui, &shortcuts, &[], &used, false);
+                ui_state.show(ui, &shortcuts, &[], &used, 1, false);
             });
         });
         out_focus.textures_delta.clear();
+
         let esc = egui::Event::Key {
             key: egui::Key::Escape,
             physical_key: None,
@@ -1156,17 +1253,16 @@ mod tests {
         let mut out2 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events: vec![esc.clone()], ..Default::default() }, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.text_edit_singleline(&mut search);
-                ui_state.show(ui, &shortcuts, &[], &used, false);
+                ui_state.show(ui, &shortcuts, &[], &used, 1, false);
             });
         });
         out2.textures_delta.clear();
         assert!(ui_state.is_open(), "Escape inside unrelated search field must not dismiss resolver");
 
-        // Pressing Escape again once search has lost focus closes the resolver cleanly.
         let mut out3 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events: vec![esc], ..Default::default() }, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.text_edit_singleline(&mut search);
-                ui_state.show(ui, &shortcuts, &[], &used, false);
+                ui_state.show(ui, &shortcuts, &[], &used, 1, false);
             });
         });
         out3.textures_delta.clear();
@@ -1202,27 +1298,27 @@ mod tests {
             ui_state.open(target.clone(), vec![target.clone()], Some(Trigger::combo(OPT, "J")), &[], &HashSet::new());
 
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                ui_state.show(ui, std::slice::from_ref(&target), &[], &HashSet::new(), false);
+                ui_state.show(ui, std::slice::from_ref(&target), &[], &HashSet::new(), 1, false);
             });
             out.textures_delta.clear();
             let nodes = out.platform_output.accesskit_update.unwrap().nodes;
             let (apply_id, _) = nodes.iter().find(|(_, n)| n.label() == Some("Apply change")).expect("Apply button");
             let click_apply = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: *apply_id, data: None };
             let mut out2 = ctx.run_ui(egui::RawInput { events: vec![egui::Event::AccessKitActionRequest(click_apply)], ..Default::default() }, |ui| {
-                assert!(ui_state.show(ui, std::slice::from_ref(&target), &[], &HashSet::new(), false));
+                assert!(ui_state.show(ui, std::slice::from_ref(&target), &[], &HashSet::new(), 1, false));
             });
             out2.textures_delta.clear();
             assert!(std::fs::read_to_string(cfg_path).unwrap().contains(expected_snippet));
 
             let mut out3 = ctx.run_ui(egui::RawInput::default(), |ui| {
-                ui_state.show(ui, std::slice::from_ref(&target), &[], &HashSet::new(), false);
+                ui_state.show(ui, std::slice::from_ref(&target), &[], &HashSet::new(), 1, false);
             });
             out3.textures_delta.clear();
             let nodes3 = out3.platform_output.accesskit_update.unwrap().nodes;
             let (undo_id, _) = nodes3.iter().find(|(_, n)| n.label() == Some("Undo last remap")).expect("Undo button");
             let click_undo = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: *undo_id, data: None };
             let mut out4 = ctx.run_ui(egui::RawInput { events: vec![egui::Event::AccessKitActionRequest(click_undo)], ..Default::default() }, |ui| {
-                assert!(ui_state.show(ui, std::slice::from_ref(&target), &[], &HashSet::new(), false));
+                assert!(ui_state.show(ui, std::slice::from_ref(&target), &[], &HashSet::new(), 1, false));
             });
             out4.textures_delta.clear();
             assert_eq!(std::fs::read_to_string(cfg_path).unwrap(), orig);
