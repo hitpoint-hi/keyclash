@@ -7,7 +7,8 @@
 //!   persisted, and wiped immediately after key derivation.
 //! - Only hotkey bindings and command/extension/quicklink/window-layout display names are extracted
 //!   into the saved snapshot. Top-level sensitive categories (AI chats, clipboard history, notes,
-//!   snippets) are skipped during deserialization, and per-entry secrets such as command `meta`
+//!   snippets) are skipped during deserialization, path-backed dynamic commands keep only their
+//!   file stem (never usernames or folder paths), and per-entry secrets such as command `meta`
 //!   fields or quicklink URLs are never persisted to Keyclash's data directory.
 //! - Extracted snapshots are written atomically via a random-named `0o600` temp file.
 
@@ -203,13 +204,20 @@ pub fn parse_rayconfig_bytes(bytes: &[u8], password: &str) -> Result<RaycastSnap
         parse_raycfg3(bytes, password)
     } else if bytes.starts_with(&[0x1f, 0x8b]) {
         parse_gzip_rayconfig(bytes, password)
-    } else if matches!(serde_json::from_slice::<serde_json::Value>(bytes), Ok(serde_json::Value::Object(_))) {
+    } else if is_json_object(bytes) {
         parse_json_document(bytes, password)
     } else if bytes.len() >= 32 && (bytes.len() - 16) % 16 == 0 {
         parse_classic_cbc(bytes, password)
     } else {
         Err(ImportError::UnsupportedFormat)
     }
+}
+
+/// Validate that `bytes` is a JSON object without materializing any field values into memory.
+fn is_json_object(bytes: &[u8]) -> bool {
+    let trimmed = bytes.iter().position(|b| !b.is_ascii_whitespace());
+    let Some(first_idx) = trimmed else { return false };
+    bytes[first_idx] == b'{' && serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_ok()
 }
 
 // ---------------------------------------------------------------- Format 1: Raycast v2 (RAYCFG3)
@@ -619,7 +627,7 @@ fn parse_v2_payload(json_bytes: &[u8], exported_date: Option<String>) -> Result<
                 && let (Some(id), Some(name)) = (ql.id, ql.name)
                 && !name.trim().is_empty()
             {
-                quicklink_names.insert(id, name);
+                quicklink_names.insert(id.to_ascii_lowercase(), name);
             }
         }
     }
@@ -633,14 +641,14 @@ fn parse_v2_payload(json_bytes: &[u8], exported_date: Option<String>) -> Result<
                 if let (Some(id), Some(name)) = (&group.id, &group.name)
                     && !name.trim().is_empty()
                 {
-                    layout_names.insert(id.clone(), name.clone());
+                    layout_names.insert(id.to_ascii_lowercase(), name.clone());
                 }
                 for raw_layout in group.layouts {
                     if let Ok(layout) = serde_json::from_value::<V2WindowLayout>(raw_layout)
                         && let (Some(id), Some(name)) = (layout.id, layout.name)
                         && !name.trim().is_empty()
                     {
-                        layout_names.insert(id, name);
+                        layout_names.insert(id.to_ascii_lowercase(), name);
                     }
                 }
             }
@@ -1198,12 +1206,27 @@ fn v2_command_extension_disabled(
         }
     }
     if let Some(rest) = id.strip_prefix("c:n:").or_else(|| id.strip_prefix("c:r:"))
-        && let Some((ext_part, _)) = rest.split_once("::-::")
+        && let Some((ext_part, _)) = rest.split_once("::-::").or_else(|| rest.split_once("::*::"))
         && disabled.contains(&ext_part.to_ascii_lowercase())
     {
         return true;
     }
     false
+}
+
+fn looks_like_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter().enumerate().all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
+fn path_stem_only(path: &str) -> Option<&str> {
+    let base = path.split('#').next().unwrap_or(path);
+    Path::new(base).file_stem().and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty())
 }
 
 fn resolve_v2_command_title(
@@ -1213,18 +1236,59 @@ fn resolve_v2_command_title(
     quicklink_names: &HashMap<String, String>,
     layout_names: &HashMap<String, String>,
 ) -> String {
-    // Store / local Node extension commands: `c:n:<uuid>::-::<command-name>`
+    // 1. Dynamic Raycast 2.x commands: `c:r:<ext>::*::<kind>::=::<instance>`
+    //    Handled BEFORE the static `c:r:` branch so quicklinks, layouts, apps, and script
+    //    commands resolve cleanly without ever leaking filesystem paths or raw UUIDs.
+    if let Some((base, instance)) = id.split_once("::=::") {
+        let kind = base.rsplit_once("::*::").map(|(_, k)| k).unwrap_or(base);
+        let inst_lower = instance.to_ascii_lowercase();
+        return match kind {
+            "quicklink" => match quicklink_names.get(&inst_lower) {
+                Some(name) => format!("Quicklink › {name}"),
+                None => "Quicklink".into(),
+            },
+            "layoutGroup" | "layout" | "windowLayout" => match layout_names.get(&inst_lower) {
+                Some(name) => format!("Window Layout › {name}"),
+                None => "Window Layout".into(),
+            },
+            "application" => match path_stem_only(instance) {
+                Some(stem) => format!("Open {stem}"),
+                None => "Application".into(),
+            },
+            "scriptCommand" => match path_stem_only(instance) {
+                Some(stem) => format!("Script › {stem}"),
+                None => "Script Command".into(),
+            },
+            "preference" => match path_stem_only(instance) {
+                Some(stem) => format!("System Settings › {stem}"),
+                None => "System Settings".into(),
+            },
+            "aiCommand" => "AI Command".into(),
+            "aiChatPreset" => "AI Preset".into(),
+            "shortcut" => {
+                if looks_like_uuid(instance) || instance.contains('/') {
+                    "Apple Shortcut".into()
+                } else {
+                    format!("Apple Shortcut › {instance}")
+                }
+            }
+            other => prettify_slug(other),
+        };
+    }
+
+    // 2. Store / local Node extension commands: `c:n:<uuid>::-::<command-name>`
     if let Some(rest) = id.strip_prefix("c:n:")
         && let Some((ext_uuid, cmd_name)) = rest.split_once("::-::")
     {
         let ext = ext_names
             .get(&ext_uuid.to_ascii_lowercase())
             .cloned()
-            .unwrap_or_else(|| prettify_slug(ext_uuid));
+            .unwrap_or_else(|| if looks_like_uuid(ext_uuid) { "Extension".into() } else { prettify_slug(ext_uuid) });
         let cmd = prettify_slug(cmd_name);
         return format!("{ext} › {cmd}");
     }
-    // Built-in Raycast v2 internal commands: `c:r:<ext>::-::<command-name>`
+
+    // 3. Built-in Raycast 2.x static internal commands: `c:r:<ext>::-::<command-name>`
     if let Some(rest) = id.strip_prefix("c:r:") {
         if let Some((ext_slug, cmd_name)) = rest.split_once("::-::") {
             if let Some(known) = known_builtin_name(cmd_name) {
@@ -1237,28 +1301,8 @@ fn resolve_v2_command_title(
         }
         return prettify_slug(rest);
     }
-    for sep in ["::-::", "::", ":"] {
-        if let Some((prefix, instance)) = id.rsplit_once(sep) {
-            if let Some(ql) = quicklink_names.get(instance) {
-                return format!("Quicklink › {ql}");
-            }
-            if let Some(layout) = layout_names.get(instance) {
-                return format!("Window Layout › {layout}");
-            }
-            if instance.ends_with(".app")
-                && let Some(stem) = Path::new(instance).file_stem().and_then(|s| s.to_str())
-                && !stem.is_empty()
-            {
-                return format!("Open {stem}");
-            }
-            if let Some(ext) = extension_id.and_then(|e| ext_names.get(&e.to_ascii_lowercase())) {
-                return format!("{ext} › {}", prettify_slug(instance));
-            }
-            if let Some(known) = known_builtin_name(prefix) {
-                return format!("{known} › {}", prettify_slug(instance));
-            }
-        }
-    }
+
+    // 4. Legacy / non-prefixed command IDs.
     if let Some(known) = known_builtin_name(id) {
         return known.to_string();
     }
@@ -1272,11 +1316,11 @@ fn resolve_v2_command_title(
 
 fn resolve_classic_item_title(item: &ClassicRootSearchItem, quicklinks: &HashMap<String, String>) -> String {
     if let Some(path) = item.path.as_deref()
-        && let Some(stem) = Path::new(path).file_stem().and_then(|s| s.to_str())
-        && !stem.is_empty()
+        && let Some(stem) = path_stem_only(path)
     {
         return match item.kind.as_deref() {
             Some("systemApp" | "application") => format!("Open {stem}"),
+            Some("scriptCommand") => format!("Script › {stem}"),
             _ => stem.to_string(),
         };
     }
@@ -1290,10 +1334,19 @@ fn resolve_classic_item_title(item: &ClassicRootSearchItem, quicklinks: &HashMap
         .strip_prefix("raycastQuicklink_")
         .or_else(|| item.key.strip_prefix("quicklink_"))
     {
-        if let Some(name) = quicklinks.get(&ql_id.to_ascii_lowercase()) {
-            return format!("Quicklink › {name}");
-        }
-        return format!("Quicklink › {}", prettify_slug(ql_id));
+        return match quicklinks.get(&ql_id.to_ascii_lowercase()) {
+            Some(name) => format!("Quicklink › {name}"),
+            None => "Quicklink".into(),
+        };
+    }
+    if let Some(script_ref) = item.key.strip_prefix("raycastScript_") {
+        return match path_stem_only(script_ref) {
+            Some(stem) => format!("Script › {stem}"),
+            None => "Script Command".into(),
+        };
+    }
+    if item.key.starts_with("raycastWindowManagementLayout_") {
+        return "Window Layout".into();
     }
     // Raycast Classic node extension command keys (verified against Raycast 2.18.1 X$s / Z$s / Q$s):
     // 1. `extension_<ext>.<cmd>{id=<uuid>}`
@@ -1313,10 +1366,18 @@ fn resolve_classic_item_title(item: &ClassicRootSearchItem, quicklinks: &HashMap
         }
     }
     if let Some(ai) = item.key.strip_prefix("raycastAICommand_") {
-        return format!("AI Command › {}", prettify_slug(ai));
+        return if looks_like_uuid(ai) {
+            "AI Command".into()
+        } else {
+            format!("AI Command › {}", prettify_slug(ai))
+        };
     }
     if let Some(preset) = item.key.strip_prefix("raycastAIChatPreset_") {
-        return format!("AI Preset › {}", prettify_slug(preset));
+        return if looks_like_uuid(preset) {
+            "AI Preset".into()
+        } else {
+            format!("AI Preset › {}", prettify_slug(preset))
+        };
     }
     known_builtin_name(&item.key)
         .map(str::to_string)

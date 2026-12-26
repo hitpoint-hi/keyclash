@@ -462,10 +462,10 @@ fn raycast_v2_rayconfig_import_extracts_hotkeys_scrubs_secrets_and_merges_with_p
             ]
         },
         "quicklinks": {
-            "quicklinks": [{ "id": "ql-42", "name": "Keyclash Docs", "link": "https://secret.internal/token=ABC" }]
+            "quicklinks": [{ "id": "0a1b2c3d-1111-2222-3333-444444444444", "name": "Keyclash Docs", "link": "https://secret.internal/token=ABC" }]
         },
         "windowLayouts": {
-            "windowLayouts": [{ "id": "wl-1", "name": "Coding Split", "layouts": [] }]
+            "windowLayouts": [{ "id": "9f8e7d6c-aaaa-bbbb-cccc-dddddddddddd", "name": "Coding Split", "layouts": [] }]
         },
         "settings": {
             "general": {
@@ -514,17 +514,31 @@ fn raycast_v2_rayconfig_import_extracts_hotkeys_scrubs_secrets_and_merges_with_p
                     }
                 },
                 {
-                    "id": "quicklink::ql-42",
+                    "id": "c:r:quicklinks::*::quicklink::=::0a1b2c3d-1111-2222-3333-444444444444",
                     "enabled": true,
                     "macosHotkey": {
                         "kind": { "type": "SingleStep", "shortcut": { "modifiers": [{ "modifier": "Ctrl" }, { "modifier": "Alt" }], "key": { "type": "LayoutDependent", "keyType": { "type": "Control", "key": "ArrowLeft" } } } }
                     }
                 },
                 {
-                    "id": "window-layout::wl-1",
+                    "id": "c:r:window-management::*::layoutGroup::=::9f8e7d6c-aaaa-bbbb-cccc-dddddddddddd",
                     "enabled": true,
                     "macosHotkey": {
                         "kind": { "type": "SingleKey", "shortcut": { "type": "Key", "key": { "type": "LayoutDependent", "keyType": { "type": "Control", "key": "F13" } } } }
+                    }
+                },
+                {
+                    "id": "c:r:applications::*::application::=::/Applications/Safari.app",
+                    "enabled": true,
+                    "macosHotkey": {
+                        "kind": { "type": "SingleStep", "shortcut": { "modifiers": [{ "modifier": "Alt" }], "key": { "type": "LayoutIndependent", "code": 1 } } }
+                    }
+                },
+                {
+                    "id": "c:r:script-commands::*::scriptCommand::=::/Users/alice/secret-client/deploy.sh",
+                    "enabled": true,
+                    "macosHotkey": {
+                        "kind": { "type": "SingleStep", "shortcut": { "modifiers": [{ "modifier": "Ctrl" }, { "modifier": "Shift" }], "key": { "type": "LayoutIndependent", "code": 2 } } }
                     }
                 },
                 {
@@ -585,8 +599,10 @@ fn raycast_v2_rayconfig_import_extracts_hotkeys_scrubs_secrets_and_merges_with_p
     assert!(good_pw.is_empty());
     assert_eq!(snap.skipped_multi_step, 1);
     assert_eq!(snap.export_date(), Some("2026-12-26"));
-    assert_eq!(snap.shortcuts.len(), 8);
+    assert_eq!(snap.shortcuts.len(), 10);
     assert_eq!(named(&snap.shortcuts, "System › Sleep").trigger, Trigger::combo(CTRL | OPT, "S"));
+    assert_eq!(named(&snap.shortcuts, "Open Safari").trigger, Trigger::combo(OPT, "S"));
+    assert_eq!(named(&snap.shortcuts, "Script › deploy").trigger, Trigger::combo(CTRL | SHIFT, "D"));
     assert_eq!(named(&snap.shortcuts, "Uppercase Cmd").trigger, Trigger::combo(CMD, "V"));
     assert!(snap.shortcuts.iter().all(|s| s.estimated && s.is_custom()));
     assert!(!snap.shortcuts.iter().any(|s| s.action.contains("Disabled") || s.action.contains("Hidden")));
@@ -599,7 +615,7 @@ fn raycast_v2_rayconfig_import_extracts_hotkeys_scrubs_secrets_and_merges_with_p
         assert_eq!(mode, 0o600);
     }
 
-    // Secret-scrubbing invariant: zero sensitive data, password, or raw command IDs on disk.
+    // Secret-scrubbing invariant: zero sensitive data, password, filesystem paths, or raw UUIDs on disk.
     let saved_text = fs::read_to_string(data_dir.join(SNAPSHOT_FILE)).unwrap();
     for secret in [
         pw,
@@ -610,6 +626,11 @@ fn raycast_v2_rayconfig_import_extracts_hotkeys_scrubs_secrets_and_merges_with_p
         "SECRET_EXT_API_KEY_555",
         "secret.internal",
         "11111111-2222-3333-4444-555555555555",
+        "0a1b2c3d-1111-2222-3333-444444444444",
+        "9f8e7d6c-aaaa-bbbb-cccc-dddddddddddd",
+        "alice",
+        "secret-client",
+        "/Users/",
     ] {
         assert!(!saved_text.contains(secret), "snapshot leaked {secret}");
     }
@@ -628,7 +649,7 @@ fn raycast_v2_rayconfig_import_extracts_hotkeys_scrubs_secrets_and_merges_with_p
             ImportError::UnsupportedFormat,
             "unrelated file {fname} should be rejected"
         );
-        assert_eq!(raycast_import::load_snapshot(&data_dir).unwrap().shortcuts.len(), 8);
+        assert_eq!(raycast_import::load_snapshot(&data_dir).unwrap().shortcuts.len(), 10);
     }
 
     // Fresh Raycast v2 (only encrypted settings_v2.db + imported snapshot, plus stale v1 plist):
@@ -638,7 +659,7 @@ fn raycast_v2_rayconfig_import_extracts_hotkeys_scrubs_secrets_and_merges_with_p
     let (rows, note) = one_source(home.path());
     assert!(note.ok, "{}", note.status);
     assert!(note.status.contains("2026-12-26"));
-    assert_eq!(rows.len(), 8);
+    assert_eq!(rows.len(), 10);
     assert_eq!(named(&rows, "Open Raycast").trigger, Trigger::combo(CMD, "Space"));
     assert_eq!(named(&rows, "Hyper Key").trigger, Trigger::combo(0, "Caps Lock"));
     assert_eq!(named(&rows, "Clipboard History").trigger, Trigger::combo(CMD | SHIFT, "V"));
@@ -660,7 +681,7 @@ fn raycast_v2_rayconfig_import_extracts_hotkeys_scrubs_secrets_and_merges_with_p
     assert!(note.ok);
     assert!(!rows.iter().any(|s| s.action == "Open Raycast"), "empty live raycastGlobalHotkey must suppress imported Open Raycast");
     assert!(!rows.iter().any(|s| s.action == "Hyper Key"), "disabled live Hyper Key must suppress imported Hyper Key");
-    assert_eq!(rows.len(), 6);
+    assert_eq!(rows.len(), 8);
 
     // Live primary plaintext plist overrides imported Open Raycast without duplicating it.
     put(home.path(), RAYCAST_FILE, RAYCAST_PLIST);
@@ -716,19 +737,26 @@ fn raycast_classic_cbc_and_native_v2_envelope_imports_and_corrupt_inputs_fail_so
         assert!(!saved.contains(secret), "classic snapshot leaked {secret}");
     }
 
-    // 2. Unencrypted Classic gzipped JSON with disabled Hyper Key missing keyCode (must not fail).
+    // 2. Unencrypted Classic gzipped JSON with disabled Hyper Key missing keyCode and raycastScript_ path scrubbing.
     let unenc_classic = serde_json::json!({
         "builtin_package_raycastPreferences": {
             "preferencesGeneral": { "raycastGlobalHotkey": "Command-Command" },
             "preferencesAdvanced": { "raycast_hyperKey_state": { "enabled": false } }
         },
-        "builtin_package_rootSearch": { "rootSearch": [] }
+        "builtin_package_rootSearch": {
+            "rootSearch": [
+                { "key": "raycastScript_/Users/bob/private-repo/sync.sh", "type": "scriptCommand", "hotkey": "Control-Option-1" }
+            ]
+        }
     });
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     std::io::Write::write_all(&mut gz, unenc_classic.to_string().as_bytes()).unwrap();
     let unenc_snap = raycast_import::parse_rayconfig_bytes(&gz.finish().unwrap(), "").unwrap();
-    assert_eq!(unenc_snap.shortcuts.len(), 1);
+    assert_eq!(unenc_snap.shortcuts.len(), 2);
     assert_eq!(named(&unenc_snap.shortcuts, "Open Raycast").trigger, Trigger::ModTap { mods: CMD, taps: 2 });
+    assert_eq!(named(&unenc_snap.shortcuts, "Script › sync").trigger, Trigger::combo(CTRL | OPT, "S"));
+    let unenc_json = serde_json::to_string(&unenc_snap).unwrap();
+    assert!(!unenc_json.contains("bob") && !unenc_json.contains("private-repo"));
 
     // 3. Older Raycast v2 native envelope (`{ schemaVersion: 2, encryption: { salt, iv, authTag }, data }`) -> V2ExportPayload.
     let v2_body = serde_json::json!({

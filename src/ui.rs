@@ -253,7 +253,6 @@ pub struct AtlasApp {
     remap_ui: crate::remap_ui::RemapUi,
     rescan_pending: bool,
     raycast_import: crate::welcome::RaycastImportUi,
-    rescan_pending: bool,
     // Menus learned in the background when an app starts.
     learn_rx: Option<mpsc::Receiver<crate::learn::LearnMsg>>,
     /// What was learned last, and when, for a short note in the header.
@@ -352,7 +351,6 @@ impl AtlasApp {
             remap_ui: Default::default(),
             rescan_pending: false,
             raycast_import: Default::default(),
-            rescan_pending: false,
             learn_rx: None,
             learned: None,
             last_layout_check: std::time::Instant::now(),
@@ -2861,13 +2859,7 @@ impl AtlasApp {
         match change {
             crate::welcome::Change::CheckForUpdates => self.updates.check(crate::updates::Check::Manual, ctx, settings_viewport()),
             crate::welcome::Change::InstallUpdate => self.updates.start_install(ctx, settings_viewport()),
-            crate::welcome::Change::ScanAgain => {
-                if self.scanning {
-                    self.rescan_pending = true;
-                } else {
-                    self.start_scan(ctx);
-                }
-            }
+            crate::welcome::Change::ScanAgain => self.request_rescan(ctx),
             crate::welcome::Change::ShowWelcome => {
                 self.welcome_count = crate::settings::get().count_keys;
                 self.show_welcome = true;
