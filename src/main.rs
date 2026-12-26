@@ -188,7 +188,7 @@ fn main() -> eframe::Result {
     };
     let metal_available = renderer_choice == window::RendererChoice::Auto && window::has_metal_device();
     let plan = window::renderer_plan(renderer_choice, metal_available);
-    let icon = bundle::window_icon();
+    let icon = bundle::viewport_icon(bundle::running_as_app());
     let mut last_err = None;
     for (idx, &renderer) in plan.iter().enumerate() {
         let mut viewport = eframe::egui::ViewportBuilder::default()

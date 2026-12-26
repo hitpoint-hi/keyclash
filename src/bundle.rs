@@ -34,6 +34,22 @@ pub fn window_icon() -> Option<eframe::egui::IconData> {
     Some(eframe::egui::IconData { rgba, width, height })
 }
 
+/// The viewport icon to pass to `eframe`.
+///
+/// Inside a `.app` bundle, macOS already renders the Dock icon from `AppIcon.icns` and adapts it
+/// for Dark, Clear, and Tinted styles. Passing `Some(IconData::default())` tells `eframe`'s
+/// `AppTitleIconSetter` to skip `NSApp.setApplicationIconImage(_:)` without falling back to the
+/// default egui logo (which happens when `viewport.icon` is `None`).
+///
+/// For unpacked dev runs, return the embedded PNG so the process still shows the Keyclash icon.
+pub fn viewport_icon(running_as_app: bool) -> Option<eframe::egui::IconData> {
+    if running_as_app {
+        Some(eframe::egui::IconData::default())
+    } else {
+        window_icon()
+    }
+}
+
 /// True when this copy runs from inside an .app bundle.
 pub fn running_as_app() -> bool {
     std::env::current_exe()
@@ -172,5 +188,30 @@ pub fn repair_permission() -> String {
             "无法清除旧条目。请在列表中选中 Keyclash，按 − 将其移除，然后点击“向 macOS 请求权限”。",
         )
         .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_bundle_viewport_icon_skips_runtime_dock_override() {
+        let icon = viewport_icon(true).expect("app bundle runs must pass an explicit empty IconData");
+        assert_eq!(icon, eframe::egui::IconData::default());
+        assert!(icon.is_empty());
+
+        let viewport = eframe::egui::ViewportBuilder::default().with_icon(icon);
+        assert_eq!(viewport.icon.as_deref(), Some(&eframe::egui::IconData::default()));
+    }
+
+    #[test]
+    fn dev_viewport_icon_uses_embedded_window_icon() {
+        let icon = viewport_icon(false).expect("unpacked dev runs should decode the embedded icon");
+        assert!(!icon.is_empty());
+        assert_eq!(icon.width, 512);
+        assert_eq!(icon.height, 512);
+        assert_eq!(icon.rgba.len(), 512 * 512 * 4);
+        assert_eq!(Some(icon), window_icon());
     }
 }
