@@ -476,7 +476,28 @@ fn raycast_v2_rayconfig_import_extracts_hotkeys_scrubs_secrets_and_merges_with_p
                 "hyperKeyCode": "caps_lock",
                 "hyperKeyIncludeShift": true
             },
+            "internalExtensions": [
+                { "id": "e:r:system", "enabled": true }
+            ],
+            "nodeExtensions": [
+                { "id": "e:n:99999999-8888-7777-6666-555555555555", "enabled": false }
+            ],
             "commands": [
+                {
+                    "id": "c:r:system::-::sleep",
+                    "enabled": true,
+                    "macosHotkey": {
+                        "kind": { "type": "SingleStep", "shortcut": { "modifiers": [{ "modifier": "Ctrl" }, { "modifier": "Alt" }], "key": { "type": "LayoutDependent", "keyType": { "type": "Character", "equivalent": "s" } } } }
+                    }
+                },
+                {
+                    "id": "c:n:99999999-8888-7777-6666-555555555555::-::hidden-action",
+                    "extensionId": "e:n:99999999-8888-7777-6666-555555555555",
+                    "enabled": true,
+                    "macosHotkey": {
+                        "kind": { "type": "SingleStep", "shortcut": { "modifiers": [{ "modifier": "Meta" }], "key": { "type": "LayoutIndependent", "code": 1 } } }
+                    }
+                },
                 {
                     "id": "clipboardHistory",
                     "enabled": true,
@@ -558,16 +579,17 @@ fn raycast_v2_rayconfig_import_extracts_hotkeys_scrubs_secrets_and_merges_with_p
     *tampered.last_mut().unwrap() ^= 0xff;
     assert_eq!(raycast_import::parse_rayconfig_bytes(&tampered, pw).unwrap_err(), ImportError::WrongPassword);
 
-    // Valid import succeeds and wipes password buffer; malformed entry is skipped, uppercase 'V' does not add Shift.
+    // Valid import succeeds and wipes password buffer; malformed entry and disabled-extension command skipped; uppercase 'V' does not add Shift.
     let mut good_pw = pw.to_string();
     let snap = raycast_import::import_file_into(&export_path, &mut good_pw, &data_dir).unwrap();
     assert!(good_pw.is_empty());
     assert_eq!(snap.skipped_multi_step, 1);
     assert_eq!(snap.export_date(), Some("2026-12-26"));
-    assert_eq!(snap.shortcuts.len(), 7);
+    assert_eq!(snap.shortcuts.len(), 8);
+    assert_eq!(named(&snap.shortcuts, "System › Sleep").trigger, Trigger::combo(CTRL | OPT, "S"));
     assert_eq!(named(&snap.shortcuts, "Uppercase Cmd").trigger, Trigger::combo(CMD, "V"));
     assert!(snap.shortcuts.iter().all(|s| s.estimated && s.is_custom()));
-    assert!(!snap.shortcuts.iter().any(|s| s.action.contains("Disabled")));
+    assert!(!snap.shortcuts.iter().any(|s| s.action.contains("Disabled") || s.action.contains("Hidden")));
 
     // Saved snapshot permissions must be 0600 on Unix.
     #[cfg(unix)]
@@ -592,15 +614,22 @@ fn raycast_v2_rayconfig_import_extracts_hotkeys_scrubs_secrets_and_merges_with_p
         assert!(!saved_text.contains(secret), "snapshot leaked {secret}");
     }
 
-    // Importing an unrelated JSON file must fail with UnsupportedFormat and NOT wipe the valid snapshot.
-    let unrelated = home.path().join("package.json");
-    fs::write(&unrelated, br#"{"name":"some-npm-package","version":"1.0"}"#).unwrap();
-    let mut dummy_pw = String::new();
-    assert_eq!(
-        raycast_import::import_file_into(&unrelated, &mut dummy_pw, &data_dir).unwrap_err(),
-        ImportError::UnsupportedFormat
-    );
-    assert_eq!(raycast_import::load_snapshot(&data_dir).unwrap().shortcuts.len(), 7);
+    // Importing unrelated JSON files (including one with a generic "settings" object) must fail
+    // with UnsupportedFormat and NOT wipe the valid snapshot.
+    for (fname, content) in [
+        ("package.json", br#"{"name":"some-npm-package","version":"1.0"}"#.as_slice()),
+        ("app.json", br#"{"name":"my-app","settings":{"theme":"dark"}}"#.as_slice()),
+    ] {
+        let unrelated = home.path().join(fname);
+        fs::write(&unrelated, content).unwrap();
+        let mut dummy_pw = String::new();
+        assert_eq!(
+            raycast_import::import_file_into(&unrelated, &mut dummy_pw, &data_dir).unwrap_err(),
+            ImportError::UnsupportedFormat,
+            "unrelated file {fname} should be rejected"
+        );
+        assert_eq!(raycast_import::load_snapshot(&data_dir).unwrap().shortcuts.len(), 8);
+    }
 
     // Fresh Raycast v2 (only encrypted settings_v2.db + imported snapshot, plus stale v1 plist):
     // Imported v2 snapshot (Cmd+Space) MUST win over stale pre-migration v1 plist (Opt+Space).
@@ -609,7 +638,7 @@ fn raycast_v2_rayconfig_import_extracts_hotkeys_scrubs_secrets_and_merges_with_p
     let (rows, note) = one_source(home.path());
     assert!(note.ok, "{}", note.status);
     assert!(note.status.contains("2026-12-26"));
-    assert_eq!(rows.len(), 7);
+    assert_eq!(rows.len(), 8);
     assert_eq!(named(&rows, "Open Raycast").trigger, Trigger::combo(CMD, "Space"));
     assert_eq!(named(&rows, "Hyper Key").trigger, Trigger::combo(0, "Caps Lock"));
     assert_eq!(named(&rows, "Clipboard History").trigger, Trigger::combo(CMD | SHIFT, "V"));
@@ -619,6 +648,19 @@ fn raycast_v2_rayconfig_import_extracts_hotkeys_scrubs_secrets_and_merges_with_p
     assert_eq!(named(&rows, "Quicklink › Keyclash Docs").trigger, Trigger::combo(CTRL | OPT, "Left"));
     assert_eq!(named(&rows, "Window Layout › Coding Split").trigger, Trigger::combo(0, "F13"));
     assert!(fix_for(gh).how.contains("Settings › Extensions"));
+
+    // Live primary plist with explicit empty launcher hotkey & disabled Hyper Key MUST block
+    // imported snapshot Open Raycast and Hyper Key rows (zero ghost bindings).
+    let explicit_off = br#"<plist version="1.0"><dict>
+      <key>raycastGlobalHotkey</key><string></string>
+      <key>raycast_hyperKey_state</key><dict><key>enabled</key><false/><key>keyCode</key><integer>57</integer></dict>
+    </dict></plist>"#;
+    put(home.path(), RAYCAST_FILE, explicit_off);
+    let (rows, note) = one_source(home.path());
+    assert!(note.ok);
+    assert!(!rows.iter().any(|s| s.action == "Open Raycast"), "empty live raycastGlobalHotkey must suppress imported Open Raycast");
+    assert!(!rows.iter().any(|s| s.action == "Hyper Key"), "disabled live Hyper Key must suppress imported Hyper Key");
+    assert_eq!(rows.len(), 6);
 
     // Live primary plaintext plist overrides imported Open Raycast without duplicating it.
     put(home.path(), RAYCAST_FILE, RAYCAST_PLIST);
@@ -641,7 +683,9 @@ fn raycast_v2_rayconfig_import_extracts_hotkeys_scrubs_secrets_and_merges_with_p
 fn raycast_classic_cbc_and_native_v2_envelope_imports_and_corrupt_inputs_fail_soft() {
     use super::raycast_import::{self, ImportError, SNAPSHOT_FILE};
 
-    // 1. Real Node.js-encrypted Raycast Classic AES-256-CBC export (`builtin_package_*` schema).
+    // 1. Real Node.js-encrypted Raycast Classic AES-256-CBC export (`builtin_package_*` schema,
+    //    with leading IV byte 0x7b '{' to verify binary CBC files aren't misrouted as JSON).
+    assert_eq!(RAYCAST_CLASSIC_EXPORT[0], b'{');
     assert_eq!(
         raycast_import::parse_rayconfig_bytes(RAYCAST_CLASSIC_EXPORT, "").unwrap_err(),
         ImportError::PasswordRequired
@@ -657,12 +701,14 @@ fn raycast_classic_cbc_and_native_v2_envelope_imports_and_corrupt_inputs_fail_so
     let mut pw = "classic-cbc-password".to_string();
     let snap = raycast_import::import_file_into(&classic_path, &mut pw, &data_dir).unwrap();
     assert!(pw.is_empty());
-    assert_eq!(snap.shortcuts.len(), 6);
+    assert_eq!(snap.shortcuts.len(), 8);
     assert_eq!(named(&snap.shortcuts, "Open Raycast").trigger, Trigger::combo(OPT, "Space"));
     assert_eq!(named(&snap.shortcuts, "Hyper Key").trigger, Trigger::combo(0, "Caps Lock"));
     assert_eq!(named(&snap.shortcuts, "Clipboard History").trigger, Trigger::combo(CMD | SHIFT, "V"));
     assert_eq!(named(&snap.shortcuts, "Github › Search Prs").trigger, Trigger::combo(CTRL | OPT, "P"));
+    assert_eq!(named(&snap.shortcuts, "Github › My Issues").trigger, Trigger::combo(CTRL | OPT, "I"));
     assert_eq!(named(&snap.shortcuts, "Quicklink › PR Queue").trigger, Trigger::combo(CMD | OPT, "L"));
+    assert_eq!(named(&snap.shortcuts, "Quicklink › Team Wiki").trigger, Trigger::combo(CMD | OPT, "W"));
     assert_eq!(named(&snap.shortcuts, "Open Safari").trigger, Trigger::combo(OPT, "S"));
 
     let saved = fs::read_to_string(data_dir.join(SNAPSHOT_FILE)).unwrap();
@@ -692,7 +738,7 @@ fn raycast_classic_cbc_and_native_v2_envelope_imports_and_corrupt_inputs_fail_so
                     "kind": { "type": "SingleStep", "shortcut": { "modifiers": [{ "modifier": "Alt" }], "key": { "type": "LayoutIndependent", "code": 49 } } }
                 }
             },
-            "commands": null
+            "commands": []
         }
     });
     let native_v2 = build_native_v2_envelope_fixture(v2_body.to_string().as_bytes(), Some("native-pw-123"), &[0x44u8; 12], 2);
@@ -703,6 +749,7 @@ fn raycast_classic_cbc_and_native_v2_envelope_imports_and_corrupt_inputs_fail_so
     // 4. Malformed / unrelated inputs fail softly with typed errors.
     assert_eq!(raycast_import::parse_rayconfig_bytes(b"not a rayconfig", "").unwrap_err(), ImportError::UnsupportedFormat);
     assert_eq!(raycast_import::parse_rayconfig_bytes(br#"{"name":"pkg","version":"1.0"}"#, "").unwrap_err(), ImportError::UnsupportedFormat);
+    assert_eq!(raycast_import::parse_rayconfig_bytes(br#"{"name":"my-app","settings":{"theme":"dark"}}"#, "").unwrap_err(), ImportError::UnsupportedFormat);
     assert_eq!(raycast_import::parse_rayconfig_bytes(b"RAYCFG3\n\x00\x00\x00\x00", "").unwrap_err(), ImportError::CorruptFile);
     assert_eq!(raycast_import::parse_rayconfig_bytes(b"RAYCFG3\n\xff\xff\xff\x7f", "").unwrap_err(), ImportError::CorruptFile);
 }

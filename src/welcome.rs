@@ -765,23 +765,46 @@ mod tests {
         ui_state.clear_secret(&ctx);
         assert!(ui_state.password.is_empty());
 
-        // Regression test: typing a password, clearing secret, and pressing Cmd+Z must NOT restore it.
-        let mut pw_state = RaycastImportUi::default();
-        let _ = run(&mut pw_state, vec![]);
-        ctx.memory_mut(|m| m.request_focus(RaycastImportUi::password_widget_id()));
-        let _ = run(&mut pw_state, vec![egui::Event::Text("hunter2-secret".into())]);
-        assert_eq!(pw_state.password, "hunter2-secret");
-        pw_state.clear_secret(&ctx);
-        assert!(pw_state.password.is_empty());
-        ctx.memory_mut(|m| m.request_focus(RaycastImportUi::password_widget_id()));
-        let undo = egui::Event::Key {
+        // Regression test: advance egui time so TextEdit commits an undo snapshot for "hunter2-secret",
+        // then verify clear_secret(&ctx) wipes undo history so Cmd+Z cannot recover the passphrase.
+        let run_at = |state: &mut RaycastImportUi, time: f64, events| {
+            let mut action = Change::Nothing;
+            let mut output = ctx.run_ui(
+                egui::RawInput { time: Some(time), events, ..Default::default() },
+                |ui| {
+                    action = raycast_import_card(ui, state, dir.path());
+                },
+            );
+            output.textures_delta.clear();
+            action
+        };
+        let undo_event = || egui::Event::Key {
             key: egui::Key::Z,
             physical_key: None,
             pressed: true,
             repeat: false,
             modifiers: egui::Modifiers::COMMAND,
         };
-        let _ = run(&mut pw_state, vec![undo]);
-        assert!(pw_state.password.is_empty(), "Cmd+Z must not restore cleared password");
+
+        // First verify that our time progression actually creates an undo point in egui when
+        // clear_password_undo is NOT called (so this test fails if clear_undoer is removed).
+        let mut control = RaycastImportUi::default();
+        run_at(&mut control, 1.0, vec![]);
+        ctx.memory_mut(|m| m.request_focus(RaycastImportUi::password_widget_id()));
+        run_at(&mut control, 1.1, vec![egui::Event::Text("hunter2-secret".into())]);
+        run_at(&mut control, 3.0, vec![]); // >1s stable commits undo snapshot
+        control.password.clear();
+        run_at(&mut control, 4.5, vec![]); // commit cleared state as second undo entry
+        ctx.memory_mut(|m| m.request_focus(RaycastImportUi::password_widget_id()));
+        run_at(&mut control, 4.6, vec![undo_event()]);
+        assert_eq!(control.password, "hunter2-secret", "test harness must exercise a real egui undo point");
+
+        // Now verify clear_secret(&ctx) wipes the undoer so Cmd+Z cannot bring the password back.
+        control.clear_secret(&ctx);
+        assert!(control.password.is_empty());
+        run_at(&mut control, 6.0, vec![]);
+        ctx.memory_mut(|m| m.request_focus(RaycastImportUi::password_widget_id()));
+        run_at(&mut control, 6.1, vec![undo_event()]);
+        assert!(control.password.is_empty(), "Cmd+Z must not restore cleared password");
     }
 }

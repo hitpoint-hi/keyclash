@@ -96,13 +96,14 @@ pub(super) fn read(
             .map(|d| format!(" ({d})"))
             .unwrap_or_default();
         for item in snap.shortcuts {
+            // An explicit key in the live primary plist (even empty or disabled) is authoritative.
             if item.action == "Open Raycast" {
-                if have_global {
+                if primary.saw_global_key || have_global {
                     continue;
                 }
                 have_global = true;
             } else if item.action == "Hyper Key" {
-                if have_hyper {
+                if primary.saw_hyper_key || have_hyper {
                     continue;
                 }
                 have_hyper = true;
