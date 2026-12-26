@@ -5,9 +5,10 @@
 //!   private automatic backup directory.
 //! - The export passphrase is held strictly in memory inside `Zeroizing<String>`, never logged or
 //!   persisted, and wiped immediately after key derivation.
-//! - Only hotkey bindings and command/extension/quicklink/window-layout display names are extracted.
-//!   AI chats, clipboard history, notes, snippets, and extension secrets are skipped during
-//!   deserialization and never written to Keyclash's data directory.
+//! - Only hotkey bindings and command/extension/quicklink/window-layout display names are extracted
+//!   into the saved snapshot. Top-level sensitive categories (AI chats, clipboard history, notes,
+//!   snippets) are skipped during deserialization, and per-entry secrets such as command `meta`
+//!   fields or quicklink URLs are never persisted to Keyclash's data directory.
 //! - Extracted snapshots are written atomically via a random-named `0o600` temp file.
 
 use super::RAYCAST;
@@ -202,7 +203,7 @@ pub fn parse_rayconfig_bytes(bytes: &[u8], password: &str) -> Result<RaycastSnap
         parse_raycfg3(bytes, password)
     } else if bytes.starts_with(&[0x1f, 0x8b]) {
         parse_gzip_rayconfig(bytes, password)
-    } else if bytes.first().is_some_and(|b| b.is_ascii_whitespace() || *b == b'{') {
+    } else if matches!(serde_json::from_slice::<serde_json::Value>(bytes), Ok(serde_json::Value::Object(_))) {
         parse_json_document(bytes, password)
     } else if bytes.len() >= 32 && (bytes.len() - 16) % 16 == 0 {
         parse_classic_cbc(bytes, password)
@@ -385,6 +386,17 @@ struct V2SettingsCategory {
     general: Option<serde_json::Value>,
     #[serde(default)]
     commands: Option<Vec<serde_json::Value>>,
+    #[serde(default, rename = "internalExtensions")]
+    internal_extensions: Option<Vec<serde_json::Value>>,
+    #[serde(default, rename = "nodeExtensions")]
+    node_extensions: Option<Vec<serde_json::Value>>,
+}
+
+#[derive(Deserialize)]
+struct V2ExtensionSetting {
+    id: String,
+    #[serde(default)]
+    enabled: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -552,7 +564,37 @@ fn parse_v2_payload(json_bytes: &[u8], exported_date: Option<String>) -> Result<
     let Some(settings_val) = doc.settings else {
         return Err(ImportError::UnsupportedFormat);
     };
+    // Require Raycast-specific settings structure so unrelated JSON containing a generic
+    // `"settings": { ... }` object is rejected instead of overwriting a valid snapshot.
+    let Some(settings_obj) = settings_val.as_object() else {
+        return Err(ImportError::UnsupportedFormat);
+    };
+    let has_general = settings_obj.get("general").is_some_and(serde_json::Value::is_object);
+    let has_raycast_collections = settings_obj.get("commands").is_some_and(serde_json::Value::is_array)
+        || settings_obj.get("internalExtensions").is_some_and(serde_json::Value::is_array)
+        || settings_obj.get("nodeExtensions").is_some_and(serde_json::Value::is_array);
+    if !has_general || !has_raycast_collections {
+        return Err(ImportError::UnsupportedFormat);
+    }
     let settings: V2SettingsCategory = serde_json::from_value(settings_val).map_err(|_| ImportError::CorruptFile)?;
+
+    let mut disabled_extensions = std::collections::HashSet::new();
+    for list in [settings.internal_extensions.as_deref(), settings.node_extensions.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        for raw in list {
+            if let Ok(ext) = serde_json::from_value::<V2ExtensionSetting>(raw.clone())
+                && ext.enabled == Some(false)
+            {
+                let id_lower = ext.id.to_ascii_lowercase();
+                if let Some(stripped) = id_lower.strip_prefix("e:n:").or_else(|| id_lower.strip_prefix("e:r:")) {
+                    disabled_extensions.insert(stripped.to_string());
+                }
+                disabled_extensions.insert(id_lower);
+            }
+        }
+    }
 
     let mut ext_names: HashMap<String, String> = HashMap::new();
     if let Some(val) = doc.node_extensions
@@ -648,6 +690,9 @@ fn parse_v2_payload(json_bytes: &[u8], exported_date: Option<String>) -> Result<
     for raw_cmd in settings.commands.unwrap_or_default() {
         let Ok(cmd) = serde_json::from_value::<V2CommandSetting>(raw_cmd) else { continue };
         if cmd.enabled == Some(false) {
+            continue;
+        }
+        if v2_command_extension_disabled(&cmd.id, cmd.extension_id.as_deref(), &disabled_extensions) {
             continue;
         }
         let Some(hk_val) = cmd.macos_hotkey.or(cmd.hotkey) else { continue };
@@ -878,12 +923,16 @@ struct ClassicRootSearchItem {
 struct ClassicQuicklinksPkg {
     #[serde(default)]
     quicklinks: Vec<serde_json::Value>,
+    #[serde(default, rename = "packQuicklinks")]
+    pack_quicklinks: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
 struct ClassicQuicklink {
     #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
+    uuid: Option<String>,
     #[serde(default)]
     id: Option<String>,
 }
@@ -967,7 +1016,8 @@ fn parse_classic_payload(json_bytes: &[u8]) -> Result<RaycastSnapshot, ImportErr
 
     let mut quicklinks: HashMap<String, String> = HashMap::new();
     if let Some(ql_val) = doc.quicklinks_pkg {
-        let items = if let Ok(pkg) = serde_json::from_value::<ClassicQuicklinksPkg>(ql_val.clone()) {
+        let items: Vec<serde_json::Value> = if let Ok(mut pkg) = serde_json::from_value::<ClassicQuicklinksPkg>(ql_val.clone()) {
+            pkg.quicklinks.extend(pkg.pack_quicklinks);
             pkg.quicklinks
         } else if let Ok(arr) = serde_json::from_value::<Vec<serde_json::Value>>(ql_val) {
             arr
@@ -976,10 +1026,14 @@ fn parse_classic_payload(json_bytes: &[u8]) -> Result<RaycastSnapshot, ImportErr
         };
         for raw in items {
             if let Ok(ql) = serde_json::from_value::<ClassicQuicklink>(raw)
-                && let (Some(id), Some(name)) = (ql.id, ql.name)
-                && !name.trim().is_empty()
+                && let Some(name) = ql.name.filter(|n| !n.trim().is_empty())
             {
-                quicklinks.insert(id, name);
+                if let Some(uuid) = ql.uuid {
+                    quicklinks.insert(uuid.to_ascii_lowercase(), name.clone());
+                }
+                if let Some(id) = ql.id {
+                    quicklinks.insert(id.to_ascii_lowercase(), name);
+                }
             }
         }
     }
@@ -1124,6 +1178,34 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+fn v2_command_extension_disabled(
+    id: &str,
+    extension_id: Option<&str>,
+    disabled: &std::collections::HashSet<String>,
+) -> bool {
+    if disabled.is_empty() {
+        return false;
+    }
+    if let Some(ext_id) = extension_id {
+        let lower = ext_id.to_ascii_lowercase();
+        if disabled.contains(&lower) {
+            return true;
+        }
+        if let Some(stripped) = lower.strip_prefix("e:n:").or_else(|| lower.strip_prefix("e:r:"))
+            && disabled.contains(stripped)
+        {
+            return true;
+        }
+    }
+    if let Some(rest) = id.strip_prefix("c:n:").or_else(|| id.strip_prefix("c:r:"))
+        && let Some((ext_part, _)) = rest.split_once("::-::")
+        && disabled.contains(&ext_part.to_ascii_lowercase())
+    {
+        return true;
+    }
+    false
+}
+
 fn resolve_v2_command_title(
     id: &str,
     extension_id: Option<&str>,
@@ -1141,6 +1223,19 @@ fn resolve_v2_command_title(
             .unwrap_or_else(|| prettify_slug(ext_uuid));
         let cmd = prettify_slug(cmd_name);
         return format!("{ext} › {cmd}");
+    }
+    // Built-in Raycast v2 internal commands: `c:r:<ext>::-::<command-name>`
+    if let Some(rest) = id.strip_prefix("c:r:") {
+        if let Some((ext_slug, cmd_name)) = rest.split_once("::-::") {
+            if let Some(known) = known_builtin_name(cmd_name) {
+                return known.to_string();
+            }
+            return format!("{} › {}", prettify_slug(ext_slug), prettify_slug(cmd_name));
+        }
+        if let Some(known) = known_builtin_name(rest) {
+            return known.to_string();
+        }
+        return prettify_slug(rest);
     }
     for sep in ["::-::", "::", ":"] {
         if let Some((prefix, instance)) = id.rsplit_once(sep) {
@@ -1181,7 +1276,7 @@ fn resolve_classic_item_title(item: &ClassicRootSearchItem, quicklinks: &HashMap
         && !stem.is_empty()
     {
         return match item.kind.as_deref() {
-            Some("application") => format!("Open {stem}"),
+            Some("systemApp" | "application") => format!("Open {stem}"),
             _ => stem.to_string(),
         };
     }
@@ -1190,17 +1285,38 @@ fn resolve_classic_item_title(item: &ClassicRootSearchItem, quicklinks: &HashMap
             .map(str::to_string)
             .unwrap_or_else(|| prettify_slug(rest));
     }
-    if let Some(ql_id) = item.key.strip_prefix("quicklink_") {
-        if let Some(name) = quicklinks.get(ql_id) {
+    if let Some(ql_id) = item
+        .key
+        .strip_prefix("raycastQuicklink_")
+        .or_else(|| item.key.strip_prefix("quicklink_"))
+    {
+        if let Some(name) = quicklinks.get(&ql_id.to_ascii_lowercase()) {
             return format!("Quicklink › {name}");
         }
         return format!("Quicklink › {}", prettify_slug(ql_id));
     }
+    // Raycast Classic node extension command keys (verified against Raycast 2.18.1 X$s / Z$s / Q$s):
+    // 1. `extension_<ext>.<cmd>{id=<uuid>}`
+    // 2. `extension_<ext>.<cmd>__<uuid>` or `extension_<ext>.<cmd>__dev`
     if let Some(rest) = item.key.strip_prefix("extension_")
-        && let Some((head, cmd)) = rest.split_once("__")
+        && let Some((ext, tail)) = rest.split_once('.')
     {
-        let ext = head.rsplit_once('_').map(|(_, e)| e).unwrap_or(head);
-        return format!("{} › {}", prettify_slug(ext), prettify_slug(cmd));
+        let cmd = if let Some((c, _)) = tail.split_once("{id=") {
+            c
+        } else if let Some((c, _)) = tail.rsplit_once("__") {
+            c
+        } else {
+            tail
+        };
+        if !ext.trim().is_empty() && !cmd.trim().is_empty() {
+            return format!("{} › {}", prettify_slug(ext), prettify_slug(cmd));
+        }
+    }
+    if let Some(ai) = item.key.strip_prefix("raycastAICommand_") {
+        return format!("AI Command › {}", prettify_slug(ai));
+    }
+    if let Some(preset) = item.key.strip_prefix("raycastAIChatPreset_") {
+        return format!("AI Preset › {}", prettify_slug(preset));
     }
     known_builtin_name(&item.key)
         .map(str::to_string)
