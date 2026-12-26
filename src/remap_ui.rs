@@ -1,13 +1,13 @@
 //! Interactive in-app conflict resolver and safe shortcut remapper.
 //!
-//! Powered directly by `crate::remap` (`writer_for`, `propose`, `Plan::diff`, `apply`, `undo_last`),
-//! keeping every safety guarantee: atomic backup, read-back verification, conflict checking before
-//! writing, explicit reload instructions, and one-click undo.
+//! Powered directly by `crate::remap` (`writer_for`, `propose`, `Plan::diff`, `apply`,
+//! `undo_expected`), keeping every safety guarantee: atomic backup, read-back verification,
+//! conflict checking via `crate::conflicts::find`, explicit reload instructions, and locked undo.
 
 use crate::conflicts::{Conflict, Kind};
 use crate::i18n::{is_zh, pick};
-use crate::keys::{parse_typed, trigger_text};
-use crate::model::{AppInfo, CMD, CTRL, OPT, Scope, Shortcut, Trigger};
+use crate::keys::{check_typed, trigger_text};
+use crate::model::{AppInfo, CMD, CTRL, OPT, SHIFT, Shortcut, Trigger};
 use crate::remap::{self, Applied, MenuAccess, Plan, Writer};
 use crate::theme::{self, card, medium, pill, semi, th};
 use crate::ui::keycaps;
@@ -31,6 +31,9 @@ struct ActiveRemap {
     alternatives: Vec<Shortcut>,
     candidate: Option<Trigger>,
     custom_input: String,
+    input_error: Option<String>,
+    edit_id: Option<egui::Id>,
+    other_text_focused_last_frame: bool,
     suggestions: Vec<Trigger>,
     preview: Option<Result<Plan, String>>,
     preview_for: Option<(String, Trigger)>,
@@ -42,8 +45,8 @@ pub struct RemapUi {
     active: Option<ActiveRemap>,
     /// `(ok, main_message, optional_reload_hint)` announced politely to AccessKit.
     notice: Option<(bool, String, Option<String>)>,
-    /// Cached latest entry of `remap::applied_log()` so painting never reads disk per frame.
-    cached_last_applied: Option<Option<Applied>>,
+    /// Cached latest entry of `remap::applied_log()` (or read error) so painting never reads disk per frame.
+    cached_last_applied: Option<Result<Option<Applied>, String>>,
     /// Per-scan cache of `codesign` sandbox checks for `remap::MenuAccess`.
     signed_sandbox: RefCell<HashMap<String, bool>>,
     /// Isolated storage folder used by tests so they never touch the user's real history.
@@ -56,13 +59,18 @@ impl RemapUi {
         self.active.is_some()
     }
 
-    /// Clear cached sandbox checks and applied-log metadata after a scan completes.
-    pub fn invalidate_caches(&mut self) {
+    /// Refresh undo history metadata and force an open preview to re-propose against fresh data.
+    /// Does NOT drop `signed_sandbox`, avoiding per-app-switch `codesign` stalls on the UI thread.
+    pub fn invalidate_preview_and_log(&mut self) {
         self.cached_last_applied = None;
-        self.signed_sandbox.borrow_mut().clear();
         if let Some(act) = self.active.as_mut() {
             act.preview_for = None;
         }
+    }
+
+    /// Clear cached `codesign` sandbox checks when a full app scan refreshes installed bundles.
+    pub fn invalidate_sandbox_cache(&mut self) {
+        self.signed_sandbox.borrow_mut().clear();
     }
 
     pub fn sandbox_cache(&self) -> &RefCell<HashMap<String, bool>> {
@@ -72,6 +80,12 @@ impl RemapUi {
     pub fn can_remap(&self, s: &Shortcut, apps: &[AppInfo]) -> bool {
         let menus = MenuAccess::with_cache(apps, &self.signed_sandbox);
         remap::writer_for(s, &menus).is_ok()
+    }
+
+    pub fn supports_trigger(&self, s: &Shortcut, trigger: &Trigger, apps: &[AppInfo]) -> bool {
+        let menus = MenuAccess::with_cache(apps, &self.signed_sandbox);
+        remap::writer_for(s, &menus)
+            .is_ok_and(|w| trigger_supported_by_writer(&w, trigger, s.modifiers))
     }
 
     /// Open the resolver for `target`, optionally pre-selecting `initial_candidate` and exposing
@@ -91,7 +105,9 @@ impl RemapUi {
         let writer_label = writer.label();
         let shortcut_id = crate::agent::shortcut_id(&target);
         let suggestions = smart_suggestions(&target, &writer, used, 6);
-        let candidate = initial_candidate.or_else(|| suggestions.first().cloned());
+        let candidate = initial_candidate
+            .filter(|t| is_safe_remap_trigger(t).is_ok())
+            .or_else(|| suggestions.first().cloned());
         let custom_input = candidate.as_ref().map(trigger_text).unwrap_or_default();
         self.active = Some(ActiveRemap {
             target,
@@ -100,6 +116,9 @@ impl RemapUi {
             alternatives,
             candidate,
             custom_input,
+            input_error: None,
+            edit_id: None,
+            other_text_focused_last_frame: false,
             suggestions,
             preview: None,
             preview_for: None,
@@ -127,20 +146,20 @@ impl RemapUi {
         remap::apply(plan)
     }
 
-    fn undo_last_applied(&self) -> Result<(Applied, bool), String> {
+    fn undo_expected(&self, plan_id: &str, applied_at: u64) -> Result<(Applied, bool), String> {
         #[cfg(test)]
         if let Some(dir) = &self.test_storage_dir {
-            return remap::undo_last_in(dir);
+            return remap::undo_expected_in(dir, plan_id, applied_at);
         }
-        remap::undo_last()
+        remap::undo_expected(plan_id, applied_at)
     }
 
-    fn last_applied(&mut self) -> Option<Applied> {
+    fn last_applied(&mut self) -> Result<Option<Applied>, String> {
         if self.cached_last_applied.is_none() {
-            let latest = self.load_applied_log().ok().and_then(|mut v| v.pop());
+            let latest = self.load_applied_log().map(|mut v| v.pop());
             self.cached_last_applied = Some(latest);
         }
-        self.cached_last_applied.as_ref().and_then(Clone::clone)
+        self.cached_last_applied.as_ref().cloned().unwrap_or(Ok(None))
     }
 
     /// Render the undo/status bar and (when open) the inline remap preview card.
@@ -151,6 +170,7 @@ impl RemapUi {
         shortcuts: &[Shortcut],
         apps: &[AppInfo],
         used: &HashSet<Trigger>,
+        scanning: bool,
     ) -> bool {
         let mut rescan = false;
 
@@ -158,24 +178,28 @@ impl RemapUi {
             rescan = true;
         }
         if self.active.is_some() {
-            ui.add_space(6.0);
-            if self.show_resolver_card(ui, shortcuts, apps, used) {
+            ui.add_space(4.0);
+            if self.show_resolver_card(ui, shortcuts, apps, used, scanning) {
                 rescan = true;
             }
-            ui.add_space(8.0);
+            ui.add_space(6.0);
         }
         rescan
     }
 
     fn show_undo_and_status_bar(&mut self, ui: &mut egui::Ui) -> bool {
-        let last = self.last_applied();
-        if self.notice.is_none() && last.is_none() {
+        let log_state = self.last_applied();
+        let (last, log_err) = match log_state {
+            Ok(item) => (item, None),
+            Err(err) => (None, Some(err)),
+        };
+        if self.notice.is_none() && last.is_none() && log_err.is_none() {
             return false;
         }
         let t = th();
         let mut rescan = false;
         let mut dismiss_notice = false;
-        let mut undo_clicked = false;
+        let mut undo_clicked: Option<(String, u64)> = None;
 
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -201,9 +225,18 @@ impl RemapUi {
                         }
                     });
                 });
-                if last.is_some() {
+                if last.is_some() || log_err.is_some() {
                     ui.add_space(4.0);
                 }
+            }
+            if let Some(err) = &log_err {
+                ui.horizontal_wrapped(|ui| {
+                    pill(ui, pick("Undo history unreadable", "撤销记录无法读取"), t.warn);
+                    let lbl = ui.label(RichText::new(err).color(t.text2).size(12.5));
+                    ui.ctx().accesskit_node_builder(lbl.id, |n| {
+                        n.set_live(egui::accesskit::Live::Polite);
+                    });
+                });
             }
             if let Some(applied) = &last {
                 ui.horizontal_wrapped(|ui| {
@@ -226,18 +259,18 @@ impl RemapUi {
                         pick("Undo last remap", "撤销上次改绑")
                     };
                     if ui.small_button(btn_label).clicked() {
-                        undo_clicked = true;
+                        undo_clicked = Some((p.plan_id.clone(), applied.applied_at));
                     }
                 });
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
         if dismiss_notice {
             self.notice = None;
         }
-        if undo_clicked {
-            match self.undo_last_applied() {
+        if let Some((plan_id, applied_at)) = undo_clicked {
+            match self.undo_expected(&plan_id, applied_at) {
                 Ok((undone, restored)) => {
                     self.cached_last_applied = None;
                     let p = undone.plan;
@@ -256,6 +289,7 @@ impl RemapUi {
                     rescan = true;
                 }
                 Err(err) => {
+                    self.cached_last_applied = None;
                     self.notice = Some((false, err, None));
                 }
             }
@@ -269,9 +303,30 @@ impl RemapUi {
         shortcuts: &[Shortcut],
         apps: &[AppInfo],
         used: &HashSet<Trigger>,
+        scanning: bool,
     ) -> bool {
         let t = th();
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        // Only let Escape close the resolver when focus is NOT in an unrelated text field (e.g. search).
+        // egui's TextEdit surrenders focus on Escape before widgets below it run in the same frame,
+        // so also check `other_text_focused_last_frame`.
+        let (resolver_edit_id, prev_other_focus) = self
+            .active
+            .as_ref()
+            .map(|a| (a.edit_id, a.other_text_focused_last_frame))
+            .unwrap_or((None, false));
+        let focused = ui.memory(|m| m.focused());
+        let focused_other_text = focused.is_some_and(|id| {
+            Some(id) != resolver_edit_id && egui::TextEdit::load_state(ui.ctx(), id).is_some()
+        });
+        if let Some(act) = self.active.as_mut() {
+            act.other_text_focused_last_frame = focused_other_text;
+        }
+        let popup_open = egui::Popup::is_any_open(ui.ctx());
+        if !focused_other_text
+            && !prev_other_focus
+            && !popup_open
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
             self.close();
             return false;
         }
@@ -306,13 +361,13 @@ impl RemapUi {
             ui.set_width(ui.available_width());
             // Header row: target app, action, current keys, writer badge, Close button.
             ui.horizontal_wrapped(|ui| {
-                ui.label(semi(pick("Remap shortcut", "改绑快捷键")).size(15.0).color(t.text));
+                ui.label(semi(pick("Remap shortcut", "改绑快捷键")).size(14.5).color(t.text));
                 ui.add_space(4.0);
                 crate::icons::show(ui, act.target.bundle.as_deref(), &act.target.app, 18.0);
-                ui.label(medium(&act.target.app).size(13.5).color(t.text));
+                ui.label(medium(&act.target.app).size(13.0).color(t.text));
                 ui.label(RichText::new("·").color(t.muted));
-                ui.label(RichText::new(&act.target.action).size(13.5).color(t.text2));
-                keycaps(ui, &act.target.trigger, 12.0);
+                ui.label(RichText::new(&act.target.action).size(13.0).color(t.text2));
+                keycaps(ui, &act.target.trigger, 11.5);
                 pill(ui, localized_writer_label(act.writer_label), t.accent);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button(pick("Close", "关闭")).clicked() {
@@ -323,14 +378,14 @@ impl RemapUi {
 
             // Sibling conflict member switcher when a conflict has >1 remappable shortcut.
             if act.alternatives.len() > 1 {
-                ui.add_space(4.0);
+                ui.add_space(3.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(pick("Shortcut to move:", "选择要调整的项：")).size(12.5).color(t.muted));
+                    ui.label(RichText::new(pick("Shortcut to move:", "选择要调整的项：")).size(12.0).color(t.muted));
                     for alt in &act.alternatives {
                         let alt_id = crate::agent::shortcut_id(alt);
                         let is_cur = alt_id == act.shortcut_id;
                         let label = format!("{} · {}", alt.app, alt.action);
-                        let resp = ui.selectable_label(is_cur, RichText::new(&label).size(12.5));
+                        let resp = ui.selectable_label(is_cur, RichText::new(&label).size(12.0));
                         if resp.clicked() && !is_cur {
                             switch_target = Some(alt.clone());
                         }
@@ -340,45 +395,65 @@ impl RemapUi {
 
             // Suggested conflict-free keys.
             if !act.suggestions.is_empty() {
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(pick("Conflict-free suggestions:", "无冲突推荐按键："))
-                            .size(12.5)
+                            .size(12.0)
                             .color(t.muted),
                     );
                     for sug in &act.suggestions {
                         let selected = act.candidate.as_ref() == Some(sug);
-                        if keycap_choice_button(ui, sug, selected).clicked() {
+                        if keycap_choice_button_for(ui, sug, selected, Some((&act.target.app, &act.target.action))).clicked() {
                             act.candidate = Some(sug.clone());
                             act.custom_input = trigger_text(sug);
+                            act.input_error = None;
                         }
                     }
                 });
             }
 
-            // Custom replacement input + real-time clash verdict.
-            ui.add_space(6.0);
+            // Custom replacement input + strict parser + real-time clash verdict.
+            ui.add_space(4.0);
             let mut candidate_status: Option<CandidateStatus> = None;
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(pick("New keys:", "新快捷键：")).size(12.5).color(t.muted));
+                ui.label(RichText::new(pick("New keys:", "新快捷键：")).size(12.0).color(t.muted));
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut act.custom_input)
                         .desired_width(210.0)
                         .hint_text(pick("e.g. cmd shift j", "例如 cmd shift j")),
                 );
+                act.edit_id = Some(edit.id);
                 ui.ctx().accesskit_node_builder(edit.id, |n| {
                     n.set_label(pick("New replacement shortcut", "新的替换快捷键"));
                 });
                 if edit.changed() {
-                    act.candidate = parse_typed(&act.custom_input);
+                    match parse_remap_input(&act.custom_input) {
+                        Ok(Some(trig)) => {
+                            act.candidate = Some(trig);
+                            act.input_error = None;
+                        }
+                        Ok(None) => {
+                            act.candidate = None;
+                            act.input_error = None;
+                        }
+                        Err(err) => {
+                            act.candidate = None;
+                            act.input_error = Some(err);
+                        }
+                    }
                 }
 
-                if let Some(cand) = &act.candidate {
+                if let Some(err) = &act.input_error {
+                    let resp = pill(ui, err, t.warn);
+                    ui.ctx().accesskit_node_builder(resp.id, |n| {
+                        n.set_live(egui::accesskit::Live::Polite);
+                    });
+                } else if let Some(cand) = &act.candidate {
                     let status = check_candidate(&act.target, cand, shortcuts);
-                    match &status {
+                    let resp = match &status {
                         CandidateStatus::FreeAll => {
-                            pill(ui, pick("Free across all scanned apps", "全部已扫描应用中空闲"), t.good);
+                            pill(ui, pick("Free across all scanned apps", "全部已扫描应用中空闲"), t.good)
                         }
                         CandidateStatus::FreeInApp { shared_count } => {
                             let label = if is_zh() {
@@ -390,7 +465,7 @@ impl RemapUi {
                                     if *shared_count == 1 { "" } else { "s" }
                                 )
                             };
-                            pill(ui, &label, t.good);
+                            pill(ui, &label, t.good)
                         }
                         CandidateStatus::Conflicts { summary, global } => {
                             let color = if *global { t.clash } else { t.blocks };
@@ -399,20 +474,21 @@ impl RemapUi {
                             } else {
                                 format!("Conflicts with {summary}")
                             };
-                            pill(ui, &label, color);
+                            pill(ui, &label, color)
                         }
                         CandidateStatus::SameAsCurrent => {
-                            pill(ui, pick("Same as current keys", "与当前按键相同"), t.muted);
+                            pill(ui, pick("Same as current keys", "与当前按键相同"), t.muted)
                         }
-                    }
+                    };
+                    ui.ctx().accesskit_node_builder(resp.id, |n| {
+                        n.set_live(egui::accesskit::Live::Polite);
+                    });
                     candidate_status = Some(status);
-                } else if !act.custom_input.trim().is_empty() {
-                    pill(ui, pick("Type modifier + key (e.g. cmd shift j)", "请输入修饰键 + 按键（如 cmd shift j）"), t.warn);
                 }
             });
 
             // Exact diff preview & apply controls.
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             match &act.preview {
                 Some(Ok(plan)) => {
                     let diff = plan.diff();
@@ -420,18 +496,18 @@ impl RemapUi {
                         .fill(t.raised)
                         .corner_radius(egui::CornerRadius::same(8))
                         .stroke(Stroke::new(1.0, t.line))
-                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.label(
                                 RichText::new(pick("Preview of exact change (nothing written yet):", "变更预览（尚未写入）："))
-                                    .size(12.0)
+                                    .size(11.5)
                                     .color(t.muted),
                             );
                             ui.add_space(2.0);
                             egui::ScrollArea::vertical()
                                 .id_salt("remap-diff-preview")
-                                .max_height(160.0)
+                                .max_height(100.0)
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
                                     for line in diff.lines() {
@@ -445,12 +521,12 @@ impl RemapUi {
                                             t.text2
                                         };
                                         ui.add(
-                                            egui::Label::new(RichText::new(line).monospace().size(12.0).color(color)).wrap(),
+                                            egui::Label::new(RichText::new(line).monospace().size(11.5).color(color)).wrap(),
                                         );
                                     }
                                 });
                         });
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                     let creates_conflict = matches!(candidate_status, Some(CandidateStatus::Conflicts { .. }));
                     ui.horizontal_wrapped(|ui| {
                         let (btn_text, btn_fill) = if creates_conflict {
@@ -458,14 +534,23 @@ impl RemapUi {
                         } else {
                             (pick("Apply change", "应用更改"), t.accent)
                         };
-                        let apply_btn = egui::Button::new(semi(btn_text).size(13.0).color(t.on_accent)).fill(btn_fill);
-                        if ui.add(apply_btn).clicked() {
+                        let apply_btn = egui::Button::new(semi(btn_text).size(12.5).color(t.on_accent)).fill(btn_fill);
+                        if ui.add_enabled(!scanning, apply_btn).clicked() {
                             apply_plan = Some(plan.clone());
                         }
                         if ui.button(pick("Cancel", "取消")).clicked() {
                             close = true;
                         }
-                        if creates_conflict {
+                        if scanning {
+                            ui.label(
+                                RichText::new(pick(
+                                    "Waiting for scan to finish before applying…",
+                                    "请等待当前扫描完成后再应用…",
+                                ))
+                                .size(12.0)
+                                .color(t.muted),
+                            );
+                        } else if creates_conflict {
                             ui.label(
                                 RichText::new(pick(
                                     "Warning: this key already clashes with another shortcut.",
@@ -489,16 +574,17 @@ impl RemapUi {
                         n.set_live(egui::accesskit::Live::Polite);
                     });
                 }
-                None => {
+                None if act.input_error.is_none() => {
                     ui.label(
                         RichText::new(pick(
                             "Pick a suggested key above or type a replacement to preview the exact change.",
                             "选择上方推荐按键或输入新快捷键，以预览确切变更。",
                         ))
-                        .size(12.5)
+                        .size(12.0)
                         .color(t.muted),
                     );
                 }
+                None => {}
             }
         });
 
@@ -527,6 +613,12 @@ impl RemapUi {
                     return true;
                 }
                 Err(err) => {
+                    // Refresh both undo history (in case a pending recovery record was left)
+                    // and the cached proposal (in case the target file changed since preview).
+                    self.cached_last_applied = None;
+                    if let Some(act) = self.active.as_mut() {
+                        act.preview_for = None;
+                    }
                     self.notice = Some((false, err, None));
                 }
             }
@@ -535,8 +627,51 @@ impl RemapUi {
     }
 }
 
+/// Strictly parse custom remap text and reject bare/Shift-only typing keys or modifier-only inputs.
+pub fn parse_remap_input(raw: &str) -> Result<Option<Trigger>, String> {
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let trigger = check_typed(raw)?;
+    is_safe_remap_trigger(&trigger)?;
+    Ok(Some(trigger))
+}
+
+fn is_function_key(key: &str) -> bool {
+    key.strip_prefix('F')
+        .and_then(|n| n.parse::<u8>().ok())
+        .is_some_and(|n| (1..=20).contains(&n))
+}
+
+/// Guard against remapping a shortcut onto a bare or Shift-only typing key (which would hijack
+/// normal text entry) or onto modifier-only triggers unsupported by our writers.
+pub fn is_safe_remap_trigger(trigger: &Trigger) -> Result<(), String> {
+    match trigger {
+        Trigger::Combo { mods, key } => {
+            if (*mods & !SHIFT) == 0 && !is_function_key(key) {
+                return Err(pick(
+                    "Include Command, Option, Control, or Fn so normal typing is not intercepted.",
+                    "请包含 Command、Option、Control 或 Fn，以免拦截正常打字。",
+                )
+                .into());
+            }
+            Ok(())
+        }
+        Trigger::ModTap { .. } | Trigger::ModHold { .. } => Err(pick(
+            "Enter a modifier plus a key (for example cmd shift j).",
+            "请输入修饰键加主按键（例如 cmd shift j）。",
+        )
+        .into()),
+    }
+}
+
 /// Interactive keycap pill button for picking a suggested free key (accessible + focus ring).
-pub fn keycap_choice_button(ui: &mut egui::Ui, trigger: &Trigger, selected: bool) -> egui::Response {
+pub fn keycap_choice_button_for(
+    ui: &mut egui::Ui,
+    trigger: &Trigger,
+    selected: bool,
+    target_hint: Option<(&str, &str)>,
+) -> egui::Response {
     let t = th();
     let text = trigger_text(trigger);
     let fill = if selected { t.tint(t.accent, 0.24) } else { t.raised };
@@ -545,12 +680,24 @@ pub fn keycap_choice_button(ui: &mut egui::Ui, trigger: &Trigger, selected: bool
         .fill(fill)
         .stroke(Stroke::new(if selected { 1.5 } else { 1.0 }, border))
         .corner_radius(egui::CornerRadius::same(7));
-    let resp = ui.add(btn);
-    let spoken = if is_zh() {
-        format!("改绑为 {text}")
-    } else {
-        format!("Remap to {text}")
+    let mut resp = ui.add(btn);
+    let spoken = match target_hint {
+        Some((app, action)) => {
+            if is_zh() {
+                format!("将 {app} 的 {action} 改绑为 {text}")
+            } else {
+                format!("Remap {app}: {action} to {text}")
+            }
+        }
+        None => {
+            if is_zh() {
+                format!("改绑为 {text}")
+            } else {
+                format!("Remap to {text}")
+            }
+        }
     };
+    resp = resp.on_hover_text(&spoken);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &spoken));
     theme::focus_ring(ui, &resp, 7);
     resp
@@ -564,67 +711,90 @@ fn localized_writer_label(raw: &'static str) -> &'static str {
         "AeroSpace config file" => "AeroSpace 配置文件",
         "OmniWM config file" => "OmniWM 配置文件",
         "skhd config file" => "skhd 配置文件",
-        "macOS App Shortcut (NSUserKeyEquivalents)" => "macOS App 快捷键（NSUserKeyEquivalents）",
+        "macOS App Shortcuts (NSUserKeyEquivalents)" => "macOS App 快捷键（NSUserKeyEquivalents）",
         _ => raw,
     }
 }
 
-/// Check whether moving `target` to `candidate` would collide with any existing enabled shortcut.
+/// Check whether moving `target` to `candidate` would collide with any existing shortcut by running
+/// the real `crate::conflicts::find` engine on a simulated copy with `target` moved.
 pub fn check_candidate(target: &Shortcut, candidate: &Trigger, all: &[Shortcut]) -> CandidateStatus {
     if candidate == &target.trigger {
         return CandidateStatus::SameAsCurrent;
     }
     let target_owner = target.owner();
-    let mut shared_count = 0usize;
-    let mut best_conflict: Option<(bool, String)> = None;
-
-    for other in all.iter().filter(|s| s.enabled && s.scope != Scope::Mode) {
-        if other.trigger != *candidate {
-            continue;
-        }
-        let same_row = other.owner().eq_ignore_ascii_case(&target_owner)
+    let mut sim: Vec<Shortcut> = Vec::with_capacity(all.len() + 1);
+    let mut skipped_target = false;
+    for other in all {
+        if !skipped_target
+            && other.owner().eq_ignore_ascii_case(&target_owner)
             && other.action == target.action
             && other.origin == target.origin
-            && other.detail == target.detail;
-        if same_row {
+            && other.detail == target.detail
+            && other.trigger == target.trigger
+        {
+            skipped_target = true;
             continue;
         }
-        let same_owner = other.owner().eq_ignore_ascii_case(&target_owner);
-        let global_overlap = match (target.scope, other.scope) {
-            (Scope::Global, Scope::Global) => !target.passthrough && !other.passthrough,
-            (Scope::Global, Scope::App) => !target.passthrough && target.applies_in(&other.owner()),
-            (Scope::App, Scope::Global) => !other.passthrough && other.applies_in(&target_owner),
-            _ => false,
-        };
-        if global_overlap {
-            return CandidateStatus::Conflicts {
-                summary: format!("{}: {}", other.app, other.action),
-                global: true,
-            };
+        sim.push(other.clone());
+    }
+    let mut moved = target.clone();
+    moved.trigger = candidate.clone();
+    moved.enabled = true;
+    let moved_idx = sim.len();
+    sim.push(moved);
+
+    let groups = crate::conflicts::find(&sim);
+    let mut worst_conflict: Option<(Kind, String)> = None;
+    let mut shared_others: HashSet<usize> = HashSet::new();
+
+    for group in groups {
+        if !group.members.contains(&moved_idx) {
+            continue;
         }
-        if same_owner && target.scope == Scope::App && other.scope == Scope::App {
-            if best_conflict.is_none() {
-                best_conflict = Some((false, format!("{}: {}", other.app, other.action)));
+        if group.kind == Kind::Shared {
+            for idx in group.members {
+                if idx != moved_idx {
+                    shared_others.insert(idx);
+                }
             }
             continue;
         }
-        if target.scope == Scope::App && other.scope == Scope::App && !same_owner {
-            shared_count += 1;
+        let other = group
+            .members
+            .iter()
+            .copied()
+            .find(|&idx| idx != moved_idx)
+            .and_then(|idx| sim.get(idx));
+        let Some(other) = other else { continue };
+        let replace = worst_conflict.as_ref().is_none_or(|(k, _)| group.kind < *k);
+        if replace {
+            worst_conflict = Some((group.kind, format!("{}: {}", other.app, other.action)));
         }
     }
 
-    if let Some((global, summary)) = best_conflict {
-        return CandidateStatus::Conflicts { summary, global };
+    if let Some((kind, summary)) = worst_conflict {
+        return CandidateStatus::Conflicts {
+            summary,
+            global: matches!(kind, Kind::Clash | Kind::Blocks | Kind::SameModifier),
+        };
     }
-    if shared_count == 0 {
+    if shared_others.is_empty() {
         CandidateStatus::FreeAll
     } else {
-        CandidateStatus::FreeInApp { shared_count }
+        CandidateStatus::FreeInApp { shared_count: shared_others.len() }
     }
 }
 
-/// Check if a candidate trigger is syntactically supported by `writer`.
-pub fn trigger_supported_by_writer(writer: &Writer, trigger: &Trigger, sides: crate::model::ModifierConstraints) -> bool {
+/// Check if a candidate trigger is both safe and syntactically supported by `writer`.
+pub fn trigger_supported_by_writer(
+    writer: &Writer,
+    trigger: &Trigger,
+    sides: crate::model::ModifierConstraints,
+) -> bool {
+    if is_safe_remap_trigger(trigger).is_err() {
+        return false;
+    }
     match writer {
         Writer::Aerospace { .. } => remap::aerospace_binding(trigger, false).is_ok(),
         Writer::Omniwm { .. } => remap::omniwm_binding(trigger).is_ok(),
@@ -659,6 +829,9 @@ pub fn active_remappable_conflicts<'a>(
     free_trigger: &Trigger,
     limit: usize,
 ) -> Vec<(&'a Shortcut, Kind)> {
+    if is_safe_remap_trigger(free_trigger).is_err() {
+        return Vec::new();
+    }
     let menus = MenuAccess::with_cache(apps, sandbox_cache);
     let mut ranked: Vec<(u8, &'a Shortcut, Kind)> = Vec::new();
     let mut seen = HashSet::new();
@@ -683,7 +856,10 @@ pub fn active_remappable_conflicts<'a>(
             if !trigger_supported_by_writer(&writer, free_trigger, s.modifiers) {
                 continue;
             }
-            if matches!(check_candidate(s, free_trigger, shortcuts), CandidateStatus::FreeAll | CandidateStatus::FreeInApp { .. }) {
+            if matches!(
+                check_candidate(s, free_trigger, shortcuts),
+                CandidateStatus::FreeAll | CandidateStatus::FreeInApp { .. }
+            ) {
                 ranked.push((rank, s, c.kind));
             }
         }
@@ -695,7 +871,7 @@ pub fn active_remappable_conflicts<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Origin, SHIFT};
+    use crate::model::{AppContext, ModifierConstraints, Origin, Scope};
     use egui::accesskit::{Action, ActionRequest, Live, TreeId};
 
     fn aero_shortcut(path: &std::path::Path, trigger: Trigger) -> Shortcut {
@@ -705,25 +881,82 @@ mod tests {
     }
 
     #[test]
-    fn check_candidate_distinguishes_free_shared_and_conflicting_targets() {
+    fn parse_remap_input_rejects_typos_multiple_keys_bare_and_shift_only_keys() {
+        assert!(parse_remap_input("comand j").is_err(), "Typo in modifier must be rejected");
+        assert!(parse_remap_input("cmd shfit j").is_err(), "Typo in second modifier must be rejected");
+        assert!(parse_remap_input("cmd j k").is_err(), "Multiple keys must be rejected");
+        assert!(parse_remap_input("j").is_err(), "Bare typing key must be rejected");
+        assert!(parse_remap_input("shift j").is_err(), "Shift-only typing key must be rejected");
+        assert!(parse_remap_input("cmd").is_err(), "Modifier-only input must be rejected");
+        assert_eq!(parse_remap_input("F5").unwrap(), Some(Trigger::combo(0, "F5")));
+        assert_eq!(parse_remap_input("cmd shift j").unwrap(), Some(Trigger::combo(CMD | SHIFT, "J")));
+        assert_eq!(parse_remap_input("   ").unwrap(), None);
+    }
+
+    #[test]
+    fn check_candidate_matches_conflicts_find_for_every_app_context_passthrough_optional_and_sides() {
         let safari = Shortcut::new("Safari", "Show Sidebar", Trigger::combo(CMD | SHIFT, "L"), Scope::App, Origin::LiveMenu)
             .bundle(Some("com.apple.Safari"));
         let notes = Shortcut::new("Notes", "Toggle Checklist", Trigger::combo(CMD | SHIFT, "K"), Scope::App, Origin::LiveMenu)
             .bundle(Some("com.apple.Notes"));
-        let raycast = Shortcut::new("Raycast", "Open", Trigger::combo(OPT, "Space"), Scope::Global, Origin::AppSettings)
-            .bundle(Some("com.raycast.macos"));
-        let all = [safari.clone(), notes, raycast];
+        // Every-app (`*`) menu override on ⇧⌘E.
+        let every_app = Shortcut::new("Every app", "Export PDF", Trigger::combo(CMD | SHIFT, "E"), Scope::App, Origin::AppSettings)
+            .bundle(Some("*"));
+        // Tool shortcut restricted specifically to Safari via AppContext::Only on ⇧⌘O.
+        let mut only_safari = Shortcut::new("BTT", "Safari Action", Trigger::combo(CMD | SHIFT, "O"), Scope::App, Origin::AppSettings)
+            .bundle(Some("com.hegenberg.BetterTouchTool"));
+        only_safari.app_context = Some(AppContext::Only(vec!["com.apple.Safari".into()]));
+        // Pass-through global on ⌥P (conflicts with another global on ⌥P).
+        let mut passthrough_global = Shortcut::new("Monitor", "Observe", Trigger::combo(OPT, "P"), Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.example.monitor"));
+        passthrough_global.passthrough = true;
+        // Karabiner-style optional Shift on ⌥K (matches both ⌥K and ⇧⌥K).
+        let mut karabiner = Shortcut::new("Karabiner", "Hyper Move", Trigger::combo(OPT, "K"), Scope::Global, Origin::ConfigFile)
+            .bundle(Some("org.pqrs.Karabiner-Elements"));
+        karabiner.modifiers.optional_left = SHIFT;
+        karabiner.modifiers.optional_right = SHIFT;
+        // Left-Option-only global on ⌥R vs right-Option-only target.
+        let mut left_opt = Shortcut::new("skhd", "Left Only", Trigger::combo(OPT, "R"), Scope::Global, Origin::ConfigFile)
+            .bundle(Some(remap::SKHD));
+        left_opt.modifiers.left = OPT;
+        let mut right_opt_target = Shortcut::new("skhd", "Right Only", Trigger::combo(OPT, "T"), Scope::Global, Origin::ConfigFile)
+            .bundle(Some(remap::SKHD));
+        right_opt_target.modifiers.right = OPT;
+        // Global target for passthrough / optional tests.
+        let global_target = Shortcut::new("AeroSpace", "focus left", Trigger::combo(OPT, "H"), Scope::Global, Origin::ConfigFile)
+            .bundle(Some(remap::AEROSPACE));
+        // macOS built-in Minimize on ⌘M + Safari menu Minimize should NOT falsely clash.
+        let macos_min = Shortcut::new("macOS", "Minimize", Trigger::combo(CMD, "M"), Scope::Global, Origin::BuiltInDefault)
+            .bundle(Some(crate::sources::MACOS));
+        let safari_min = Shortcut::new("Safari", "Minimize", Trigger::combo(CMD | OPT, "M"), Scope::App, Origin::LiveMenu)
+            .bundle(Some("com.apple.Safari"));
+
+        let all = [
+            safari.clone(),
+            notes,
+            every_app,
+            only_safari,
+            passthrough_global,
+            karabiner,
+            left_opt,
+            right_opt_target.clone(),
+            global_target.clone(),
+            macos_min,
+            safari_min.clone(),
+        ];
 
         assert_eq!(check_candidate(&safari, &Trigger::combo(CMD | SHIFT, "L"), &all), CandidateStatus::SameAsCurrent);
         assert_eq!(check_candidate(&safari, &Trigger::combo(CMD | SHIFT, "J"), &all), CandidateStatus::FreeAll);
+        assert_eq!(check_candidate(&safari, &Trigger::combo(CMD | SHIFT, "K"), &all), CandidateStatus::FreeInApp { shared_count: 1 });
+        assert!(matches!(check_candidate(&safari, &Trigger::combo(CMD | SHIFT, "E"), &all), CandidateStatus::Conflicts { global: false, .. }));
+        assert!(matches!(check_candidate(&safari, &Trigger::combo(CMD | SHIFT, "O"), &all), CandidateStatus::Conflicts { global: false, .. }));
+        assert!(matches!(check_candidate(&global_target, &Trigger::combo(OPT, "P"), &all), CandidateStatus::Conflicts { global: true, .. }));
+        assert!(matches!(check_candidate(&global_target, &Trigger::combo(OPT | SHIFT, "K"), &all), CandidateStatus::Conflicts { global: true, .. }));
+        assert_eq!(check_candidate(&right_opt_target, &Trigger::combo(OPT, "R"), &all), CandidateStatus::FreeAll);
         assert_eq!(
-            check_candidate(&safari, &Trigger::combo(CMD | SHIFT, "K"), &all),
+            check_candidate(&safari_min, &Trigger::combo(CMD, "M"), &all),
             CandidateStatus::FreeInApp { shared_count: 1 }
         );
-        assert!(matches!(
-            check_candidate(&safari, &Trigger::combo(OPT, "Space"), &all),
-            CandidateStatus::Conflicts { global: true, .. }
-        ));
     }
 
     #[test]
@@ -734,8 +967,7 @@ mod tests {
         let writer = Writer::Skhd { path: "/tmp/skhdrc".into() };
         let suggestions = smart_suggestions(&skhd, &writer, &HashSet::new(), 5);
         assert!(!suggestions.is_empty());
-        // skhd forbids punctuation keys; every suggestion must encode cleanly.
-        assert!(suggestions.iter().all(|t| remap::skhd_binding(t, Default::default()).is_ok()));
+        assert!(suggestions.iter().all(|t| remap::skhd_binding(t, ModifierConstraints::default()).is_ok()));
     }
 
     #[test]
@@ -765,30 +997,26 @@ mod tests {
         let run_frame = |state: &mut RemapUi, events| {
             let mut changed = false;
             let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                changed = state.show(ui, &shortcuts, &apps, &used);
+                changed = state.show(ui, &shortcuts, &apps, &used, false);
             });
             out.textures_delta.clear();
             (out.platform_output.accesskit_update.unwrap().nodes, changed)
         };
 
-        // First frame generates the diff preview and exposes accessible Apply change button.
         let (nodes, changed) = run_frame(&mut ui_state, vec![]);
         assert!(!changed);
         assert!(nodes.iter().any(|(_, n)| n.label() == Some("New replacement shortcut")));
         let (apply_id, _) = nodes.iter().find(|(_, n)| n.label() == Some("Apply change")).expect("Apply change button");
 
-        // Trigger Apply via AccessKit click and verify file on disk updated atomically.
         let click_apply = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: *apply_id, data: None };
         let (_, changed) = run_frame(&mut ui_state, vec![egui::Event::AccessKitActionRequest(click_apply)]);
         assert!(changed);
         assert!(!ui_state.is_open());
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "[mode.main.binding]\nalt-j = 'focus left'\n");
 
-        // Next frame renders the polite status notice and Undo bar.
         let (after_apply, _) = run_frame(&mut ui_state, vec![]);
         assert!(after_apply.iter().any(|(_, n)| n.live() == Some(Live::Polite)));
 
-        // Trigger Undo via AccessKit click and verify original file restored verbatim.
         let (undo_id, _) = after_apply.iter().find(|(_, n)| n.label() == Some("Undo last remap")).expect("Undo button");
         let click_undo = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: *undo_id, data: None };
         let (_, undone) = run_frame(&mut ui_state, vec![egui::Event::AccessKitActionRequest(click_undo)]);
@@ -797,7 +1025,58 @@ mod tests {
     }
 
     #[test]
-    fn active_remappable_conflicts_lists_active_clashes_for_keyboard_map_free_key() {
+    fn undo_button_refuses_to_revert_newer_external_remap_and_refreshes_bar() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("agent");
+        let cfg_a = dir.path().join("a-aerospace.toml");
+        let cfg_b = dir.path().join("b-aerospace.toml");
+        std::fs::write(&cfg_a, "[mode.main.binding]\nalt-h = 'focus left'\n").unwrap();
+        std::fs::write(&cfg_b, "[mode.main.binding]\nalt-l = 'focus right'\n").unwrap();
+
+        let target_a = aero_shortcut(&cfg_a, Trigger::combo(OPT, "H"));
+        let target_b = Shortcut::new("AeroSpace", "focus right", Trigger::combo(OPT, "L"), Scope::Global, Origin::ConfigFile)
+            .bundle(Some(remap::AEROSPACE))
+            .detail(format!("{} · [mode.main.binding] alt-l", cfg_b.display()));
+
+        let menus = MenuAccess::new(&[]);
+        let plan_a = remap::propose(&target_a, &crate::agent::shortcut_id(&target_a), &Trigger::combo(OPT, "J"), &menus).unwrap();
+        remap::apply_in(&storage, &plan_a).unwrap();
+
+        let mut ui_state = RemapUi {
+            test_storage_dir: Some(storage.clone()),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+
+        // Prime UI cache so the undo bar displays plan_a ("focus left").
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui_state.show(ui, &[], &[], &HashSet::new(), false);
+        });
+        out.textures_delta.clear();
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        let (undo_id, _) = nodes.iter().find(|(_, n)| n.label() == Some("Undo last remap")).expect("Undo button");
+
+        // External MCP tool applies plan_b AFTER the UI rendered plan_a.
+        let plan_b = remap::propose(&target_b, &crate::agent::shortcut_id(&target_b), &Trigger::combo(OPT, "K"), &menus).unwrap();
+        remap::apply_in(&storage, &plan_b).unwrap();
+
+        // Clicking Undo on the stale bar must NOT revert cfg_b, and must refresh the bar to plan_b.
+        let click = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: *undo_id, data: None };
+        let mut undone = false;
+        let mut out2 = ctx.run_ui(egui::RawInput { events: vec![egui::Event::AccessKitActionRequest(click)], ..Default::default() }, |ui| {
+            undone = ui_state.show(ui, &[], &[], &HashSet::new(), false);
+        });
+        out2.textures_delta.clear();
+        assert!(!undone);
+        assert_eq!(std::fs::read_to_string(&cfg_b).unwrap(), "[mode.main.binding]\nalt-k = 'focus right'\n");
+        assert_eq!(std::fs::read_to_string(&cfg_a).unwrap(), "[mode.main.binding]\nalt-j = 'focus left'\n");
+        assert!(ui_state.notice.as_ref().is_some_and(|(ok, msg, _)| !ok && msg.contains("refreshed")));
+        assert_eq!(ui_state.last_applied().unwrap().unwrap().plan.action, "focus right");
+    }
+
+    #[test]
+    fn active_remappable_conflicts_lists_active_clashes_and_rejects_shift_only_free_keys() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("aerospace.toml");
         std::fs::write(&cfg, "[mode.main.binding]\nalt-h = 'focus left'\n").unwrap();
@@ -811,36 +1090,62 @@ mod tests {
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].0.app, "AeroSpace");
         assert_eq!(candidates[0].1, Kind::Clash);
+
+        // Shift-only typing key must never be suggested as a remap destination.
+        assert!(active_remappable_conflicts(&conflicts, &shortcuts, &[], &cache, &Trigger::combo(SHIFT, "J"), 5).is_empty());
     }
 
     #[test]
-    fn conflicting_candidate_shows_apply_anyway_warning_and_escape_dismisses() {
+    fn resolver_fits_minimum_900x560_window_and_escape_in_other_text_field_keeps_it_open() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("aerospace.toml");
-        std::fs::write(&cfg, "[mode.main.binding]\nalt-h = 'focus left'\n").unwrap();
+        std::fs::write(&cfg, "[mode.main.binding]\nalt-h = 'focus left'\nalt-l = 'focus right'\n").unwrap();
 
         let target = aero_shortcut(&cfg, Trigger::combo(OPT, "H"));
+        let sibling = Shortcut::new("AeroSpace", "focus right", Trigger::combo(OPT, "L"), Scope::Global, Origin::ConfigFile)
+            .bundle(Some(remap::AEROSPACE))
+            .detail(format!("{} · [mode.main.binding] alt-l", cfg.display()));
         let occupied = Shortcut::new("Raycast", "Clipboard", Trigger::combo(OPT, "K"), Scope::Global, Origin::AppSettings)
             .bundle(Some("com.raycast.macos"));
-        let shortcuts = vec![target.clone(), occupied];
+        let shortcuts = vec![target.clone(), sibling.clone(), occupied];
         let used = crate::fix::used_triggers(&shortcuts);
 
         let mut ui_state = RemapUi {
             test_storage_dir: Some(dir.path().join("agent")),
             ..Default::default()
         };
-        ui_state.open(target.clone(), vec![target], Some(Trigger::combo(OPT, "K")), &[], &used);
+        ui_state.open(target.clone(), vec![target, sibling], Some(Trigger::combo(OPT, "K")), &[], &used);
 
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            ui_state.show(ui, &shortcuts, &[], &used);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 560.0));
+        let mut search = String::new();
+        let mut search_id = None;
+
+        // Simulate realistic top header + Conflicts filter bar (~140pt) above the resolver card.
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.add_space(110.0);
+                let resp = ui.text_edit_singleline(&mut search);
+                search_id = Some(resp.id);
+                ui_state.show(ui, &shortcuts, &[], &used, false);
+            });
         });
         out.textures_delta.clear();
         let nodes = out.platform_output.accesskit_update.unwrap().nodes;
-        assert!(nodes.iter().any(|(_, n)| n.label() == Some("Apply anyway")));
-        assert!(!nodes.iter().any(|(_, n)| n.label() == Some("Apply change")));
+        let (_, apply_node) = nodes.iter().find(|(_, n)| n.label() == Some("Apply anyway")).expect("Apply anyway button");
+        let bounds = apply_node.bounds().expect("Apply anyway bounds");
+        assert!(bounds.y1 <= 560.0, "Apply anyway overflowed 560px minimum window: y1={}", bounds.y1);
 
+        // Focus the unrelated search TextEdit on one frame so egui records its focus, then press Escape.
+        ctx.memory_mut(|m| m.request_focus(search_id.unwrap()));
+        let mut out_focus = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.text_edit_singleline(&mut search);
+                ui_state.show(ui, &shortcuts, &[], &used, false);
+            });
+        });
+        out_focus.textures_delta.clear();
         let esc = egui::Event::Key {
             key: egui::Key::Escape,
             physical_key: None,
@@ -848,10 +1153,79 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         };
-        let mut out = ctx.run_ui(egui::RawInput { events: vec![esc], ..Default::default() }, |ui| {
-            ui_state.show(ui, &shortcuts, &[], &used);
+        let mut out2 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events: vec![esc.clone()], ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.text_edit_singleline(&mut search);
+                ui_state.show(ui, &shortcuts, &[], &used, false);
+            });
         });
-        out.textures_delta.clear();
+        out2.textures_delta.clear();
+        assert!(ui_state.is_open(), "Escape inside unrelated search field must not dismiss resolver");
+
+        // Pressing Escape again once search has lost focus closes the resolver cleanly.
+        let mut out3 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events: vec![esc], ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.text_edit_singleline(&mut search);
+                ui_state.show(ui, &shortcuts, &[], &used, false);
+            });
+        });
+        out3.textures_delta.clear();
         assert!(!ui_state.is_open());
+    }
+
+    #[test]
+    fn skhd_and_omniwm_configs_apply_and_undo_cleanly_through_remap_ui() {
+        let dir = tempfile::tempdir().unwrap();
+        let skhd_cfg = dir.path().join("skhdrc");
+        let skhd_orig = "alt - h : yabai -m window --focus west\n";
+        std::fs::write(&skhd_cfg, skhd_orig).unwrap();
+        let skhd_target = Shortcut::new("skhd", "yabai -m window --focus west", Trigger::combo(OPT, "H"), Scope::Global, Origin::ConfigFile)
+            .bundle(Some(remap::SKHD))
+            .detail(format!("{} · alt - h", skhd_cfg.display()));
+
+        let omni_cfg = dir.path().join("settings.toml");
+        let omni_orig = "[[hotkeys]]\nid = \"focusLeft\"\nbinding = \"Option+H\"\n";
+        std::fs::write(&omni_cfg, omni_orig).unwrap();
+        let omni_target = Shortcut::new("OmniWM", "focusLeft", Trigger::combo(OPT, "H"), Scope::Global, Origin::ConfigFile)
+            .bundle(Some(remap::OMNIWM))
+            .detail(format!("{} · focusLeft = \"Option+H\"", omni_cfg.display()));
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+
+        for (target, cfg_path, orig, expected_snippet) in [
+            (skhd_target, &skhd_cfg, skhd_orig, "alt - j : yabai"),
+            (omni_target, &omni_cfg, omni_orig, "binding = \"Option+J\""),
+        ] {
+            let storage = dir.path().join(format!("agent-{}", target.app));
+            let mut ui_state = RemapUi { test_storage_dir: Some(storage), ..Default::default() };
+            ui_state.open(target.clone(), vec![target.clone()], Some(Trigger::combo(OPT, "J")), &[], &HashSet::new());
+
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui_state.show(ui, std::slice::from_ref(&target), &[], &HashSet::new(), false);
+            });
+            out.textures_delta.clear();
+            let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+            let (apply_id, _) = nodes.iter().find(|(_, n)| n.label() == Some("Apply change")).expect("Apply button");
+            let click_apply = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: *apply_id, data: None };
+            let mut out2 = ctx.run_ui(egui::RawInput { events: vec![egui::Event::AccessKitActionRequest(click_apply)], ..Default::default() }, |ui| {
+                assert!(ui_state.show(ui, std::slice::from_ref(&target), &[], &HashSet::new(), false));
+            });
+            out2.textures_delta.clear();
+            assert!(std::fs::read_to_string(cfg_path).unwrap().contains(expected_snippet));
+
+            let mut out3 = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui_state.show(ui, std::slice::from_ref(&target), &[], &HashSet::new(), false);
+            });
+            out3.textures_delta.clear();
+            let nodes3 = out3.platform_output.accesskit_update.unwrap().nodes;
+            let (undo_id, _) = nodes3.iter().find(|(_, n)| n.label() == Some("Undo last remap")).expect("Undo button");
+            let click_undo = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: *undo_id, data: None };
+            let mut out4 = ctx.run_ui(egui::RawInput { events: vec![egui::Event::AccessKitActionRequest(click_undo)], ..Default::default() }, |ui| {
+                assert!(ui_state.show(ui, std::slice::from_ref(&target), &[], &HashSet::new(), false));
+            });
+            out4.textures_delta.clear();
+            assert_eq!(std::fs::read_to_string(cfg_path).unwrap(), orig);
+        }
     }
 }

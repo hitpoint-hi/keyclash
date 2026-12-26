@@ -451,7 +451,7 @@ impl AtlasApp {
     fn apply(&mut self) {
         self.data = scan::merge(&self.quick, self.deep.as_ref());
         self.conflicts = conflicts::find(&self.data.shortcuts);
-        self.remap_ui.invalidate_caches();
+        self.remap_ui.invalidate_preview_and_log();
         self.reindex();
     }
 
@@ -871,24 +871,24 @@ impl AtlasApp {
             }
         });
         ui.add_space(8.0);
-        let remap_changed = self.remap_ui.show(ui, &self.data.shortcuts, &self.data.apps, &self.used);
-        if remap_changed {
-            self.request_rescan(ui.ctx());
-        }
-        let list = &self.data.shortcuts;
-        let visible = self.visible_conflicts();
-        if visible.is_empty() {
-            empty(
-                ui,
-                pick("No conflicts match these filters.", "没有符合当前筛选条件的冲突。"),
-                pick("Include inactive conflicts to inspect closed tools, choose another kind, or clear the filter box.", "可勾选“包含未运行工具的潜在冲突”、切换其他类型，或清空筛选框。"),
-            );
-            return;
-        }
+        let mut remap_changed = false;
         let mut toggle = None;
         let mut action = None;
         let mut open_remap: Option<(Shortcut, Vec<Shortcut>, Option<Trigger>)> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if self.remap_ui.show(ui, &self.data.shortcuts, &self.data.apps, &self.used, self.scanning) {
+                remap_changed = true;
+            }
+            let list = &self.data.shortcuts;
+            let visible = self.visible_conflicts();
+            if visible.is_empty() {
+                empty(
+                    ui,
+                    pick("No conflicts match these filters.", "没有符合当前筛选条件的冲突。"),
+                    pick("Include inactive conflicts to inspect closed tools, choose another kind, or clear the filter box.", "可勾选“包含未运行工具的潜在冲突”、切换其他类型，或清空筛选框。"),
+                );
+                return;
+            }
             for c in visible {
                 let color = t.kind(c.kind);
                 let blocker = if c.kind == Kind::Blocks {
@@ -967,22 +967,46 @@ impl AtlasApp {
                     if matches!(c.kind, Kind::Clash | Kind::Blocks) {
                         let free = crate::fix::free_keys_near(&c.trigger, &self.used, 5);
                         if !free.is_empty() {
+                            let targets: Vec<Option<&Shortcut>> = free
+                                .iter()
+                                .map(|f| {
+                                    remappable_members
+                                        .iter()
+                                        .find(|s| self.remap_ui.supports_trigger(s, f, &self.data.apps))
+                                })
+                                .collect();
+                            let any_clickable = targets.iter().any(Option::is_some);
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
-                                let label = if remappable_members.is_empty() {
-                                    pick("Free with the same modifier keys", "相同修饰键下的空闲按键")
+                                let (label, hover) = if any_clickable {
+                                    (
+                                        pick("Click a free key to preview remap:", "点击空闲按键预览改绑："),
+                                        pick(
+                                            "No app or tool we could read uses these. Click one to preview moving a conflicting shortcut here.",
+                                            "已扫描的应用和工具均未使用这些组合键。点击即可预览将冲突项改绑到此按键。",
+                                        ),
+                                    )
                                 } else {
-                                    pick("Click a free key to preview remap:", "点击空闲按键预览改绑：")
+                                    (
+                                        pick("Free with the same modifier keys", "相同修饰键下的空闲按键"),
+                                        pick(
+                                            "No app or tool we could read uses these.",
+                                            "已扫描的应用和工具均未使用这些组合键。",
+                                        ),
+                                    )
                                 };
-                                ui.label(RichText::new(label).color(t.muted).size(12.0))
-                                    .on_hover_text(pick(
-                                        "No app or tool we could read uses these. Click one to preview moving a conflicting shortcut here.",
-                                        "已扫描的应用和工具均未使用这些组合键。点击即可预览将冲突项改绑到此按键。",
-                                    ));
-                                for f in &free {
-                                    if let Some(first_target) = remappable_members.first() {
-                                        if crate::remap_ui::keycap_choice_button(ui, f, false).clicked() {
-                                            open_remap = Some((first_target.clone(), remappable_members.clone(), Some(f.clone())));
+                                ui.label(RichText::new(label).color(t.muted).size(12.0)).on_hover_text(hover);
+                                for (f, target_opt) in free.iter().zip(targets) {
+                                    if let Some(target) = target_opt {
+                                        if crate::remap_ui::keycap_choice_button_for(
+                                            ui,
+                                            f,
+                                            false,
+                                            Some((&target.app, &target.action)),
+                                        )
+                                        .clicked()
+                                        {
+                                            open_remap = Some((target.clone(), remappable_members.clone(), Some(f.clone())));
                                         }
                                     } else {
                                         keycaps(ui, f, 11.0);
@@ -1007,6 +1031,9 @@ impl AtlasApp {
                 ui.add_space(4.0);
             }
         });
+        if remap_changed {
+            self.request_rescan(ui.ctx());
+        }
         if let Some((target, alts, cand)) = open_remap {
             self.remap_ui.open(target, alts, cand, &self.data.apps, &self.used);
         }
@@ -2704,6 +2731,7 @@ impl AtlasApp {
                     self.quick = q;
                     self.loaded = true;
                     self.deep = None;
+                    self.remap_ui.invalidate_sandbox_cache();
                     self.apply();
                 }
                 Msg::Deep(d) => {
@@ -2800,7 +2828,32 @@ impl AtlasApp {
                     }
                     Tab::Keyboard => {
                         self.refresh_conflict_filters();
-                        if self.remap_ui.show(ui, &self.data.shortcuts, &self.data.apps, &self.used) {
+                        let mut remap_changed = false;
+                        if self.remap_ui.is_open() {
+                            let max_h = (ui.available_height() * 0.44).clamp(130.0, 240.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("keyboard-remap-scroll")
+                                .max_height(max_h)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    remap_changed = self.remap_ui.show(
+                                        ui,
+                                        &self.data.shortcuts,
+                                        &self.data.apps,
+                                        &self.used,
+                                        self.scanning,
+                                    );
+                                });
+                        } else {
+                            remap_changed = self.remap_ui.show(
+                                ui,
+                                &self.data.shortcuts,
+                                &self.data.apps,
+                                &self.used,
+                                self.scanning,
+                            );
+                        }
+                        if remap_changed {
                             self.request_rescan(ui.ctx());
                         }
                         let conflicts = &self.conflicts;

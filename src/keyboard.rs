@@ -206,16 +206,24 @@ impl KeyboardMap {
                 *e = c.kind;
             }
         }
-        // Shortcuts on each key for exactly these modifiers.
+        // Shortcuts on each key for exactly these modifiers (including optional-modifier chords).
         let mut on_key: HashMap<String, Vec<&Shortcut>> = HashMap::new();
         for s in list.iter().filter(|s| s.enabled && s.scope != Scope::Mode) {
             if self.starred_only && !crate::favorites::is_starred(s) {
                 continue;
             }
-            if let Trigger::Combo { mods: m, key } = &s.trigger {
-                if *m == mods {
-                    on_key.entry(key.clone()).or_default().push(s);
+            if (s.modifiers.optional_left | s.modifiers.optional_right) != 0 {
+                for chord in s.modifiers.chords(&s.trigger) {
+                    if let Trigger::Combo { mods: m, key } = chord
+                        && m == mods
+                    {
+                        on_key.entry(key).or_default().push(s);
+                    }
                 }
+            } else if let Trigger::Combo { mods: m, key } = &s.trigger
+                && *m == mods
+            {
+                on_key.entry(key.clone()).or_default().push(s);
             }
         }
 
@@ -613,19 +621,26 @@ impl KeyboardMap {
                             && !self.starred_only
                         {
                             let candidate = Trigger::combo(mods, sel);
-                            ui.horizontal_wrapped(|ui| {
-                                pill(ui, pick("Free across all scanned apps", "全部已扫描应用中空闲"), t.good);
-                                keycaps(ui, &candidate, 11.5);
-                            });
-                            ui.add_space(4.0);
-                            let targets = crate::remap_ui::active_remappable_conflicts(
-                                conflicts,
-                                list,
-                                apps,
-                                sandbox_cache,
-                                &candidate,
-                                5,
-                            );
+                            let safe_destination = crate::remap_ui::is_safe_remap_trigger(&candidate).is_ok();
+                            if safe_destination {
+                                ui.horizontal_wrapped(|ui| {
+                                    pill(ui, pick("Free across all scanned apps", "全部已扫描应用中空闲"), t.good);
+                                    keycaps(ui, &candidate, 11.5);
+                                });
+                                ui.add_space(4.0);
+                            }
+                            let targets = if safe_destination {
+                                crate::remap_ui::active_remappable_conflicts(
+                                    conflicts,
+                                    list,
+                                    apps,
+                                    sandbox_cache,
+                                    &candidate,
+                                    5,
+                                )
+                            } else {
+                                Vec::new()
+                            };
                             if !targets.is_empty() {
                                 let heading = if is_zh() {
                                     format!("用 {} 解决当前冲突", trigger_text(&candidate))
@@ -1123,5 +1138,33 @@ mod tests {
             }
             other => panic!("Expected RemapToFree action, got {:?}", other.map(|_| "other")),
         }
+
+        // Shift-only typing keys (⇧J) must NOT offer one-click remapping.
+        let mut shift_map = KeyboardMap { locked: SHIFT, selected: Some("J".into()), ..Default::default() };
+        let mut out3 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = shift_map.show_with_remap(ui, &list, &conflicts, &conflicts, &[], &cache, &mut Default::default(), &Default::default());
+            });
+        });
+        out3.textures_delta.clear();
+        let shift_nodes = out3.platform_output.accesskit_update.unwrap().nodes;
+        assert!(
+            !shift_nodes.iter().any(|(_, n)| n.label().is_some_and(|l| l.starts_with("Remap AeroSpace:"))),
+            "Shift-only typing key must never offer one-click remap"
+        );
+
+        // Optional-modifier Karabiner rows must occupy expanded chords on the Keyboard map (not show as free).
+        let mut opt_mod = Shortcut::new("Karabiner", "Move Window", Trigger::combo(OPT, "J"), Scope::Global, Origin::ConfigFile);
+        opt_mod.modifiers.optional_left = SHIFT;
+        opt_mod.modifiers.optional_right = SHIFT;
+        let opt_list = [opt_mod];
+        let mut opt_map = KeyboardMap { locked: OPT | SHIFT, selected: Some("J".into()), ..Default::default() };
+        let mut out4 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = opt_map.show_with_remap(ui, &opt_list, &[], &[], &[], &cache, &mut Default::default(), &Default::default());
+            });
+        });
+        out4.textures_delta.clear();
+        text_rect(&out4, "Move Window");
     }
 }
