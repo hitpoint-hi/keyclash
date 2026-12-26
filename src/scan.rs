@@ -87,7 +87,7 @@ pub fn quick_scan() -> ScanResult {
             (s, n)
         });
         let h_set = sc.spawn(|| quick_settings(apps_ref, &home().join("Library")));
-        let h_launchers = sc.spawn(|| crate::launchers::read(&home(), apps_ref));
+        let h_launchers = sc.spawn(|| crate::launchers::read_with_data_dir(&home(), &data_dir(), apps_ref));
         let h_cfg = sc.spawn(|| {
             let h = home();
             let mut cfg = tool_config_shortcuts(apps_ref, &h, &xdg_config(&h));

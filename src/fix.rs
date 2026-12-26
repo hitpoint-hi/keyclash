@@ -95,9 +95,30 @@ pub fn fix_for(s: &Shortcut) -> Fix {
             how: tr::fix_btt(s.display_action()),
             action: app_action(),
         },
-        Origin::AppSettings if s.bundle.as_deref() == Some(crate::launchers::RAYCAST) && s.detail.ends_with(" · raycastGlobalHotkey") => Fix {
+        Origin::AppSettings if s.bundle.as_deref() == Some(crate::launchers::RAYCAST)
+            && (s.detail.ends_with(" · raycastGlobalHotkey") || s.detail.ends_with(" · globalHotkey")) => Fix {
             label: tr::open_raycast(),
             how: tr::fix_raycast().into(),
+            action: app_action(),
+        },
+        Origin::AppSettings if s.bundle.as_deref() == Some(crate::launchers::RAYCAST)
+            && (s.detail.contains(" · raycast_hyperKey_state") || s.detail.contains(" · hyperKeyCode")) => Fix {
+            label: if zh { "打开 Raycast" } else { "Open Raycast" },
+            how: if zh {
+                "在 Raycast 中打开 Settings › Advanced（或 Keyboard），修改或关闭 Hyper Key。".into()
+            } else {
+                "In Raycast, open Settings › Advanced (or Keyboard) and change or disable Hyper Key.".into()
+            },
+            action: app_action(),
+        },
+        Origin::AppSettings if s.bundle.as_deref() == Some(crate::launchers::RAYCAST)
+            && s.detail.starts_with(crate::launchers::raycast_import::EXPORT_DETAIL_PREFIX) => Fix {
+            label: if zh { "打开 Raycast" } else { "Open Raycast" },
+            how: if zh {
+                format!("在 Raycast 中打开 Settings › Extensions，找到“{}”，修改或清除其快捷键，然后重新导入 .rayconfig。", s.action)
+            } else {
+                format!("In Raycast, open Settings › Extensions, find \"{}\", change or clear its hotkey, then re-import your .rayconfig.", s.action)
+            },
             action: app_action(),
         },
         Origin::LiveMenu | Origin::RememberedMenu | Origin::MenuFile => menu_fix(s),
