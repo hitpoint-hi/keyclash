@@ -12,6 +12,7 @@ const STORE: &str = "btt_data_store.version_6_1214_build_2026120401";
 const RAYCAST_FILE: &str = "Library/Preferences/com.raycast.macos.plist";
 const KM_PLIST: &[u8] = include_bytes!("../../tests/fixtures/launchers/keyboard-maestro.plist");
 const RAYCAST_PLIST: &[u8] = include_bytes!("../../tests/fixtures/launchers/raycast.plist");
+const RAYCAST_V2_EXPORT: &[u8] = include_bytes!("../../tests/fixtures/launchers/raycast-v2.rayconfig");
 const BTT_EXPORT: &[u8] = include_bytes!("../../tests/fixtures/launchers/btt-preset.bttpreset");
 const BTT_SQL: &str = include_str!("../../tests/fixtures/launchers/btt-store.sql");
 
@@ -274,6 +275,404 @@ fn raycast_reads_only_the_explicit_plaintext_launcher_hotkey() {
     let value = plist::Value::from_reader(std::io::Cursor::new(RAYCAST_PLIST)).unwrap();
     value.to_file_binary(path).unwrap();
     assert_eq!(one_source(home.path()).0[0].trigger, launcher.trigger);
+}
+
+#[test]
+fn raycast_reads_double_tap_hyper_key_and_v1_plist_fallback() {
+    use crate::model::ModifierConstraints;
+
+    let home = tempfile::tempdir().unwrap();
+    // Classic v1 plist preserved after v2 migration with double-tap Command and Caps Lock Hyper Key.
+    let v1_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>raycastGlobalHotkey</key><string>Command-Command</string>
+  <key>raycast_hyperKey_state</key>
+  <dict>
+    <key>enabled</key><true/>
+    <key>keyCode</key><integer>57</integer>
+    <key>includeShiftKey</key><false/>
+  </dict>
+</dict></plist>"#;
+    put(home.path(), "Library/Preferences/com.raycast.macos.v1.plist", v1_plist);
+    let (rows, note) = one_source(home.path());
+    assert!(note.ok, "{}", note.status);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(named(&rows, "Open Raycast").trigger, Trigger::ModTap { mods: CMD, taps: 2 });
+    let hyper = named(&rows, "Hyper Key");
+    assert_eq!(hyper.trigger, Trigger::combo(0, "Caps Lock"));
+    assert!(hyper.detail.contains("⌃⌥⌘") && !hyper.detail.contains("⌃⌥⌘⇧"));
+    assert!(fix_for(hyper).how.contains("Hyper Key"));
+
+    // Keycode-encoded double-tap ("Option-58") and directional modifier Hyper Key (224 = Left Control).
+    let primary = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>raycastGlobalHotkey</key><string>Option-58</string>
+  <key>raycast_hyperKey_state</key>
+  <dict>
+    <key>enabled</key><integer>1</integer>
+    <key>keyCode</key><integer>224</integer>
+    <key>includeShiftKey</key><integer>1</integer>
+  </dict>
+</dict></plist>"#;
+    put(home.path(), RAYCAST_FILE, primary);
+    let (rows, note) = one_source(home.path());
+    assert!(note.ok);
+    assert_eq!(named(&rows, "Open Raycast").trigger, Trigger::ModTap { mods: OPT, taps: 2 });
+    let hyper = named(&rows, "Hyper Key");
+    assert_eq!(hyper.trigger, Trigger::ModHold { mods: CTRL });
+    assert_eq!(hyper.modifiers, ModifierConstraints { left: CTRL, ..Default::default() });
+    assert!(hyper.detail.contains("⌃⌥⌘⇧"));
+
+    // Disabled Hyper Key must not emit a row.
+    let disabled_hyper = br#"<plist version="1.0"><dict>
+      <key>raycastGlobalHotkey</key><string>Shift-60</string>
+      <key>raycast_hyperKey_state</key><dict><key>enabled</key><false/><key>keyCode</key><integer>57</integer></dict>
+    </dict></plist>"#;
+    put(home.path(), RAYCAST_FILE, disabled_hyper);
+    // Remove v1 fallback so only primary applies.
+    fs::remove_file(home.path().join("Library/Preferences/com.raycast.macos.v1.plist")).unwrap();
+    let (rows, note) = one_source(home.path());
+    assert!(note.ok);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(named(&rows, "Open Raycast").trigger, Trigger::ModTap { mods: SHIFT, taps: 2 });
+}
+
+fn build_raycfg3_fixture(payload_json: &[u8], password: Option<&str>, iv_bytes: &[u8], exported_at: &str) -> Vec<u8> {
+    use aes_gcm::aead::consts::{U12, U16};
+    use aes_gcm::aead::generic_array::GenericArray;
+    use aes_gcm::aead::{AeadInPlace, KeyInit};
+    use aes_gcm::{AesGcm, aes::Aes256};
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    let mut gz_payload = GzEncoder::new(Vec::new(), Compression::default());
+    gz_payload.write_all(payload_json).unwrap();
+    let mut body = gz_payload.finish().unwrap();
+
+    let salt = [0x11u8; 16];
+    let header_json = if let Some(pw) = password {
+        let params = scrypt::Params::new(14, 8, 1, 32).unwrap();
+        let mut key = [0u8; 32];
+        scrypt::scrypt(pw.as_bytes(), &salt, &params, &mut key).unwrap();
+        let tag_bytes: Vec<u8> = match iv_bytes.len() {
+            12 => {
+                let cipher = AesGcm::<Aes256, U12>::new(GenericArray::from_slice(&key));
+                cipher.encrypt_in_place_detached(GenericArray::from_slice(iv_bytes), b"", &mut body).unwrap().to_vec()
+            }
+            16 => {
+                let cipher = AesGcm::<Aes256, U16>::new(GenericArray::from_slice(&key));
+                cipher.encrypt_in_place_detached(GenericArray::from_slice(iv_bytes), b"", &mut body).unwrap().to_vec()
+            }
+            _ => panic!("unexpected iv len"),
+        };
+        body.extend_from_slice(&tag_bytes);
+        let to_hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        serde_json::json!({
+            "exportedAt": exported_at,
+            "appVersion": "2.18.1.0",
+            "schemaVersion": 3,
+            "encryption": { "iv": to_hex(iv_bytes), "salt": to_hex(&salt) }
+        })
+    } else {
+        serde_json::json!({
+            "exportedAt": exported_at,
+            "appVersion": "2.18.1.0",
+            "schemaVersion": 3
+        })
+    };
+
+    let mut gz_header = GzEncoder::new(Vec::new(), Compression::default());
+    gz_header.write_all(header_json.to_string().as_bytes()).unwrap();
+    let header_gz = gz_header.finish().unwrap();
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RAYCFG3\n");
+    out.extend_from_slice(&(header_gz.len() as u32).to_le_bytes());
+    out.extend_from_slice(&header_gz);
+    out.extend_from_slice(&body);
+    out
+}
+
+fn build_classic_rayconfig_fixture(payload_json: &[u8], password: Option<&str>, iv_bytes: &[u8], schema_version: u32) -> Vec<u8> {
+    use aes_gcm::aead::consts::{U12, U16};
+    use aes_gcm::aead::generic_array::GenericArray;
+    use aes_gcm::aead::{AeadInPlace, KeyInit};
+    use aes_gcm::{AesGcm, aes::Aes256};
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    let mut inner = if schema_version >= 2 {
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(payload_json).unwrap();
+        gz.finish().unwrap()
+    } else {
+        payload_json.to_vec()
+    };
+
+    let to_hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let envelope = if let Some(pw) = password {
+        let salt = [0x22u8; 16];
+        let params = scrypt::Params::new(14, 8, 1, 32).unwrap();
+        let mut key = [0u8; 32];
+        scrypt::scrypt(pw.as_bytes(), &salt, &params, &mut key).unwrap();
+        let tag_bytes: Vec<u8> = match iv_bytes.len() {
+            12 => {
+                let cipher = AesGcm::<Aes256, U12>::new(GenericArray::from_slice(&key));
+                cipher.encrypt_in_place_detached(GenericArray::from_slice(iv_bytes), b"", &mut inner).unwrap().to_vec()
+            }
+            16 => {
+                let cipher = AesGcm::<Aes256, U16>::new(GenericArray::from_slice(&key));
+                cipher.encrypt_in_place_detached(GenericArray::from_slice(iv_bytes), b"", &mut inner).unwrap().to_vec()
+            }
+            _ => panic!("unexpected iv len"),
+        };
+        serde_json::json!({
+            "schemaVersion": schema_version,
+            "encryption": { "salt": to_hex(&salt), "iv": to_hex(iv_bytes), "authTag": to_hex(&tag_bytes) },
+            "data": to_hex(&inner)
+        })
+    } else {
+        serde_json::json!({
+            "schemaVersion": schema_version,
+            "data": to_hex(&inner)
+        })
+    };
+
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(envelope.to_string().as_bytes()).unwrap();
+    gz.finish().unwrap()
+}
+
+#[test]
+fn raycast_v2_rayconfig_import_extracts_hotkeys_scrubs_secrets_and_merges_with_plist() {
+    use super::raycast_import::{self, ImportError, SNAPSHOT_FILE};
+    use crate::model::ModifierConstraints;
+
+    let payload = serde_json::json!({
+        "ai": { "chats": [{ "prompt": "TOP_SECRET_AI_PROMPT_999" }] },
+        "clipboardHistory": { "entries": [{ "text": "SUPER_SECRET_CLIPBOARD_TOKEN_888" }] },
+        "notes": { "notes": [{ "content": "PRIVATE_NOTE_BODY_777" }] },
+        "snippets": { "snippets": [{ "text": "SENSITIVE_SNIPPET_666" }] },
+        "nodeExtensions": {
+            "extensions": [
+                { "uuid": "11111111-2222-3333-4444-555555555555", "name": "github", "author": "raycast" }
+            ]
+        },
+        "quicklinks": {
+            "quicklinks": [{ "id": "ql-42", "name": "Keyclash Docs", "link": "https://secret.internal/token=ABC" }]
+        },
+        "windowLayouts": {
+            "windowLayouts": [{ "id": "wl-1", "name": "Coding Split", "layouts": [] }]
+        },
+        "settings": {
+            "general": {
+                "globalHotkey": {
+                    "kind": { "type": "SingleStep", "shortcut": { "modifiers": [{ "modifier": "Meta" }], "key": { "type": "LayoutIndependent", "code": 49 } } },
+                    "locality": "Global"
+                },
+                "hyperKeyCode": "caps_lock",
+                "hyperKeyIncludeShift": true
+            },
+            "commands": [
+                {
+                    "id": "clipboardHistory",
+                    "enabled": true,
+                    "macosHotkey": {
+                        "kind": { "type": "SingleStep", "shortcut": { "modifiers": [{ "modifier": "Meta" }, { "modifier": "Shift" }], "key": { "type": "LayoutDependent", "keyType": { "type": "Character", "equivalent": "v" } } } }
+                    },
+                    "meta": { "apiKey": "SECRET_EXT_API_KEY_555" }
+                },
+                {
+                    "id": "c:n:11111111-2222-3333-4444-555555555555::-::search-issues",
+                    "enabled": true,
+                    "macosHotkey": {
+                        "kind": { "type": "DoubleTap", "shortcut": { "modifier": { "modifier": "Alt", "directionality": "right" } } }
+                    }
+                },
+                {
+                    "id": "quicklink::ql-42",
+                    "enabled": true,
+                    "macosHotkey": {
+                        "kind": { "type": "SingleStep", "shortcut": { "modifiers": [{ "modifier": "Ctrl" }, { "modifier": "Alt" }], "key": { "type": "LayoutDependent", "keyType": { "type": "Control", "key": "ArrowLeft" } } } }
+                    }
+                },
+                {
+                    "id": "window-layout::wl-1",
+                    "enabled": true,
+                    "macosHotkey": {
+                        "kind": { "type": "SingleKey", "shortcut": { "type": "Key", "key": { "type": "LayoutDependent", "keyType": { "type": "Control", "key": "F13" } } } }
+                    }
+                },
+                {
+                    "id": "disabled-cmd",
+                    "enabled": false,
+                    "macosHotkey": {
+                        "kind": { "type": "SingleStep", "shortcut": { "modifiers": [{ "modifier": "Meta" }], "key": { "type": "LayoutIndependent", "code": 0 } } }
+                    }
+                },
+                {
+                    "id": "chord-cmd",
+                    "enabled": true,
+                    "macosHotkey": {
+                        "kind": { "type": "MultiStep", "shortcut": {} }
+                    }
+                }
+            ]
+        }
+    });
+
+    let pw = "correct-horse-battery";
+    let raycfg = build_raycfg3_fixture(payload.to_string().as_bytes(), Some(pw), &[0x33u8; 16], "2026-12-26T10:00:00.000Z");
+
+    let home = tempfile::tempdir().unwrap();
+    let export_path = home.path().join("Raycast-X-2026.rayconfig");
+    fs::write(&export_path, &raycfg).unwrap();
+    let data_dir = home.path().join("Library/Application Support/Keyclash");
+
+    // Empty password rejected.
+    let mut empty_pw = String::new();
+    assert_eq!(raycast_import::import_file_into(&export_path, &mut empty_pw, &data_dir).unwrap_err(), ImportError::PasswordRequired);
+
+    // Wrong password rejected and input buffer wiped.
+    let mut wrong_pw = "wrong-passphrase".to_string();
+    assert_eq!(raycast_import::import_file_into(&export_path, &mut wrong_pw, &data_dir).unwrap_err(), ImportError::WrongPassword);
+    assert!(wrong_pw.is_empty());
+
+    // Tampered auth tag rejected.
+    let mut tampered = raycfg.clone();
+    *tampered.last_mut().unwrap() ^= 0xff;
+    assert_eq!(raycast_import::parse_rayconfig_bytes(&tampered, pw).unwrap_err(), ImportError::WrongPassword);
+
+    // Valid import succeeds and wipes password buffer.
+    let mut good_pw = pw.to_string();
+    let snap = raycast_import::import_file_into(&export_path, &mut good_pw, &data_dir).unwrap();
+    assert!(good_pw.is_empty());
+    assert_eq!(snap.skipped_multi_step, 1);
+    assert_eq!(snap.export_date(), Some("2026-12-26"));
+    assert_eq!(snap.shortcuts.len(), 6);
+    assert!(snap.shortcuts.iter().all(|s| s.estimated && s.is_custom()));
+    assert!(!snap.shortcuts.iter().any(|s| s.action.contains("Disabled")));
+
+    // Secret-scrubbing invariant: zero sensitive data or password on disk.
+    let saved_text = fs::read_to_string(data_dir.join(SNAPSHOT_FILE)).unwrap();
+    for secret in [
+        pw,
+        "TOP_SECRET_AI_PROMPT_999",
+        "SUPER_SECRET_CLIPBOARD_TOKEN_888",
+        "PRIVATE_NOTE_BODY_777",
+        "SENSITIVE_SNIPPET_666",
+        "SECRET_EXT_API_KEY_555",
+        "secret.internal",
+    ] {
+        assert!(!saved_text.contains(secret), "snapshot leaked {secret}");
+    }
+
+    // Fresh Raycast v2 (only encrypted settings_v2.db + imported snapshot, no plist).
+    put(home.path(), "Library/Application Support/com.raycast.macos/settings_v2.db", b"encrypted");
+    let (rows, note) = one_source(home.path());
+    assert!(note.ok, "{}", note.status);
+    assert!(note.status.contains("2026-12-26"));
+    assert_eq!(rows.len(), 6);
+    assert_eq!(named(&rows, "Open Raycast").trigger, Trigger::combo(CMD, "Space"));
+    assert_eq!(named(&rows, "Hyper Key").trigger, Trigger::combo(0, "Caps Lock"));
+    assert_eq!(named(&rows, "Clipboard History").trigger, Trigger::combo(CMD | SHIFT, "V"));
+    let gh = named(&rows, "Github › Search Issues");
+    assert_eq!(gh.trigger, Trigger::ModTap { mods: OPT, taps: 2 });
+    assert_eq!(gh.modifiers, ModifierConstraints { right: OPT, ..Default::default() });
+    assert_eq!(named(&rows, "Quicklink › Keyclash Docs").trigger, Trigger::combo(CTRL | OPT, "Left"));
+    assert_eq!(named(&rows, "Window Layout › Coding Split").trigger, Trigger::combo(0, "F13"));
+    assert!(fix_for(gh).how.contains("Settings › Extensions"));
+
+    // Live plaintext plist overrides imported Open Raycast without duplicating it.
+    put(home.path(), RAYCAST_FILE, RAYCAST_PLIST);
+    let (rows, note) = one_source(home.path());
+    assert!(note.ok);
+    assert_eq!(rows.iter().filter(|s| s.action == "Open Raycast").count(), 1);
+    assert_eq!(named(&rows, "Open Raycast").trigger, Trigger::combo(OPT, "Space"));
+    assert!(!named(&rows, "Open Raycast").estimated);
+    assert!(named(&rows, "Clipboard History").estimated);
+
+    // Clearing imported snapshot reverts cleanly to plist-only.
+    raycast_import::clear_snapshot(&data_dir).unwrap();
+    let (rows, note) = one_source(home.path());
+    assert!(note.ok);
+    assert_eq!(rows.len(), 1);
+    assert!(note.status.contains("Command and extension hotkeys are unavailable"));
+}
+
+#[test]
+fn raycast_classic_v1_and_v2_rayconfig_imports_and_corrupt_inputs_fail_soft() {
+    use super::raycast_import::{self, ImportError};
+
+    let classic = serde_json::json!({
+        "preferencesGeneral": { "raycastGlobalHotkey": "Option-49" },
+        "preferencesAdvanced": {
+            "raycast_hyperKey_state": { "enabled": true, "keyCode": 57, "includeShiftKey": true }
+        },
+        "quicklinks": [{ "id": "abc", "name": "PR Queue" }],
+        "rootSearch": [
+            { "key": "builtin_command_clipboardHistory", "type": "command", "hotkey": "Command-Shift-9" },
+            { "key": "extension_raycast_github__search-prs", "type": "command", "hotkey": "Control-Option-35" },
+            { "key": "quicklink_abc", "type": "quicklink", "hotkey": "Command-Option-37" },
+            { "key": "app_safari", "type": "application", "path": "/Applications/Safari.app", "hotkey": "Option-1" }
+        ]
+    });
+
+    // Encrypted Classic schemaVersion 2 with 12-byte IV.
+    let enc_v2 = build_classic_rayconfig_fixture(classic.to_string().as_bytes(), Some("classic-pw-123"), &[0x44u8; 12], 2);
+    let snap = raycast_import::parse_rayconfig_bytes(&enc_v2, "classic-pw-123").unwrap();
+    assert_eq!(snap.shortcuts.len(), 6);
+    assert_eq!(named(&snap.shortcuts, "Open Raycast").trigger, Trigger::combo(OPT, "Space"));
+    assert_eq!(named(&snap.shortcuts, "Hyper Key").trigger, Trigger::combo(0, "Caps Lock"));
+    assert_eq!(named(&snap.shortcuts, "Clipboard History").trigger, Trigger::combo(CMD | SHIFT, "V"));
+    assert_eq!(named(&snap.shortcuts, "Github › Search Prs").trigger, Trigger::combo(CTRL | OPT, "P"));
+    assert_eq!(named(&snap.shortcuts, "Quicklink › PR Queue").trigger, Trigger::combo(CMD | OPT, "L"));
+    assert_eq!(named(&snap.shortcuts, "Open Safari").trigger, Trigger::combo(OPT, "S"));
+
+    // Unencrypted Classic schemaVersion 1.
+    let plain_v1 = build_classic_rayconfig_fixture(classic.to_string().as_bytes(), None, &[], 1);
+    let snap_v1 = raycast_import::parse_rayconfig_bytes(&plain_v1, "").unwrap();
+    assert_eq!(snap_v1.shortcuts.len(), 6);
+
+    // Malformed / corrupt containers fail softly with typed errors.
+    assert!(matches!(raycast_import::parse_rayconfig_bytes(b"not a rayconfig", ""), Err(ImportError::UnsupportedFormat(_))));
+    assert!(matches!(raycast_import::parse_rayconfig_bytes(b"RAYCFG3\n\x00\x00\x00\x00", ""), Err(ImportError::CorruptFile(_))));
+    assert!(matches!(raycast_import::parse_rayconfig_bytes(b"RAYCFG3\n\xff\xff\xff\x7f", ""), Err(ImportError::CorruptFile(_))));
+}
+
+#[test]
+fn raycast_v2_nodejs_generated_fixture_decrypts_and_scrubs_secrets() {
+    use super::raycast_import::{self, ImportError, SNAPSHOT_FILE};
+    use crate::model::ModifierConstraints;
+
+    assert_eq!(
+        raycast_import::parse_rayconfig_bytes(RAYCAST_V2_EXPORT, "wrong-password").unwrap_err(),
+        ImportError::WrongPassword
+    );
+    let home = tempfile::tempdir().unwrap();
+    let export_path = home.path().join("raycast-v2.rayconfig");
+    fs::write(&export_path, RAYCAST_V2_EXPORT).unwrap();
+    let data_dir = home.path().join("Library/Application Support/Keyclash");
+    let mut pw = "keyclash-test-password".to_string();
+    let snap = raycast_import::import_file_into(&export_path, &mut pw, &data_dir).unwrap();
+    assert!(pw.is_empty());
+    assert_eq!(snap.export_date(), Some("2026-12-26"));
+    assert_eq!(snap.shortcuts.len(), 5);
+    assert_eq!(named(&snap.shortcuts, "Open Raycast").trigger, Trigger::combo(OPT, "Space"));
+    assert_eq!(named(&snap.shortcuts, "Hyper Key").trigger, Trigger::combo(0, "Caps Lock"));
+    assert_eq!(named(&snap.shortcuts, "Clipboard History").trigger, Trigger::combo(CMD | SHIFT, "V"));
+    assert_eq!(named(&snap.shortcuts, "Linear › Create Issue").trigger, Trigger::combo(CTRL | OPT | CMD, "L"));
+    let ql = named(&snap.shortcuts, "Quicklink › Status Page");
+    assert_eq!(ql.trigger, Trigger::ModTap { mods: CMD, taps: 2 });
+    assert_eq!(ql.modifiers, ModifierConstraints { left: CMD, ..Default::default() });
+
+    let saved = fs::read_to_string(data_dir.join(SNAPSHOT_FILE)).unwrap();
+    for secret in ["keyclash-test-password", "NODE_FIXTURE_SECRET_AI", "NODE_FIXTURE_SECRET_CLIPBOARD", "private.invalid"] {
+        assert!(!saved.contains(secret), "fixture secret leaked: {secret}");
+    }
 }
 
 #[test]

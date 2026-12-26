@@ -248,6 +248,7 @@ pub struct AtlasApp {
     /// Installed apps that are not open now (bundle ids).
     not_running: HashSet<String>,
     export_msg: Option<String>,
+    raycast_import: crate::welcome::RaycastImportUi,
     // Menus learned in the background when an app starts.
     learn_rx: Option<mpsc::Receiver<crate::learn::LearnMsg>>,
     /// What was learned last, and when, for a short note in the header.
@@ -342,6 +343,7 @@ impl AtlasApp {
             used: HashSet::new(),
             not_running: HashSet::new(),
             export_msg: None,
+            raycast_import: Default::default(),
             learn_rx: None,
             learned: None,
             last_layout_check: std::time::Instant::now(),
@@ -1698,6 +1700,24 @@ impl AtlasApp {
                         ui.label(RichText::new(pick("Optional. It adds the hotkeys of sandboxed apps to the list.", "可选。开启后可补充读取沙盒应用的快捷键。")).size(12.5).color(t.muted));
                     });
                 }
+                if self.data.notes.iter().any(|n| n.name == "Raycast")
+                    || crate::sources::has_app(&self.data.apps, crate::launchers::RAYCAST)
+                {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(pick("Import Raycast .rayconfig…", "导入 Raycast .rayconfig…")).clicked() {
+                            self.open_settings(ui.ctx());
+                        }
+                        ui.label(
+                            RichText::new(pick(
+                                "Optional. Imports Raycast command and extension hotkeys from an Export Settings & Data file.",
+                                "可选。从 Raycast 导出的设置文件中读取命令与扩展快捷键。",
+                            ))
+                            .size(12.5)
+                            .color(t.muted),
+                        );
+                    });
+                }
             });
             ui.add_space(4.0);
             card().show(ui, |ui| {
@@ -1710,8 +1730,8 @@ impl AtlasApp {
                         "仅在代码中动态构建的菜单（如 SwiftUI、Chrome、许多 Microsoft 应用），需要应用处于运行状态且已开启实时菜单权限才能读取。",
                     ),
                     pick(
-                        "Hotkeys that apps keep in their own databases (for example Raycast) or in sandboxed settings macOS does not share.",
-                        "应用保存在自有数据库中的快捷键，或 macOS 未共享的沙盒设置文件。",
+                        "Hotkeys that apps keep in encrypted databases (for example Raycast, unless you import a .rayconfig export in Settings) or in sandboxed settings macOS does not share.",
+                        "应用保存在加密数据库中的快捷键（例如 Raycast，除非你在设置中导入 .rayconfig 导出文件），或 macOS 未共享的沙盒设置文件。",
                     ),
                     pick(
                         "Shortcuts inside web pages and terminal programs.",
@@ -2805,7 +2825,7 @@ impl AtlasApp {
             });
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(th().bg).inner_margin(egui::Margin::symmetric(20, 14)))
-                .show(ui, |ui| change = crate::welcome::settings_content(ui, self.screenshot.is_none(), &self.updates));
+                .show(ui, |ui| change = crate::welcome::settings_content(ui, self.screenshot.is_none(), &self.updates, &mut self.raycast_import));
         });
         match change {
             crate::welcome::Change::CheckForUpdates => self.updates.check(crate::updates::Check::Manual, ctx, settings_viewport()),
@@ -2820,6 +2840,7 @@ impl AtlasApp {
             _ => {}
         }
         if close {
+            self.raycast_import.clear_secret();
             self.settings_open = false;
         }
     }
@@ -2887,6 +2908,9 @@ impl eframe::App for AtlasApp {
         self.poll_learn();
         self.poll_hotkey(ctx);
         self.updates.receive();
+        if self.raycast_import.poll(ctx) && !self.scanning {
+            self.start_scan(ctx);
+        }
         if self.updates.take_relaunch() {
             self.settings_open = false;
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
@@ -2938,7 +2962,7 @@ impl eframe::App for AtlasApp {
             if self.settings_open {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(th().bg).inner_margin(egui::Margin::symmetric(20, 14)))
-                    .show(ui, |ui| { crate::welcome::settings_content(ui, false, &self.updates); });
+                    .show(ui, |ui| { crate::welcome::settings_content(ui, false, &self.updates, &mut self.raycast_import); });
                 return;
             }
             if let Some(p) = self.panel.as_mut() {
