@@ -920,6 +920,21 @@ pub fn apply(plan: &Plan) -> Result<Applied, String> { Storage::current().apply(
 pub fn undo_last() -> Result<(Applied, bool), String> { Storage::current().undo_last() }
 
 #[cfg(test)]
+pub(crate) fn applied_log_in(dir: &Path) -> Result<Vec<Applied>, String> {
+    Storage { dir: dir.to_path_buf() }.load("applied.json")
+}
+
+#[cfg(test)]
+pub(crate) fn apply_in(dir: &Path, plan: &Plan) -> Result<Applied, String> {
+    Storage { dir: dir.to_path_buf() }.apply(plan)
+}
+
+#[cfg(test)]
+pub(crate) fn undo_last_in(dir: &Path) -> Result<(Applied, bool), String> {
+    Storage { dir: dir.to_path_buf() }.undo_last()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

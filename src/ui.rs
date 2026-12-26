@@ -248,6 +248,8 @@ pub struct AtlasApp {
     /// Installed apps that are not open now (bundle ids).
     not_running: HashSet<String>,
     export_msg: Option<String>,
+    remap_ui: crate::remap_ui::RemapUi,
+    rescan_pending: bool,
     // Menus learned in the background when an app starts.
     learn_rx: Option<mpsc::Receiver<crate::learn::LearnMsg>>,
     /// What was learned last, and when, for a short note in the header.
@@ -342,6 +344,8 @@ impl AtlasApp {
             used: HashSet::new(),
             not_running: HashSet::new(),
             export_msg: None,
+            remap_ui: Default::default(),
+            rescan_pending: false,
             learn_rx: None,
             learned: None,
             last_layout_check: std::time::Instant::now(),
@@ -447,7 +451,16 @@ impl AtlasApp {
     fn apply(&mut self) {
         self.data = scan::merge(&self.quick, self.deep.as_ref());
         self.conflicts = conflicts::find(&self.data.shortcuts);
+        self.remap_ui.invalidate_caches();
         self.reindex();
+    }
+
+    fn request_rescan(&mut self, ctx: &egui::Context) {
+        if self.scanning {
+            self.rescan_pending = true;
+        } else {
+            self.start_scan(ctx);
+        }
     }
 
     /// Follow the macOS keyboard layout. Runs on the main thread, as macOS needs for these calls.
@@ -858,6 +871,10 @@ impl AtlasApp {
             }
         });
         ui.add_space(8.0);
+        let remap_changed = self.remap_ui.show(ui, &self.data.shortcuts, &self.data.apps, &self.used);
+        if remap_changed {
+            self.request_rescan(ui.ctx());
+        }
         let list = &self.data.shortcuts;
         let visible = self.visible_conflicts();
         if visible.is_empty() {
@@ -870,6 +887,7 @@ impl AtlasApp {
         }
         let mut toggle = None;
         let mut action = None;
+        let mut open_remap: Option<(Shortcut, Vec<Shortcut>, Option<Trigger>)> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for c in visible {
                 let color = t.kind(c.kind);
@@ -926,9 +944,22 @@ impl AtlasApp {
                     let limit = if open { usize::MAX } else { 8 };
                     let mut members: Vec<usize> = c.members.clone();
                     members.sort_by_key(|&i| (list[i].scope != Scope::Global, list[i].app.to_lowercase()));
+                    let remappable_members: Vec<Shortcut> = members
+                        .iter()
+                        .map(|&i| &list[i])
+                        .filter(|s| self.remap_ui.can_remap(s, &self.data.apps))
+                        .cloned()
+                        .collect();
                     egui::Grid::new(&key).num_columns(6).spacing([MEMBER_GAP, 2.0]).show(ui, |ui| {
                         for &i in members.iter().take(limit) {
-                            if let Some(a) = member_row(ui, &list[i], c.kind == Kind::SameModifier, self.is_idle(&list[i]), action_w) { action = Some(a); }
+                            let can_remap = self.remap_ui.can_remap(&list[i], &self.data.apps);
+                            if let Some(a) = member_row(ui, &list[i], c.kind == Kind::SameModifier, self.is_idle(&list[i]), action_w, can_remap) {
+                                if let RowAct::Remap(target) = a {
+                                    open_remap = Some((target, remappable_members.clone(), None));
+                                } else {
+                                    action = Some(a);
+                                }
+                            }
                             ui.end_row();
                         }
                     });
@@ -937,14 +968,25 @@ impl AtlasApp {
                         let free = crate::fix::free_keys_near(&c.trigger, &self.used, 5);
                         if !free.is_empty() {
                             ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(pick("Free with the same modifier keys", "相同修饰键下的空闲按键")).color(t.muted).size(12.0))
+                            ui.horizontal_wrapped(|ui| {
+                                let label = if remappable_members.is_empty() {
+                                    pick("Free with the same modifier keys", "相同修饰键下的空闲按键")
+                                } else {
+                                    pick("Click a free key to preview remap:", "点击空闲按键预览改绑：")
+                                };
+                                ui.label(RichText::new(label).color(t.muted).size(12.0))
                                     .on_hover_text(pick(
-                                        "No app or tool we could read uses these. Move one side of the clash to one of them with its \"change\" link.",
-                                        "已扫描的应用和工具均未使用这些组合键。可通过右侧链接将冲突中的一项改绑到这些按键。",
+                                        "No app or tool we could read uses these. Click one to preview moving a conflicting shortcut here.",
+                                        "已扫描的应用和工具均未使用这些组合键。点击即可预览将冲突项改绑到此按键。",
                                     ));
                                 for f in &free {
-                                    keycaps(ui, f, 11.0);
+                                    if let Some(first_target) = remappable_members.first() {
+                                        if crate::remap_ui::keycap_choice_button(ui, f, false).clicked() {
+                                            open_remap = Some((first_target.clone(), remappable_members.clone(), Some(f.clone())));
+                                        }
+                                    } else {
+                                        keycaps(ui, f, 11.0);
+                                    }
                                 }
                             });
                         }
@@ -965,6 +1007,9 @@ impl AtlasApp {
                 ui.add_space(4.0);
             }
         });
+        if let Some((target, alts, cand)) = open_remap {
+            self.remap_ui.open(target, alts, cand, &self.data.apps, &self.used);
+        }
         if let Some(a) = action { self.row_act(a, ui.ctx()); }
         if let Some(k) = toggle {
             if !self.expanded.remove(&k) {
@@ -1294,6 +1339,9 @@ impl AtlasApp {
             RowAct::LookUp(tr) => {
                 self.apply_lookup(Some(typed_text(&tr)));
                 self.tab = Tab::Lookup;
+            }
+            RowAct::Remap(target) => {
+                self.remap_ui.open(target.clone(), vec![target], None, &self.data.apps, &self.used);
             }
         }
     }
@@ -1845,7 +1893,7 @@ fn scope_tag(ui: &mut egui::Ui, s: &Shortcut) {
     }
 }
 
-fn member_row(ui: &mut egui::Ui, s: &Shortcut, show_keys: bool, idle: bool, action_w: f32) -> Option<RowAct> {
+fn member_row(ui: &mut egui::Ui, s: &Shortcut, show_keys: bool, idle: bool, action_w: f32, can_remap: bool) -> Option<RowAct> {
     let t = th();
     let fg = if s.enabled { t.text } else { t.muted };
     fixed(ui, 170.0, |ui| {
@@ -1874,14 +1922,35 @@ fn member_row(ui: &mut egui::Ui, s: &Shortcut, show_keys: bool, idle: bool, acti
                 .on_hover_text(pick("This app is not open now. Its keys only work while it runs.", "此应用目前未运行，其快捷键仅在运行时生效。"));
         }
     });
-    // Where to change it.
+    // Where to change it (safe in-app Remap button when supported, else manual fallback link).
     let fix = crate::fix::fix_for(s);
-    if fix.action == crate::fix::FixAction::Nothing {
-        ui.label("");
-    } else if ui.link(RichText::new(format!("{} ›", fix.label)).color(t.accent).size(12.0)).on_hover_text(&fix.how).clicked() {
-        return Some(RowAct::Fix(fix.action));
-    }
-    None
+    let mut act = None;
+    ui.horizontal(|ui| {
+        if can_remap {
+            let remap_btn = ui
+                .small_button(pick("Remap…", "改绑…"))
+                .on_hover_text(pick(
+                    "Preview exact change, apply safely with backup, and undo anytime",
+                    "预览确切变更，安全写入并保留备份，随时可撤销",
+                ));
+            let spoken = if is_zh() {
+                format!("改绑 {} 的 {}", s.app, s.action)
+            } else {
+                format!("Remap {}: {}", s.app, s.action)
+            };
+            ui.ctx().accesskit_node_builder(remap_btn.id, |n| {
+                n.set_label(spoken);
+            });
+            if remap_btn.clicked() {
+                act = Some(RowAct::Remap(s.clone()));
+            }
+        } else if fix.action == crate::fix::FixAction::Nothing {
+            ui.label("");
+        } else if ui.link(RichText::new(format!("{} ›", fix.label)).color(t.accent).size(12.0)).on_hover_text(&fix.how).clicked() {
+            act = Some(RowAct::Fix(fix.action));
+        }
+    });
+    act
 }
 
 /// A left-aligned cell of a fixed width.
@@ -2055,6 +2124,7 @@ enum RowAct {
     Fix(crate::fix::FixAction),
     ShowApp(String),
     LookUp(Trigger),
+    Remap(Shortcut),
 }
 
 /// Columns of a shortcut list, with their widths. None leaves the column out.
@@ -2729,11 +2799,35 @@ impl AtlasApp {
                         ctx.request_repaint_after(std::time::Duration::from_secs(1));
                     }
                     Tab::Keyboard => {
+                        self.refresh_conflict_filters();
+                        if self.remap_ui.show(ui, &self.data.shortcuts, &self.data.apps, &self.used) {
+                            self.request_rescan(ui.ctx());
+                        }
                         let conflicts = &self.conflicts;
+                        let active_conflicts = &self.filtered_conflicts;
                         let list = &self.data.shortcuts;
                         // The press counts are read only for the Use colors.
                         let used = if self.keyboard.heat { self.use_view.report(list, self.scan_gen).0 } else { Default::default() };
-                        self.keyboard.show(ui, list, conflicts, &mut self.use_view, &used);
+                        let kb_act = self.keyboard.show_with_remap(
+                            ui,
+                            list,
+                            conflicts,
+                            active_conflicts,
+                            &self.data.apps,
+                            self.remap_ui.sandbox_cache(),
+                            &mut self.use_view,
+                            &used,
+                        );
+                        if let Some(act) = kb_act {
+                            match act {
+                                crate::keyboard::KeyboardAction::Remap(s) => {
+                                    self.remap_ui.open(s.clone(), vec![s], None, &self.data.apps, &self.used);
+                                }
+                                crate::keyboard::KeyboardAction::RemapToFree { target, candidate } => {
+                                    self.remap_ui.open(target.clone(), vec![target], Some(candidate), &self.data.apps, &self.used);
+                                }
+                            }
+                        }
                     }
                 }
             });
@@ -2869,7 +2963,7 @@ impl eframe::App for AtlasApp {
             }
             true
         });
-        if input.viewport_id == egui::ViewportId::ROOT && self.tab == Tab::Keyboard && self.panel.is_none() && !self.show_welcome {
+        if input.viewport_id == egui::ViewportId::ROOT && self.tab == Tab::Keyboard && self.panel.is_none() && !self.show_welcome && !self.remap_ui.is_open() {
             self.keyboard.handle_input(input, crate::hotkey::current_mods());
         }
     }
@@ -2887,6 +2981,10 @@ impl eframe::App for AtlasApp {
         self.poll_learn();
         self.poll_hotkey(ctx);
         self.updates.receive();
+        if self.rescan_pending && !self.scanning {
+            self.rescan_pending = false;
+            self.start_scan(ctx);
+        }
         if self.updates.take_relaunch() {
             self.settings_open = false;
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);

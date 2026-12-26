@@ -21,6 +21,7 @@ mod nib;
 mod panel;
 mod report;
 mod remap;
+mod remap_ui;
 mod scan;
 mod settings;
 mod sources;
