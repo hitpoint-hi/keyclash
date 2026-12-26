@@ -8,20 +8,27 @@
 //! - Only hotkey bindings and command/extension/quicklink/window-layout display names are extracted.
 //!   AI chats, clipboard history, notes, snippets, and extension secrets are skipped during
 //!   deserialization and never written to Keyclash's data directory.
+//! - Extracted snapshots are written atomically via a random-named `0o600` temp file.
 
 use super::RAYCAST;
-use crate::keys::{clean_trigger, key_from_char, keycode_key};
+use crate::keys::{clean_trigger, key_from_ax_char, keycode_key};
 use crate::model::{CMD, CTRL, FN, ModifierConstraints, OPT, Origin, SHIFT, Scope, Shortcut, Trigger};
+use aes::Aes256;
 use aes_gcm::aead::consts::{U12, U16};
 use aes_gcm::aead::generic_array::GenericArray;
 use aes_gcm::aead::{AeadInPlace, KeyInit};
-use aes_gcm::{AesGcm, aes::Aes256};
+use aes_gcm::AesGcm;
+use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::Read;
+use std::fs::File;
+use std::io::{Read, Write};
 use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
+
+type Aes256CbcDec = cbc::Decryptor<Aes256>;
 
 pub const SNAPSHOT_FILE: &str = "raycast-import.json";
 pub const SNAPSHOT_SCHEMA_VERSION: u8 = 1;
@@ -37,6 +44,7 @@ const GCM_TAG_LEN: usize = 16;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RaycastSnapshot {
     pub schema_version: u8,
+    /// Validated `YYYY-MM-DD` export date when provided by the container header.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exported_at: Option<String>,
     pub imported_at_unix: u64,
@@ -46,20 +54,23 @@ pub struct RaycastSnapshot {
 }
 
 impl RaycastSnapshot {
-    /// YYYY-MM-DD date string extracted from `exported_at`, when present and well-formed.
+    /// Validated `YYYY-MM-DD` date string extracted from `exported_at`, when present.
     pub fn export_date(&self) -> Option<&str> {
-        let s = self.exported_at.as_deref()?;
-        let date = s.get(..10)?;
-        let b = date.as_bytes();
-        if b.len() == 10
-            && b[4] == b'-'
-            && b[7] == b'-'
-            && b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
-        {
-            Some(date)
-        } else {
-            None
-        }
+        valid_iso_date(self.exported_at.as_deref()?)
+    }
+}
+
+fn valid_iso_date(s: &str) -> Option<&str> {
+    let date = s.get(..10)?;
+    let b = date.as_bytes();
+    if b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+    {
+        Some(date)
+    } else {
+        None
     }
 }
 
@@ -67,41 +78,41 @@ impl RaycastSnapshot {
 pub enum ImportError {
     FileNotFound,
     FileTooLarge,
-    ReadFailed(String),
+    ReadFailed,
     PasswordRequired,
     WrongPassword,
-    UnsupportedFormat(String),
-    CorruptFile(String),
-    SaveFailed(String),
+    UnsupportedFormat,
+    CorruptFile,
+    SaveFailed,
 }
 
 impl ImportError {
-    pub fn message(&self) -> String {
+    pub fn message(&self) -> &'static str {
         let zh = crate::i18n::is_zh();
         match self {
             ImportError::FileNotFound => {
-                if zh { "找不到所选的 .rayconfig 文件。".into() } else { "The selected .rayconfig file was not found.".into() }
+                if zh { "找不到所选的 .rayconfig 文件。" } else { "The selected .rayconfig file was not found." }
             }
             ImportError::FileTooLarge => {
-                if zh { "所选 .rayconfig 文件过大，无法导入。".into() } else { "The selected .rayconfig file is too large to import.".into() }
+                if zh { "所选 .rayconfig 文件过大，无法导入。" } else { "The selected .rayconfig file is too large to import." }
             }
-            ImportError::ReadFailed(e) => {
-                if zh { format!("无法读取该文件：{e}") } else { format!("Could not read that file: {e}") }
+            ImportError::ReadFailed => {
+                if zh { "无法读取所选文件。" } else { "Could not read the selected file." }
             }
             ImportError::PasswordRequired => {
-                if zh { "此 .rayconfig 文件已加密，请输入你在 Raycast 中设置的导出密码。".into() } else { "This .rayconfig file is encrypted. Enter the export password you set in Raycast.".into() }
+                if zh { "此 .rayconfig 文件已加密，请输入你在 Raycast 中设置的导出密码。" } else { "This .rayconfig file is encrypted. Enter the export password you set in Raycast." }
             }
             ImportError::WrongPassword => {
-                if zh { "导出密码不正确，或文件已损坏。".into() } else { "Incorrect export password, or the file is damaged.".into() }
+                if zh { "导出密码不正确，或文件已损坏。" } else { "Incorrect export password, or the file is damaged." }
             }
-            ImportError::UnsupportedFormat(detail) => {
-                if zh { format!("不支持的 .rayconfig 格式：{detail}") } else { format!("Unsupported .rayconfig format: {detail}") }
+            ImportError::UnsupportedFormat => {
+                if zh { "该文件不是受支持的 Raycast .rayconfig 导出文件。" } else { "This file is not a supported Raycast .rayconfig export." }
             }
-            ImportError::CorruptFile(detail) => {
-                if zh { format!("该 .rayconfig 文件已损坏或不完整：{detail}") } else { format!("This .rayconfig file is damaged or incomplete: {detail}") }
+            ImportError::CorruptFile => {
+                if zh { "该 .rayconfig 文件已损坏或不完整。" } else { "This .rayconfig file is damaged or incomplete." }
             }
-            ImportError::SaveFailed(e) => {
-                if zh { format!("无法保存提取后的快捷键：{e}") } else { format!("Could not save extracted shortcuts: {e}") }
+            ImportError::SaveFailed => {
+                if zh { "无法保存提取后的快捷键。" } else { "Could not save the extracted shortcuts." }
             }
         }
     }
@@ -134,49 +145,73 @@ pub fn import_file_into(
     let secret = Zeroizing::new(std::mem::take(password));
     password.zeroize();
 
-    let meta = match std::fs::metadata(source_path) {
-        Ok(m) => m,
+    let file = match File::open(source_path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ImportError::FileNotFound),
-        Err(e) => return Err(ImportError::ReadFailed(e.to_string())),
+        Err(_) => return Err(ImportError::ReadFailed),
     };
+    let meta = file.metadata().map_err(|_| ImportError::ReadFailed)?;
     if !meta.is_file() {
-        return Err(ImportError::ReadFailed("not a regular file".into()));
+        return Err(ImportError::ReadFailed);
     }
     if meta.len() > MAX_FILE_BYTES {
         return Err(ImportError::FileTooLarge);
     }
-    let raw = Zeroizing::new(
-        std::fs::read(source_path).map_err(|e| ImportError::ReadFailed(e.to_string()))?,
-    );
-    let snapshot = parse_rayconfig_bytes(&raw, &secret)?;
-    let bytes = serde_json::to_vec_pretty(&snapshot)
-        .map_err(|e| ImportError::SaveFailed(e.to_string()))?;
-    let dest = data_dir.join(SNAPSHOT_FILE);
-    crate::sources::write_atomic(&dest, &bytes)
-        .map_err(|e| ImportError::SaveFailed(e.to_string()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600));
+    // Enforce the file size cap during the read itself (avoids TOCTOU growth).
+    let mut raw = Zeroizing::new(Vec::new());
+    file.take(MAX_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|_| ImportError::ReadFailed)?;
+    if raw.len() as u64 > MAX_FILE_BYTES {
+        return Err(ImportError::FileTooLarge);
     }
+
+    let snapshot = parse_rayconfig_bytes(&raw, &secret)?;
+    save_snapshot_private(data_dir, &snapshot)?;
     Ok(snapshot)
 }
 
-/// Parse an in-memory `.rayconfig` payload (Raycast v2 `RAYCFG3\n` or Classic v1/v2 gzipped JSON).
+/// Atomically persist `raycast-import.json` using a random-named `0o600` temporary file.
+fn save_snapshot_private(data_dir: &Path, snapshot: &RaycastSnapshot) -> Result<(), ImportError> {
+    std::fs::create_dir_all(data_dir).map_err(|_| ImportError::SaveFailed)?;
+    let bytes = serde_json::to_vec_pretty(snapshot).map_err(|_| ImportError::SaveFailed)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".raycast-import-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    let mut temp = builder.tempfile_in(data_dir).map_err(|_| ImportError::SaveFailed)?;
+    temp.write_all(&bytes).map_err(|_| ImportError::SaveFailed)?;
+    temp.as_file().sync_all().map_err(|_| ImportError::SaveFailed)?;
+    temp.persist(data_dir.join(SNAPSHOT_FILE))
+        .map_err(|_| ImportError::SaveFailed)?;
+    Ok(())
+}
+
+/// Parse an in-memory `.rayconfig` payload:
+/// 1. Raycast 2.x `RAYCFG3\n` container (optional scrypt + AES-256-GCM + gzip -> v2 payload)
+/// 2. Gzip (`0x1f 0x8b`):
+///    - Older Raycast 2.x native envelope `{ schemaVersion, data, encryption? }` -> v2 payload
+///    - Unencrypted Raycast Classic export (`builtin_package_*`) -> Classic payload
+/// 3. Encrypted Raycast Classic `.rayconfig` (`iv[16] || AES-256-CBC(SHA-256(password), gzip(classic_json))`)
+/// 4. Already-decompressed Raycast Classic or v2 JSON (strictly validated for recognized Raycast sections).
 pub fn parse_rayconfig_bytes(bytes: &[u8], password: &str) -> Result<RaycastSnapshot, ImportError> {
     if bytes.starts_with(RAYCFG3_MAGIC) {
         parse_raycfg3(bytes, password)
     } else if bytes.starts_with(&[0x1f, 0x8b]) {
-        parse_classic_gzip(bytes, password)
+        parse_gzip_rayconfig(bytes, password)
     } else if bytes.first().is_some_and(|b| b.is_ascii_whitespace() || *b == b'{') {
-        // Tolerate an already-decompressed Classic JSON export (for example from dotfiles/scripts).
-        parse_classic_envelope_or_body(bytes, password)
+        parse_json_document(bytes, password)
+    } else if bytes.len() >= 32 && (bytes.len() - 16) % 16 == 0 {
+        parse_classic_cbc(bytes, password)
     } else {
-        Err(ImportError::UnsupportedFormat("unrecognized file header".into()))
+        Err(ImportError::UnsupportedFormat)
     }
 }
 
-// ---------------------------------------------------------------- Raycast v2 (RAYCFG3)
+// ---------------------------------------------------------------- Format 1: Raycast v2 (RAYCFG3)
 
 #[derive(Deserialize)]
 struct Raycfg3Header {
@@ -196,27 +231,26 @@ struct Raycfg3Encryption {
 fn parse_raycfg3(bytes: &[u8], password: &str) -> Result<RaycastSnapshot, ImportError> {
     let prefix_len = RAYCFG3_MAGIC.len() + 4;
     if bytes.len() < prefix_len {
-        return Err(ImportError::CorruptFile("truncated RAYCFG3 header".into()));
+        return Err(ImportError::CorruptFile);
     }
     let header_len = u32::from_le_bytes(
         bytes[RAYCFG3_MAGIC.len()..prefix_len].try_into().unwrap(),
     ) as usize;
     if header_len == 0 || header_len > MAX_RAYCFG3_HEADER_BYTES {
-        return Err(ImportError::CorruptFile("implausible RAYCFG3 header length".into()));
+        return Err(ImportError::CorruptFile);
     }
     let payload_start = prefix_len
         .checked_add(header_len)
         .filter(|&end| end <= bytes.len())
-        .ok_or_else(|| ImportError::CorruptFile("truncated RAYCFG3 header bytes".into()))?;
+        .ok_or(ImportError::CorruptFile)?;
     let header_json = gunzip_bounded(&bytes[prefix_len..payload_start], MAX_RAYCFG3_HEADER_BYTES)?;
-    let header: Raycfg3Header = serde_json::from_slice(&header_json)
-        .map_err(|e| ImportError::CorruptFile(format!("invalid RAYCFG3 header JSON: {e}")))?;
+    let header: Raycfg3Header = serde_json::from_slice(&header_json).map_err(|_| ImportError::CorruptFile)?;
     if let Some(ver) = header.schema_version && ver != 3 {
-        return Err(ImportError::UnsupportedFormat(format!("RAYCFG3 schemaVersion {ver}")));
+        return Err(ImportError::UnsupportedFormat);
     }
     let payload = &bytes[payload_start..];
     if payload.is_empty() {
-        return Err(ImportError::CorruptFile("empty RAYCFG3 payload".into()));
+        return Err(ImportError::CorruptFile);
     }
 
     let decrypted_gz: Zeroizing<Vec<u8>> = if let Some(enc) = header.encryption {
@@ -224,10 +258,10 @@ fn parse_raycfg3(bytes: &[u8], password: &str) -> Result<RaycastSnapshot, Import
             return Err(ImportError::PasswordRequired);
         }
         if payload.len() <= GCM_TAG_LEN {
-            return Err(ImportError::CorruptFile("missing authentication tag".into()));
+            return Err(ImportError::CorruptFile);
         }
-        let salt = decode_hex(&enc.salt).ok_or_else(|| ImportError::CorruptFile("invalid salt hex".into()))?;
-        let iv = decode_hex(&enc.iv).ok_or_else(|| ImportError::CorruptFile("invalid iv hex".into()))?;
+        let salt = decode_hex(&enc.salt).ok_or(ImportError::CorruptFile)?;
+        let iv = decode_hex(&enc.iv).ok_or(ImportError::CorruptFile)?;
         let split = payload.len() - GCM_TAG_LEN;
         let tag = &payload[split..];
         let mut buf = Zeroizing::new(payload[..split].to_vec());
@@ -238,35 +272,125 @@ fn parse_raycfg3(bytes: &[u8], password: &str) -> Result<RaycastSnapshot, Import
     };
 
     let json_bytes = gunzip_bounded(&decrypted_gz, MAX_UNCOMPRESSED_BYTES)?;
-    let doc: V2ExportPayload = serde_json::from_slice(&json_bytes)
-        .map_err(|e| ImportError::CorruptFile(format!("invalid Raycast v2 payload JSON: {e}")))?;
-    Ok(extract_v2_shortcuts(doc, header.exported_at))
+    let validated_date = header
+        .exported_at
+        .as_deref()
+        .and_then(valid_iso_date)
+        .map(str::to_string);
+    parse_v2_payload(&json_bytes, validated_date)
 }
+
+// ---------------------------------------------------------------- Format 2 & 3: Gzip (v2 native envelope or Classic) & Classic CBC
+
+fn parse_gzip_rayconfig(bytes: &[u8], password: &str) -> Result<RaycastSnapshot, ImportError> {
+    let decompressed = gunzip_bounded(bytes, MAX_UNCOMPRESSED_BYTES)?;
+    parse_json_document(&decompressed, password)
+}
+
+fn parse_classic_cbc(bytes: &[u8], password: &str) -> Result<RaycastSnapshot, ImportError> {
+    if password.is_empty() {
+        return Err(ImportError::PasswordRequired);
+    }
+    let iv = &bytes[..16];
+    let mut buf = Zeroizing::new(bytes[16..].to_vec());
+    let mut key = Zeroizing::new([0u8; 32]);
+    let digest = Sha256::digest(password.as_bytes());
+    key.copy_from_slice(&digest);
+
+    let dec = Aes256CbcDec::new(GenericArray::from_slice(&*key), GenericArray::from_slice(iv));
+    let plain_len = dec
+        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+        .map_err(|_| ImportError::WrongPassword)?
+        .len();
+    buf.truncate(plain_len);
+    if !buf.starts_with(&[0x1f, 0x8b]) {
+        return Err(ImportError::WrongPassword);
+    }
+    let json_bytes = gunzip_bounded(&buf, MAX_UNCOMPRESSED_BYTES)?;
+    parse_classic_payload(&json_bytes)
+}
+
+#[derive(Deserialize)]
+struct NativeEnvelopeProbe {
+    #[serde(default, rename = "schemaVersion")]
+    schema_version: Option<u32>,
+    #[serde(default)]
+    encryption: Option<NativeEnvelopeEncryption>,
+    #[serde(default)]
+    data: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NativeEnvelopeEncryption {
+    salt: String,
+    iv: String,
+    #[serde(rename = "authTag")]
+    auth_tag: String,
+}
+
+fn parse_json_document(bytes: &[u8], password: &str) -> Result<RaycastSnapshot, ImportError> {
+    // 1. Check for Raycast's older native v2 envelope (`A9s`/`k9s`):
+    //    `{ schemaVersion: 1|2|3, data: "<hex>", encryption?: { salt, iv, authTag } }`
+    if let Ok(env) = serde_json::from_slice::<NativeEnvelopeProbe>(bytes)
+        && let Some(hex_data) = env.data
+    {
+        if let Some(ver) = env.schema_version && !matches!(ver, 1..=3) {
+            return Err(ImportError::UnsupportedFormat);
+        }
+        let mut raw = Zeroizing::new(decode_hex(&hex_data).ok_or(ImportError::CorruptFile)?);
+        if let Some(enc) = env.encryption {
+            if password.is_empty() {
+                return Err(ImportError::PasswordRequired);
+            }
+            let salt = decode_hex(&enc.salt).ok_or(ImportError::CorruptFile)?;
+            let iv = decode_hex(&enc.iv).ok_or(ImportError::CorruptFile)?;
+            let tag = decode_hex(&enc.auth_tag).ok_or(ImportError::CorruptFile)?;
+            decrypt_aes256_gcm_scrypt(password, &salt, &iv, &tag, &mut raw)?;
+        }
+        let needs_gunzip = env.schema_version.is_some_and(|v| v >= 2) || raw.starts_with(&[0x1f, 0x8b]);
+        let inner = if needs_gunzip {
+            gunzip_bounded(&raw, MAX_UNCOMPRESSED_BYTES)?
+        } else {
+            raw
+        };
+        return parse_v2_payload(&inner, None);
+    }
+
+    // 2. Check for unencrypted v2 payload (`{ settings: ... }`).
+    if let Ok(v2) = parse_v2_payload(bytes, None) {
+        return Ok(v2);
+    }
+
+    // 3. Check for unencrypted Classic payload (`builtin_package_raycastPreferences` / `builtin_package_rootSearch`).
+    parse_classic_payload(bytes)
+}
+
+// ---------------------------------------------------------------- Raycast v2 Payload Extraction
 
 #[derive(Deserialize, Default)]
 struct V2ExportPayload {
     #[serde(default)]
-    settings: Option<V2SettingsCategory>,
+    settings: Option<serde_json::Value>,
     #[serde(default, rename = "nodeExtensions")]
-    node_extensions: Option<V2NodeExtensionsCategory>,
+    node_extensions: Option<serde_json::Value>,
     #[serde(default)]
-    quicklinks: Option<V2QuicklinksCategory>,
+    quicklinks: Option<serde_json::Value>,
     #[serde(default, rename = "windowLayouts")]
-    window_layouts: Option<V2WindowLayoutsCategory>,
+    window_layouts: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize, Default)]
 struct V2SettingsCategory {
     #[serde(default)]
-    general: Option<V2GeneralSettings>,
+    general: Option<serde_json::Value>,
     #[serde(default)]
-    commands: Vec<V2CommandSetting>,
+    commands: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Deserialize, Default)]
 struct V2GeneralSettings {
     #[serde(default, rename = "globalHotkey")]
-    global_hotkey: Option<V2Hotkey>,
+    global_hotkey: Option<serde_json::Value>,
     #[serde(default, rename = "hyperKeyCode")]
     hyper_key_code: Option<String>,
     #[serde(default, rename = "hyperKeyIncludeShift")]
@@ -281,15 +405,15 @@ struct V2CommandSetting {
     #[serde(default)]
     enabled: Option<bool>,
     #[serde(default, rename = "macosHotkey")]
-    macos_hotkey: Option<V2Hotkey>,
+    macos_hotkey: Option<serde_json::Value>,
     #[serde(default)]
-    hotkey: Option<V2Hotkey>,
+    hotkey: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize, Default)]
 struct V2NodeExtensionsCategory {
     #[serde(default)]
-    extensions: Vec<V2NodeExtension>,
+    extensions: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -298,16 +422,12 @@ struct V2NodeExtension {
     uuid: Option<String>,
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
-    author: Option<String>,
-    #[serde(default)]
-    owner: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
 struct V2QuicklinksCategory {
     #[serde(default)]
-    quicklinks: Vec<V2Quicklink>,
+    quicklinks: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -321,7 +441,7 @@ struct V2Quicklink {
 #[derive(Deserialize, Default)]
 struct V2WindowLayoutsCategory {
     #[serde(default, rename = "windowLayouts")]
-    window_layouts: Vec<V2WindowLayoutGroup>,
+    window_layouts: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -331,7 +451,7 @@ struct V2WindowLayoutGroup {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
-    layouts: Vec<V2WindowLayout>,
+    layouts: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -427,118 +547,139 @@ enum V2KeyType {
     Other,
 }
 
-fn extract_v2_shortcuts(doc: V2ExportPayload, exported_at: Option<String>) -> RaycastSnapshot {
+fn parse_v2_payload(json_bytes: &[u8], exported_date: Option<String>) -> Result<RaycastSnapshot, ImportError> {
+    let doc: V2ExportPayload = serde_json::from_slice(json_bytes).map_err(|_| ImportError::CorruptFile)?;
+    let Some(settings_val) = doc.settings else {
+        return Err(ImportError::UnsupportedFormat);
+    };
+    let settings: V2SettingsCategory = serde_json::from_value(settings_val).map_err(|_| ImportError::CorruptFile)?;
+
     let mut ext_names: HashMap<String, String> = HashMap::new();
-    if let Some(exts) = doc.node_extensions {
-        for ext in exts.extensions {
-            if let Some(uuid) = ext.uuid {
-                let label = match (&ext.name, ext.owner.as_deref().or(ext.author.as_deref())) {
-                    (Some(name), Some(_owner)) if !name.trim().is_empty() => prettify_slug(name),
-                    (Some(name), None) if !name.trim().is_empty() => prettify_slug(name),
-                    _ => uuid.clone(),
-                };
-                ext_names.insert(uuid.to_ascii_lowercase(), label);
+    if let Some(val) = doc.node_extensions
+        && let Ok(exts) = serde_json::from_value::<V2NodeExtensionsCategory>(val)
+    {
+        for raw in exts.extensions {
+            if let Ok(ext) = serde_json::from_value::<V2NodeExtension>(raw)
+                && let Some(uuid) = ext.uuid
+                && let Some(name) = ext.name.filter(|n| !n.trim().is_empty())
+            {
+                ext_names.insert(uuid.to_ascii_lowercase(), prettify_slug(&name));
             }
         }
     }
+
     let mut quicklink_names: HashMap<String, String> = HashMap::new();
-    if let Some(qls) = doc.quicklinks {
-        for ql in qls.quicklinks {
-            if let (Some(id), Some(name)) = (ql.id, ql.name)
+    if let Some(val) = doc.quicklinks
+        && let Ok(qls) = serde_json::from_value::<V2QuicklinksCategory>(val)
+    {
+        for raw in qls.quicklinks {
+            if let Ok(ql) = serde_json::from_value::<V2Quicklink>(raw)
+                && let (Some(id), Some(name)) = (ql.id, ql.name)
                 && !name.trim().is_empty()
             {
                 quicklink_names.insert(id, name);
             }
         }
     }
+
     let mut layout_names: HashMap<String, String> = HashMap::new();
-    if let Some(wls) = doc.window_layouts {
-        for group in wls.window_layouts {
-            if let (Some(id), Some(name)) = (&group.id, &group.name)
-                && !name.trim().is_empty()
-            {
-                layout_names.insert(id.clone(), name.clone());
-            }
-            for layout in group.layouts {
-                if let (Some(id), Some(name)) = (layout.id, layout.name)
+    if let Some(val) = doc.window_layouts
+        && let Ok(wls) = serde_json::from_value::<V2WindowLayoutsCategory>(val)
+    {
+        for raw_group in wls.window_layouts {
+            if let Ok(group) = serde_json::from_value::<V2WindowLayoutGroup>(raw_group) {
+                if let (Some(id), Some(name)) = (&group.id, &group.name)
                     && !name.trim().is_empty()
                 {
-                    layout_names.insert(id, name);
+                    layout_names.insert(id.clone(), name.clone());
+                }
+                for raw_layout in group.layouts {
+                    if let Ok(layout) = serde_json::from_value::<V2WindowLayout>(raw_layout)
+                        && let (Some(id), Some(name)) = (layout.id, layout.name)
+                        && !name.trim().is_empty()
+                    {
+                        layout_names.insert(id, name);
+                    }
                 }
             }
         }
     }
 
-    let detail_tag = export_detail_prefix(exported_at.as_deref());
+    let detail_tag = export_detail_prefix(exported_date.as_deref());
     let mut shortcuts = Vec::new();
     let mut skipped_multi_step = 0usize;
 
-    if let Some(settings) = doc.settings {
-        if let Some(general) = settings.general {
-            if let Some(hk) = general.global_hotkey {
-                match parse_v2_hotkey(&hk) {
-                    ParsedHotkey::Trigger(trigger, constraints) => {
-                        shortcuts.push(
-                            imported_row("Open Raycast", trigger, constraints, format!("{detail_tag} · globalHotkey")),
-                        );
-                    }
-                    ParsedHotkey::MultiStep => skipped_multi_step += 1,
-                    ParsedHotkey::Unsupported => {}
-                }
-            }
-            if let Some(code) = general.hyper_key_code.as_deref()
-                && let Some((trigger, constraints)) = parse_hyper_key_name(code)
-            {
-                let combo = if general.hyper_key_include_shift.unwrap_or(true) {
-                    "⌃⌥⌘⇧"
-                } else {
-                    "⌃⌥⌘"
-                };
-                shortcuts.push(imported_row(
-                    "Hyper Key",
-                    trigger,
-                    constraints,
-                    format!("{detail_tag} · hyperKeyCode ({combo})"),
-                ));
-            }
-        }
-
-        for cmd in settings.commands {
-            if cmd.enabled == Some(false) {
-                continue;
-            }
-            let Some(hk) = cmd.macos_hotkey.as_ref().or(cmd.hotkey.as_ref()) else {
-                continue;
-            };
-            match parse_v2_hotkey(hk) {
+    if let Some(gen_val) = settings.general
+        && let Ok(general) = serde_json::from_value::<V2GeneralSettings>(gen_val)
+    {
+        if let Some(hk_val) = general.global_hotkey
+            && let Ok(hk) = serde_json::from_value::<V2Hotkey>(hk_val)
+        {
+            match parse_v2_hotkey(&hk) {
                 ParsedHotkey::Trigger(trigger, constraints) => {
-                    let action = resolve_v2_command_title(
-                        &cmd.id,
-                        cmd.extension_id.as_deref(),
-                        &ext_names,
-                        &quicklink_names,
-                        &layout_names,
-                    );
                     shortcuts.push(imported_row(
-                        &action,
+                        "Open Raycast",
                         trigger,
                         constraints,
-                        format!("{detail_tag} · {}", cmd.id),
+                        format!("{detail_tag} · globalHotkey"),
                     ));
                 }
                 ParsedHotkey::MultiStep => skipped_multi_step += 1,
                 ParsedHotkey::Unsupported => {}
             }
         }
+        if let Some(code) = general.hyper_key_code.as_deref()
+            && let Some((trigger, constraints)) = parse_hyper_key_name(code)
+        {
+            let combo = if general.hyper_key_include_shift.unwrap_or(true) {
+                "⌃⌥⌘⇧"
+            } else {
+                "⌃⌥⌘"
+            };
+            shortcuts.push(imported_row(
+                "Hyper Key",
+                trigger,
+                constraints,
+                format!("{detail_tag} · hyperKeyCode ({combo})"),
+            ));
+        }
     }
 
-    RaycastSnapshot {
+    for raw_cmd in settings.commands.unwrap_or_default() {
+        let Ok(cmd) = serde_json::from_value::<V2CommandSetting>(raw_cmd) else { continue };
+        if cmd.enabled == Some(false) {
+            continue;
+        }
+        let Some(hk_val) = cmd.macos_hotkey.or(cmd.hotkey) else { continue };
+        let Ok(hk) = serde_json::from_value::<V2Hotkey>(hk_val) else { continue };
+        match parse_v2_hotkey(&hk) {
+            ParsedHotkey::Trigger(trigger, constraints) => {
+                let action = resolve_v2_command_title(
+                    &cmd.id,
+                    cmd.extension_id.as_deref(),
+                    &ext_names,
+                    &quicklink_names,
+                    &layout_names,
+                );
+                shortcuts.push(imported_row(
+                    &action,
+                    trigger,
+                    constraints,
+                    format!("{detail_tag} · command"),
+                ));
+            }
+            ParsedHotkey::MultiStep => skipped_multi_step += 1,
+            ParsedHotkey::Unsupported => {}
+        }
+    }
+
+    Ok(RaycastSnapshot {
         schema_version: SNAPSHOT_SCHEMA_VERSION,
-        exported_at,
+        exported_at: exported_date,
         imported_at_unix: crate::sources::now_secs(),
         shortcuts,
         skipped_multi_step,
-    }
+    })
 }
 
 enum ParsedHotkey {
@@ -629,9 +770,12 @@ fn parse_v2_key(key: &V2Key) -> Option<(String, bool)> {
         V2Key::LayoutIndependent { code } => Some((keycode_key(*code)?, false)),
         V2Key::LayoutDependent { key_type } => match key_type {
             V2KeyType::Character { equivalent, fallback_ascii } => {
-                let s = equivalent.as_deref().filter(|s| !s.is_empty())
+                let s = equivalent
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
                     .or_else(|| fallback_ascii.as_deref().filter(|s| !s.is_empty()))?;
-                key_from_char(s)
+                // Raycast stores Shift explicitly in `modifiers`; do not infer Shift from uppercase letters.
+                key_from_ax_char(s)
             }
             V2KeyType::Control { key } => Some((control_key_name(key)?.to_string(), false)),
             V2KeyType::Other => None,
@@ -667,36 +811,26 @@ fn control_key_name(key: &str) -> Option<&'static str> {
     })
 }
 
-// ---------------------------------------------------------------- Raycast Classic (v1/v2 .rayconfig)
+// ---------------------------------------------------------------- Raycast Classic Payload Extraction
 
-#[derive(Deserialize)]
-struct ClassicEnvelope {
-    #[serde(default, rename = "schemaVersion")]
-    schema_version: Option<u32>,
-    #[serde(default)]
-    encryption: Option<ClassicEncryption>,
-    #[serde(default)]
-    data: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct ClassicEncryption {
-    salt: String,
-    iv: String,
-    #[serde(rename = "authTag")]
-    auth_tag: String,
+#[derive(Deserialize, Default)]
+struct ClassicExportPayload {
+    #[serde(default, rename = "builtin_package_raycastPreferences")]
+    raycast_preferences: Option<serde_json::Value>,
+    #[serde(default, rename = "builtin_package_rootSearch")]
+    root_search_pkg: Option<serde_json::Value>,
+    #[serde(default, rename = "builtin_package_quicklinks")]
+    quicklinks_pkg: Option<serde_json::Value>,
+    #[serde(default, rename = "builtin_package_windowManagement")]
+    window_mgmt_pkg: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize, Default)]
-struct ClassicPayload {
+struct ClassicPreferencesPkg {
     #[serde(default, rename = "preferencesGeneral")]
-    preferences_general: Option<ClassicPrefsGeneral>,
+    preferences_general: Option<serde_json::Value>,
     #[serde(default, rename = "preferencesAdvanced")]
-    preferences_advanced: Option<ClassicPrefsAdvanced>,
-    #[serde(default, rename = "rootSearch")]
-    root_search: Vec<ClassicRootSearchItem>,
-    #[serde(default)]
-    quicklinks: Vec<ClassicQuicklink>,
+    preferences_advanced: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize, Default)]
@@ -708,7 +842,7 @@ struct ClassicPrefsGeneral {
 #[derive(Deserialize, Default)]
 struct ClassicPrefsAdvanced {
     #[serde(default, rename = "raycast_hyperKey_state")]
-    hyper_key_state: Option<ClassicHyperKeyState>,
+    hyper_key_state: Option<serde_json::Value>,
     #[serde(default, rename = "mainWindowCaptureKeyCombination")]
     main_window_capture_key: Option<String>,
 }
@@ -717,10 +851,16 @@ struct ClassicPrefsAdvanced {
 struct ClassicHyperKeyState {
     #[serde(default, deserialize_with = "de_bool_or_int")]
     enabled: bool,
-    #[serde(rename = "keyCode")]
-    key_code: i64,
+    #[serde(default, rename = "keyCode")]
+    key_code: Option<i64>,
     #[serde(default = "default_true", rename = "includeShiftKey", deserialize_with = "de_bool_or_int")]
     include_shift_key: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct ClassicRootSearchPkg {
+    #[serde(default, rename = "rootSearch")]
+    root_search: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -732,6 +872,12 @@ struct ClassicRootSearchItem {
     hotkey: Option<String>,
     #[serde(default)]
     path: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ClassicQuicklinksPkg {
+    #[serde(default)]
+    quicklinks: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -760,110 +906,108 @@ fn de_bool_or_int<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Err
     d.deserialize_any(Visitor)
 }
 
-fn parse_classic_gzip(bytes: &[u8], password: &str) -> Result<RaycastSnapshot, ImportError> {
-    let envelope_bytes = gunzip_bounded(bytes, MAX_UNCOMPRESSED_BYTES)?;
-    parse_classic_envelope_or_body(&envelope_bytes, password)
-}
+fn parse_classic_payload(json_bytes: &[u8]) -> Result<RaycastSnapshot, ImportError> {
+    let doc: ClassicExportPayload = serde_json::from_slice(json_bytes).map_err(|_| ImportError::CorruptFile)?;
+    // Require at least one recognized Classic package so unrelated JSON files are rejected.
+    if doc.raycast_preferences.is_none()
+        && doc.root_search_pkg.is_none()
+        && doc.quicklinks_pkg.is_none()
+        && doc.window_mgmt_pkg.is_none()
+    {
+        return Err(ImportError::UnsupportedFormat);
+    }
 
-fn parse_classic_envelope_or_body(bytes: &[u8], password: &str) -> Result<RaycastSnapshot, ImportError> {
-    let env: ClassicEnvelope = serde_json::from_slice(bytes)
-        .map_err(|e| ImportError::CorruptFile(format!("invalid Classic .rayconfig JSON: {e}")))?;
-
-    let body_bytes: Zeroizing<Vec<u8>> = if let Some(hex_data) = env.data {
-        let mut raw = Zeroizing::new(
-            decode_hex(&hex_data).ok_or_else(|| ImportError::CorruptFile("invalid Classic data hex".into()))?,
-        );
-        if let Some(enc) = env.encryption {
-            if password.is_empty() {
-                return Err(ImportError::PasswordRequired);
-            }
-            let salt = decode_hex(&enc.salt).ok_or_else(|| ImportError::CorruptFile("invalid salt hex".into()))?;
-            let iv = decode_hex(&enc.iv).ok_or_else(|| ImportError::CorruptFile("invalid iv hex".into()))?;
-            let tag = decode_hex(&enc.auth_tag).ok_or_else(|| ImportError::CorruptFile("invalid authTag hex".into()))?;
-            decrypt_aes256_gcm_scrypt(password, &salt, &iv, &tag, &mut raw)?;
-        }
-        let needs_gunzip = env.schema_version.is_some_and(|v| v >= 2) || raw.starts_with(&[0x1f, 0x8b]);
-        if needs_gunzip {
-            gunzip_bounded(&raw, MAX_UNCOMPRESSED_BYTES)?
-        } else {
-            raw
-        }
-    } else {
-        Zeroizing::new(bytes.to_vec())
-    };
-
-    let payload: ClassicPayload = serde_json::from_slice(&body_bytes)
-        .map_err(|e| ImportError::CorruptFile(format!("invalid Classic payload JSON: {e}")))?;
-    Ok(extract_classic_shortcuts(payload))
-}
-
-fn extract_classic_shortcuts(payload: ClassicPayload) -> RaycastSnapshot {
     let detail_tag = export_detail_prefix(None);
     let mut shortcuts = Vec::new();
 
-    if let Some(hotkey) = payload.preferences_general.and_then(|g| g.raycast_global_hotkey)
-        && let Some(trigger) = super::raycast::parse_classic_hotkey(&hotkey)
+    if let Some(prefs_val) = doc.raycast_preferences
+        && let Ok(prefs) = serde_json::from_value::<ClassicPreferencesPkg>(prefs_val)
     {
-        shortcuts.push(imported_row(
-            "Open Raycast",
-            trigger,
-            ModifierConstraints::default(),
-            format!("{detail_tag} · raycastGlobalHotkey"),
-        ));
-    }
-    if let Some(adv) = payload.preferences_advanced {
-        if let Some(hyper) = adv.hyper_key_state
-            && hyper.enabled
-            && let Some((trigger, constraints)) = hyper_key_from_hid(hyper.key_code)
-        {
-            let combo = if hyper.include_shift_key { "⌃⌥⌘⇧" } else { "⌃⌥⌘" };
-            shortcuts.push(imported_row(
-                "Hyper Key",
-                trigger,
-                constraints,
-                format!("{detail_tag} · raycast_hyperKey_state ({combo})"),
-            ));
-        }
-        if let Some(cap) = adv.main_window_capture_key
-            && let Some(trigger) = super::raycast::parse_classic_hotkey(&cap)
+        if let Some(gen_val) = prefs.preferences_general
+            && let Ok(general) = serde_json::from_value::<ClassicPrefsGeneral>(gen_val)
+            && let Some(hotkey) = general.raycast_global_hotkey
+            && let Some(trigger) = super::raycast::parse_classic_hotkey(&hotkey)
         {
             shortcuts.push(imported_row(
-                "Capture Raycast Window",
+                "Open Raycast",
                 trigger,
                 ModifierConstraints::default(),
-                format!("{detail_tag} · mainWindowCaptureKeyCombination"),
+                format!("{detail_tag} · raycastGlobalHotkey"),
             ));
+        }
+        if let Some(adv_val) = prefs.preferences_advanced
+            && let Ok(adv) = serde_json::from_value::<ClassicPrefsAdvanced>(adv_val)
+        {
+            if let Some(hyper_val) = adv.hyper_key_state
+                && let Ok(hyper) = serde_json::from_value::<ClassicHyperKeyState>(hyper_val)
+                && hyper.enabled
+                && let Some(code) = hyper.key_code
+                && let Some((trigger, constraints)) = hyper_key_from_hid(code)
+            {
+                let combo = if hyper.include_shift_key { "⌃⌥⌘⇧" } else { "⌃⌥⌘" };
+                shortcuts.push(imported_row(
+                    "Hyper Key",
+                    trigger,
+                    constraints,
+                    format!("{detail_tag} · raycast_hyperKey_state ({combo})"),
+                ));
+            }
+            if let Some(cap) = adv.main_window_capture_key
+                && let Some(trigger) = super::raycast::parse_classic_hotkey(&cap)
+            {
+                shortcuts.push(imported_row(
+                    "Capture Raycast Window",
+                    trigger,
+                    ModifierConstraints::default(),
+                    format!("{detail_tag} · command"),
+                ));
+            }
         }
     }
 
     let mut quicklinks: HashMap<String, String> = HashMap::new();
-    for ql in payload.quicklinks {
-        if let (Some(id), Some(name)) = (ql.id, ql.name)
-            && !name.trim().is_empty()
-        {
-            quicklinks.insert(id, name);
+    if let Some(ql_val) = doc.quicklinks_pkg {
+        let items = if let Ok(pkg) = serde_json::from_value::<ClassicQuicklinksPkg>(ql_val.clone()) {
+            pkg.quicklinks
+        } else if let Ok(arr) = serde_json::from_value::<Vec<serde_json::Value>>(ql_val) {
+            arr
+        } else {
+            Vec::new()
+        };
+        for raw in items {
+            if let Ok(ql) = serde_json::from_value::<ClassicQuicklink>(raw)
+                && let (Some(id), Some(name)) = (ql.id, ql.name)
+                && !name.trim().is_empty()
+            {
+                quicklinks.insert(id, name);
+            }
         }
     }
 
-    for item in payload.root_search {
-        let Some(hk) = item.hotkey.as_deref() else { continue };
-        let Some(trigger) = super::raycast::parse_classic_hotkey(hk) else { continue };
-        let action = resolve_classic_item_title(&item, &quicklinks);
-        shortcuts.push(imported_row(
-            &action,
-            trigger,
-            ModifierConstraints::default(),
-            format!("{detail_tag} · {}", item.key),
-        ));
+    if let Some(rs_val) = doc.root_search_pkg
+        && let Ok(rs_pkg) = serde_json::from_value::<ClassicRootSearchPkg>(rs_val)
+    {
+        for raw in rs_pkg.root_search {
+            let Ok(item) = serde_json::from_value::<ClassicRootSearchItem>(raw) else { continue };
+            let Some(hk) = item.hotkey.as_deref() else { continue };
+            let Some(trigger) = super::raycast::parse_classic_hotkey(hk) else { continue };
+            let action = resolve_classic_item_title(&item, &quicklinks);
+            shortcuts.push(imported_row(
+                &action,
+                trigger,
+                ModifierConstraints::default(),
+                format!("{detail_tag} · command"),
+            ));
+        }
     }
 
-    RaycastSnapshot {
+    Ok(RaycastSnapshot {
         schema_version: SNAPSHOT_SCHEMA_VERSION,
         exported_at: None,
         imported_at_unix: crate::sources::now_secs(),
         shortcuts,
         skipped_multi_step: 0,
-    }
+    })
 }
 
 // ---------------------------------------------------------------- Shared helpers
@@ -897,10 +1041,10 @@ fn parse_hyper_key_name(name: &str) -> Option<(Trigger, ModifierConstraints)> {
     hyper_key_from_hid(hid)
 }
 
-fn export_detail_prefix(exported_at: Option<&str>) -> String {
-    match exported_at.and_then(|s| s.get(..10)) {
-        Some(date) if date.len() == 10 => format!("{EXPORT_DETAIL_PREFIX} ({date})"),
-        _ => EXPORT_DETAIL_PREFIX.to_string(),
+fn export_detail_prefix(exported_date: Option<&str>) -> String {
+    match exported_date.and_then(valid_iso_date) {
+        Some(date) => format!("{EXPORT_DETAIL_PREFIX} ({date})"),
+        None => EXPORT_DETAIL_PREFIX.to_string(),
     }
 }
 
@@ -922,14 +1066,12 @@ fn decrypt_aes256_gcm_scrypt(
     buf: &mut [u8],
 ) -> Result<(), ImportError> {
     if tag.len() != GCM_TAG_LEN {
-        return Err(ImportError::CorruptFile("invalid authentication tag length".into()));
+        return Err(ImportError::CorruptFile);
     }
     // Node.js crypto.scrypt default parameters: N=16384 (log_n=14), r=8, p=1, keylen=32.
-    let params = scrypt::Params::new(14, 8, 1, 32)
-        .map_err(|_| ImportError::CorruptFile("invalid scrypt parameters".into()))?;
+    let params = scrypt::Params::new(14, 8, 1, 32).map_err(|_| ImportError::CorruptFile)?;
     let mut key = Zeroizing::new([0u8; 32]);
-    scrypt::scrypt(password.as_bytes(), salt, &params, &mut *key)
-        .map_err(|_| ImportError::CorruptFile("scrypt key derivation failed".into()))?;
+    scrypt::scrypt(password.as_bytes(), salt, &params, &mut *key).map_err(|_| ImportError::CorruptFile)?;
 
     let tag_arr = GenericArray::from_slice(tag);
     let result = match iv.len() {
@@ -941,7 +1083,7 @@ fn decrypt_aes256_gcm_scrypt(
             let cipher = AesGcm::<Aes256, U16>::new(GenericArray::from_slice(&*key));
             cipher.decrypt_in_place_detached(GenericArray::from_slice(iv), b"", buf, tag_arr)
         }
-        _ => return Err(ImportError::CorruptFile("unsupported AES-GCM IV length".into())),
+        _ => return Err(ImportError::CorruptFile),
     };
     result.map_err(|_| ImportError::WrongPassword)
 }
@@ -952,7 +1094,7 @@ fn gunzip_bounded(input: &[u8], max_bytes: usize) -> Result<Zeroizing<Vec<u8>>, 
     let mut out = Zeroizing::new(Vec::new());
     limited
         .read_to_end(&mut out)
-        .map_err(|e| ImportError::CorruptFile(format!("gzip decompression failed: {e}")))?;
+        .map_err(|_| ImportError::CorruptFile)?;
     if out.len() > max_bytes {
         return Err(ImportError::FileTooLarge);
     }
@@ -1000,7 +1142,6 @@ fn resolve_v2_command_title(
         let cmd = prettify_slug(cmd_name);
         return format!("{ext} › {cmd}");
     }
-    // Dynamic instance IDs (Quicklinks, Window Layouts, Applications): `<base>::<instance>` or `<base>:<instance>`
     for sep in ["::-::", "::", ":"] {
         if let Some((prefix, instance)) = id.rsplit_once(sep) {
             if let Some(ql) = quicklink_names.get(instance) {
@@ -1055,7 +1196,6 @@ fn resolve_classic_item_title(item: &ClassicRootSearchItem, quicklinks: &HashMap
         }
         return format!("Quicklink › {}", prettify_slug(ql_id));
     }
-    // Classic store extension format: `extension_<author>_<ext>__<command>` or `<ext>_<cmd>_<uuid>`
     if let Some(rest) = item.key.strip_prefix("extension_")
         && let Some((head, cmd)) = rest.split_once("__")
     {
@@ -1141,4 +1281,3 @@ fn capitalize(s: &str) -> String {
         None => String::new(),
     }
 }
-

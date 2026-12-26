@@ -250,20 +250,41 @@ fn update_settings(ui: &mut egui::Ui, s: &settings::Settings, updates: &Checker)
     }).inner
 }
 
+const RAYCAST_PASSWORD_ID: &str = "raycast_export_password";
+
 /// Ephemeral UI state for importing a user-exported Raycast `.rayconfig` file in Settings.
-/// The password lives strictly in memory and is zeroized on import and when Settings closes.
+/// The password lives strictly in memory and is zeroized—along with egui's TextEdit undo history—
+/// on submit and whenever Settings closes.
 #[derive(Default)]
 pub struct RaycastImportUi {
     pub path: String,
     pub password: String,
     pub status: Option<(bool, String)>,
+    cached_snapshot: Option<Option<RaycastSnapshot>>,
     pending: Option<mpsc::Receiver<Result<RaycastSnapshot, ImportError>>>,
 }
 
 impl RaycastImportUi {
-    pub fn clear_secret(&mut self) {
+    fn password_widget_id() -> egui::Id {
+        egui::Id::NULL.with(RAYCAST_PASSWORD_ID)
+    }
+
+    fn clear_password_undo(ctx: &egui::Context) {
+        let id = Self::password_widget_id();
+        if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
+            state.clear_undoer();
+            state.store(ctx, id);
+        }
+    }
+
+    pub fn invalidate_cache(&mut self) {
+        self.cached_snapshot = None;
+    }
+
+    pub fn clear_secret(&mut self, ctx: &egui::Context) {
         self.password.zeroize();
         self.password.clear();
+        Self::clear_password_undo(ctx);
     }
 
     pub fn is_busy(&self) -> bool {
@@ -277,17 +298,18 @@ impl RaycastImportUi {
             Ok(Ok(snap)) => {
                 self.pending = None;
                 let count = snap.shortcuts.len();
+                let skipped = snap.skipped_multi_step;
+                self.cached_snapshot = Some(Some(snap));
                 let msg = if is_zh() {
-                    if snap.skipped_multi_step > 0 {
-                        format!("已导入 {count} 个 Raycast 快捷键（已跳过 {} 个多步快捷键）。", snap.skipped_multi_step)
+                    if skipped > 0 {
+                        format!("已导入 {count} 个 Raycast 快捷键（已跳过 {skipped} 个多步快捷键）。")
                     } else {
                         format!("已导入 {count} 个 Raycast 快捷键。")
                     }
-                } else if snap.skipped_multi_step > 0 {
+                } else if skipped > 0 {
                     format!(
-                        "Imported {count} Raycast shortcut{} ({} multi-step skipped).",
+                        "Imported {count} Raycast shortcut{} ({skipped} multi-step skipped).",
                         if count == 1 { "" } else { "s" },
-                        snap.skipped_multi_step
                     )
                 } else {
                     format!("Imported {count} Raycast shortcut{}.", if count == 1 { "" } else { "s" })
@@ -298,7 +320,7 @@ impl RaycastImportUi {
             }
             Ok(Err(err)) => {
                 self.pending = None;
-                self.status = Some((false, err.message()));
+                self.status = Some((false, err.message().to_string()));
                 ctx.request_repaint();
                 false
             }
@@ -321,7 +343,7 @@ impl RaycastImportUi {
         }
         let source = PathBuf::from(trimmed);
         let mut password = Zeroizing::new(std::mem::take(&mut self.password));
-        self.password.zeroize();
+        self.clear_secret(&ctx);
         self.status = None;
 
         let (tx, rx) = mpsc::channel();
@@ -338,7 +360,8 @@ impl RaycastImportUi {
 
 impl Drop for RaycastImportUi {
     fn drop(&mut self) {
-        self.clear_secret();
+        self.password.zeroize();
+        self.password.clear();
     }
 }
 
@@ -357,7 +380,11 @@ fn raycast_import_card(ui: &mut egui::Ui, state: &mut RaycastImportUi, data_dir:
             .color(t.text2),
         );
 
-        if let Some(snap) = raycast_import::load_snapshot(data_dir) {
+        let snap_ref = state
+            .cached_snapshot
+            .get_or_insert_with(|| raycast_import::load_snapshot(data_dir))
+            .clone();
+        if let Some(snap) = snap_ref {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 let count = snap.shortcuts.len();
@@ -384,6 +411,7 @@ fn raycast_import_card(ui: &mut egui::Ui, state: &mut RaycastImportUi, data_dir:
                     .clicked()
                 {
                     if raycast_import::clear_snapshot(data_dir).is_ok() {
+                        state.cached_snapshot = Some(None);
                         state.status = Some((
                             true,
                             pick("Cleared imported Raycast shortcuts.", "已清除导入的 Raycast 快捷键。").into(),
@@ -400,7 +428,7 @@ fn raycast_import_card(ui: &mut egui::Ui, state: &mut RaycastImportUi, data_dir:
         }
 
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        let path_resp = ui.horizontal(|ui| {
             if ui
                 .add_enabled(!state.is_busy(), egui::Button::new(pick("Choose .rayconfig…", "选择 .rayconfig…")))
                 .clicked()
@@ -409,16 +437,17 @@ fn raycast_import_card(ui: &mut egui::Ui, state: &mut RaycastImportUi, data_dir:
                 state.path = chosen.display().to_string();
                 state.status = None;
             }
-            let path_resp = ui.add_enabled(
+            let resp = ui.add_enabled(
                 !state.is_busy(),
                 egui::TextEdit::singleline(&mut state.path)
                     .desired_width(ui.available_width())
                     .hint_text(pick("Path to .rayconfig file", ".rayconfig 文件路径")),
             );
-            ui.ctx().accesskit_node_builder(path_resp.id, |node| {
+            ui.ctx().accesskit_node_builder(resp.id, |node| {
                 node.set_label(pick("Raycast export file path", "Raycast 导出文件路径"));
             });
-        });
+            resp
+        }).inner;
 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -427,6 +456,7 @@ fn raycast_import_card(ui: &mut egui::Ui, state: &mut RaycastImportUi, data_dir:
             let pw_resp = ui.add_enabled(
                 !state.is_busy(),
                 egui::TextEdit::singleline(&mut state.password)
+                    .id(RaycastImportUi::password_widget_id())
                     .password(true)
                     .desired_width(pw_width)
                     .hint_text(pick("Export password (used once, never saved)", "导出密码（仅使用一次，绝不保存）")),
@@ -435,7 +465,9 @@ fn raycast_import_card(ui: &mut egui::Ui, state: &mut RaycastImportUi, data_dir:
                 node.set_label(pick("Raycast export password", "Raycast 导出密码"));
             });
             let can_import = !state.is_busy() && !state.path.trim().is_empty();
-            let enter_submit = can_import && pw_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let enter_submit = can_import
+                && (pw_resp.lost_focus() || path_resp.lost_focus())
+                && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if ui.add_enabled(can_import, egui::Button::new(pick("Import", "导入")).min_size(egui::vec2(submit_width, 0.0))).clicked()
                 || enter_submit
             {
@@ -730,7 +762,26 @@ mod tests {
         let expected = Some("Cleared imported Raycast shortcuts.");
         assert!(after.iter().any(|(_, n)| (n.value() == expected || n.label() == expected) && n.live() == Some(Live::Polite)));
 
-        ui_state.clear_secret();
+        ui_state.clear_secret(&ctx);
         assert!(ui_state.password.is_empty());
+
+        // Regression test: typing a password, clearing secret, and pressing Cmd+Z must NOT restore it.
+        let mut pw_state = RaycastImportUi::default();
+        let _ = run(&mut pw_state, vec![]);
+        ctx.memory_mut(|m| m.request_focus(RaycastImportUi::password_widget_id()));
+        let _ = run(&mut pw_state, vec![egui::Event::Text("hunter2-secret".into())]);
+        assert_eq!(pw_state.password, "hunter2-secret");
+        pw_state.clear_secret(&ctx);
+        assert!(pw_state.password.is_empty());
+        ctx.memory_mut(|m| m.request_focus(RaycastImportUi::password_widget_id()));
+        let undo = egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        let _ = run(&mut pw_state, vec![undo]);
+        assert!(pw_state.password.is_empty(), "Cmd+Z must not restore cleared password");
     }
 }

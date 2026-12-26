@@ -249,6 +249,7 @@ pub struct AtlasApp {
     not_running: HashSet<String>,
     export_msg: Option<String>,
     raycast_import: crate::welcome::RaycastImportUi,
+    rescan_pending: bool,
     // Menus learned in the background when an app starts.
     learn_rx: Option<mpsc::Receiver<crate::learn::LearnMsg>>,
     /// What was learned last, and when, for a short note in the header.
@@ -344,6 +345,7 @@ impl AtlasApp {
             not_running: HashSet::new(),
             export_msg: None,
             raycast_import: Default::default(),
+            rescan_pending: false,
             learn_rx: None,
             learned: None,
             last_layout_check: std::time::Instant::now(),
@@ -2800,6 +2802,7 @@ fn update_notice(ui: &mut egui::Ui, release: &crate::updates::Manifest, updates:
 
 impl AtlasApp {
     fn open_settings(&mut self, ctx: &egui::Context) {
+        self.raycast_import.invalidate_cache();
         self.settings_open = true;
         ctx.send_viewport_cmd_to(settings_viewport(), egui::ViewportCommand::Focus);
         ctx.request_repaint();
@@ -2830,7 +2833,13 @@ impl AtlasApp {
         match change {
             crate::welcome::Change::CheckForUpdates => self.updates.check(crate::updates::Check::Manual, ctx, settings_viewport()),
             crate::welcome::Change::InstallUpdate => self.updates.start_install(ctx, settings_viewport()),
-            crate::welcome::Change::ScanAgain if !self.scanning => self.start_scan(ctx),
+            crate::welcome::Change::ScanAgain => {
+                if self.scanning {
+                    self.rescan_pending = true;
+                } else {
+                    self.start_scan(ctx);
+                }
+            }
             crate::welcome::Change::ShowWelcome => {
                 self.welcome_count = crate::settings::get().count_keys;
                 self.show_welcome = true;
@@ -2840,7 +2849,7 @@ impl AtlasApp {
             _ => {}
         }
         if close {
-            self.raycast_import.clear_secret();
+            self.raycast_import.clear_secret(ctx);
             self.settings_open = false;
         }
     }
@@ -2908,7 +2917,11 @@ impl eframe::App for AtlasApp {
         self.poll_learn();
         self.poll_hotkey(ctx);
         self.updates.receive();
-        if self.raycast_import.poll(ctx) && !self.scanning {
+        if self.raycast_import.poll(ctx) {
+            self.rescan_pending = true;
+        }
+        if self.rescan_pending && !self.scanning {
+            self.rescan_pending = false;
             self.start_scan(ctx);
         }
         if self.updates.take_relaunch() {
