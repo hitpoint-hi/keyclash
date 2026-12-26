@@ -8,6 +8,47 @@ const PREF: &str = "raycastGlobalHotkey";
 const HYPER_PREF: &str = "raycast_hyperKey_state";
 const V1_PLIST: &str = "com.raycast.macos.v1.plist";
 
+#[derive(Default)]
+struct PlistFindings {
+    unreadable: bool,
+    saw_global_key: bool,
+    saw_hyper_key: bool,
+    global: Option<Shortcut>,
+    hyper: Option<Shortcut>,
+}
+
+fn read_plist_findings(plist_path: &Path) -> PlistFindings {
+    let mut out = PlistFindings::default();
+    if !plist_path.exists() {
+        return out;
+    }
+    let prefs = Value::from_file(plist_path);
+    let Some(dict) = prefs.as_ref().ok().and_then(Value::as_dictionary) else {
+        out.unreadable = true;
+        return out;
+    };
+    if let Some(binding) = dict.get(PREF) {
+        out.saw_global_key = true;
+        if let Some(trigger) = binding.as_string().and_then(parse_classic_hotkey) {
+            out.global = Some(
+                row(APP, RAYCAST, "Open Raycast", trigger, plist_path)
+                    .detail(format!("{} · {PREF}", plist_path.display())),
+            );
+        }
+    }
+    if let Some(hyper_val) = dict.get(HYPER_PREF) {
+        out.saw_hyper_key = true;
+        if let Some((trigger, constraints, include_shift)) = parse_hyper_key_plist(hyper_val) {
+            let combo = if include_shift { "⌃⌥⌘⇧" } else { "⌃⌥⌘" };
+            let mut item = row(APP, RAYCAST, "Hyper Key", trigger, plist_path)
+                .detail(format!("{} · {HYPER_PREF} ({combo})", plist_path.display()));
+            item.modifiers = constraints;
+            out.hyper = Some(item);
+        }
+    }
+    out
+}
+
 pub(super) fn read(
     preferences: &Path,
     support: &Path,
@@ -26,50 +67,28 @@ pub(super) fn read(
     // secrets; command and extension hotkeys come from an optional user-imported `.rayconfig`.
     let unavailable = "Command and extension hotkeys are unavailable from readable local files";
 
+    // Precedence:
+    // 1. Live `com.raycast.macos.plist` (an explicit key—even empty or disabled—is authoritative
+    //    and blocks fallback to the frozen pre-migration `com.raycast.macos.v1.plist`).
+    // 2. Imported `.rayconfig` snapshot (fresher than a frozen pre-migration v1 plist).
+    // 3. Migrated legacy `com.raycast.macos.v1.plist` (used only when neither primary nor import
+    //    authoritatively supplied that entry).
+    let primary = read_plist_findings(&primary_path);
+    let v1 = read_plist_findings(&v1_path);
+
     let mut rows = Vec::new();
-    let mut saw_global_key = false;
-    let mut parsed_global = false;
-    let mut parsed_hyper = false;
-    let mut primary_unreadable = false;
+    let mut have_global = false;
+    let mut have_hyper = false;
 
-    // Prefer the primary plist; fall back to com.raycast.macos.v1.plist (preserved after v2 migration).
-    let candidates = [&primary_path, &v1_path];
-    for (idx, plist_path) in candidates.iter().enumerate() {
-        if !plist_path.exists() {
-            continue;
-        }
-        let prefs = Value::from_file(plist_path);
-        let Some(dict) = prefs.as_ref().ok().and_then(Value::as_dictionary) else {
-            if idx == 0 {
-                primary_unreadable = true;
-            }
-            continue;
-        };
-
-        if !parsed_global && let Some(binding) = dict.get(PREF) {
-            saw_global_key = true;
-            if let Some(trigger) = binding.as_string().and_then(parse_classic_hotkey) {
-                rows.push(
-                    row(APP, RAYCAST, "Open Raycast", trigger, plist_path)
-                        .detail(format!("{} · {PREF}", plist_path.display())),
-                );
-                parsed_global = true;
-            }
-        }
-
-        if !parsed_hyper && let Some(hyper_val) = dict.get(HYPER_PREF)
-            && let Some((trigger, constraints, include_shift)) = parse_hyper_key_plist(hyper_val)
-        {
-            let combo = if include_shift { "⌃⌥⌘⇧" } else { "⌃⌥⌘" };
-            let mut item = row(APP, RAYCAST, "Hyper Key", trigger, plist_path)
-                .detail(format!("{} · {HYPER_PREF} ({combo})", plist_path.display()));
-            item.modifiers = constraints;
-            rows.push(item);
-            parsed_hyper = true;
-        }
+    if let Some(g) = primary.global {
+        rows.push(g);
+        have_global = true;
     }
-
-    let plist_found_any = !rows.is_empty();
+    if let Some(h) = primary.hyper {
+        rows.push(h);
+        have_hyper = true;
+    }
+    let primary_found_any = !rows.is_empty();
 
     if let Some(snap) = snapshot {
         let date_suffix = snap
@@ -77,15 +96,30 @@ pub(super) fn read(
             .map(|d| format!(" ({d})"))
             .unwrap_or_default();
         for item in snap.shortcuts {
-            // Prefer live plaintext plist entries for Open Raycast / Hyper Key when both exist.
-            if (parsed_global && item.action == "Open Raycast")
-                || (parsed_hyper && item.action == "Hyper Key")
-            {
-                continue;
+            if item.action == "Open Raycast" {
+                if have_global {
+                    continue;
+                }
+                have_global = true;
+            } else if item.action == "Hyper Key" {
+                if have_hyper {
+                    continue;
+                }
+                have_hyper = true;
             }
             rows.push(item);
         }
-        let status = if plist_found_any {
+        // Only fall back to frozen v1 plist when neither primary plist nor the import provided it.
+        let mut used_v1 = false;
+        if !have_global && !primary.saw_global_key && let Some(g) = v1.global {
+            rows.push(g);
+            used_v1 = true;
+        }
+        if !have_hyper && !primary.saw_hyper_key && let Some(h) = v1.hyper {
+            rows.push(h);
+            used_v1 = true;
+        }
+        let status = if primary_found_any || used_v1 {
             format!("Read launcher preferences and imported Raycast export{date_suffix}.")
         } else {
             format!("Read imported Raycast export{date_suffix}. Live databases are encrypted.")
@@ -93,7 +127,15 @@ pub(super) fn read(
         return Some(result(APP, rows, status, true));
     }
 
-    Some(if plist_found_any {
+    // No snapshot: fall back to v1 plist only for keys absent from the primary plist.
+    if !primary.saw_global_key && let Some(g) = v1.global {
+        rows.push(g);
+    }
+    if !primary.saw_hyper_key && let Some(h) = v1.hyper {
+        rows.push(h);
+    }
+
+    Some(if !rows.is_empty() {
         result(
             APP,
             rows,
@@ -101,9 +143,10 @@ pub(super) fn read(
             true,
         )
     } else {
+        let saw_global_key = primary.saw_global_key || (!primary.saw_global_key && v1.saw_global_key);
         let status = if saw_global_key {
             "Stored launcher hotkey is empty or uses an unsupported format"
-        } else if primary_unreadable {
+        } else if primary.unreadable {
             "Could not read com.raycast.macos.plist"
         } else {
             "No plaintext launcher hotkey found"
