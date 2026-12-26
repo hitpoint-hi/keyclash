@@ -177,6 +177,13 @@ Blocked-shortcut cards name the blocking app beside the keys. Their explanation 
 Use "May be blocked by" when the blocker is estimated or not running. Wrap this explanation so it remains visible.
 Key combinations expose one complete spoken label rather than isolated painted symbols.
 
+### Inline remap resolver
+
+Remappable rows (`NSUserKeyEquivalents` for unsandboxed apps, AeroSpace, OmniWM, and `skhd`) expose a compact **Remap…** button with a target-specific accessible label; unsupported or sandboxed targets retain their manual fix links.
+On the Conflicts tab, the resolver renders inside the Conflicts scroll area and scrolls into view when opened or when an apply error appears. On the Keyboard map tab, opening the resolver takes over the full scrollable tab (while key capture is paused) so Apply, Cancel, and the diff preview stay unclipped at the 900 by 560 minimum size, returning to the map with its selection intact on close or apply.
+Replacement key input is parsed strictly, rejects bare or Shift-only typing keys and tap/hold words, and announces real-time clash verdicts via polite AccessKit live regions before showing a scrollable monospace diff preview and explicit reload guidance.
+Applying disables writes during an active scan, records a backup, and exposes a compact, hideable, locked **Undo last remap** bar that verifies the displayed change is still newest before reverting.
+
 ## Do's and Don'ts
 
 - Preserve the compact interface and established icon.

@@ -208,6 +208,9 @@ pub fn omniwm_binding(t: &Trigger) -> Result<String, String> {
     if mods & FN != 0 {
         return Err("OmniWM bindings have no fn modifier.".into());
     }
+    if !known_key(key) {
+        return Err("Keyclash cannot write this key name for OmniWM. Pick a standard key.".into());
+    }
     let name = match key {
         "Left" | "Right" | "Up" | "Down" => format!("{key} Arrow"),
         k => k.to_string(),
@@ -838,8 +841,24 @@ impl Storage {
     /// Puts the last change back. The flag is false when Keyclash restored nothing: an apply that
     /// did not finish (a pending record) and left no change of its own, which is only cleared.
     fn undo_last(&self) -> Result<(Applied, bool), String> {
+        self.undo_locked(None)
+    }
+
+    /// Undo the newest applied change only if it still matches `(plan_id, applied_at)` under the
+    /// storage lock, preventing the UI from accidentally reverting a newer external remap.
+    fn undo_expected(&self, plan_id: &str, applied_at: u64) -> Result<(Applied, bool), String> {
+        self.undo_locked(Some((plan_id, applied_at)))
+    }
+
+    fn undo_locked(&self, expected: Option<(&str, u64)>) -> Result<(Applied, bool), String> {
         let _lock = self.lock()?;
         let mut log: Vec<Applied> = self.load("applied.json")?;
+        if let Some((want_id, want_at)) = expected {
+            let matches = log.last().is_some_and(|last| last.plan.plan_id == want_id && last.applied_at == want_at);
+            if !matches {
+                return Err("Another remap changed the undo history. Keyclash refreshed the undo bar without undoing.".into());
+            }
+        }
         let last = log.pop().ok_or("Keyclash has no change to undo.")?;
         if last.pending && !written_after(&last.plan.change)? {
             // The write never landed, or the person edited the target since. Keyclash has nothing of its own to restore.
@@ -918,6 +937,25 @@ fn write_file(path: &Path, text: &str) -> Result<(), String> {
 pub fn apply(plan: &Plan) -> Result<Applied, String> { Storage::current().apply(plan) }
 
 pub fn undo_last() -> Result<(Applied, bool), String> { Storage::current().undo_last() }
+
+pub fn undo_expected(plan_id: &str, applied_at: u64) -> Result<(Applied, bool), String> {
+    Storage::current().undo_expected(plan_id, applied_at)
+}
+
+#[cfg(test)]
+pub(crate) fn applied_log_in(dir: &Path) -> Result<Vec<Applied>, String> {
+    Storage { dir: dir.to_path_buf() }.load("applied.json")
+}
+
+#[cfg(test)]
+pub(crate) fn apply_in(dir: &Path, plan: &Plan) -> Result<Applied, String> {
+    Storage { dir: dir.to_path_buf() }.apply(plan)
+}
+
+#[cfg(test)]
+pub(crate) fn undo_expected_in(dir: &Path, plan_id: &str, applied_at: u64) -> Result<(Applied, bool), String> {
+    Storage { dir: dir.to_path_buf() }.undo_expected(plan_id, applied_at)
+}
 
 #[cfg(test)]
 mod tests {
