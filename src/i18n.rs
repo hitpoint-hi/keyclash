@@ -404,7 +404,25 @@ pub fn source_note_status(status: &str) -> Cow<'_, str> {
         "No plaintext launcher hotkey found. Command and extension hotkeys are unavailable from readable local files." => {
             return Cow::Borrowed("未找到明文保存的启动器快捷键；命令与扩展快捷键无法从本地可读文件中读取。");
         }
+        "Read launcher preferences and imported Raycast export." => {
+            return Cow::Borrowed("已读取启动器偏好设置及导入的 Raycast 导出文件。");
+        }
+        "Read imported Raycast export. Live databases are encrypted." => {
+            return Cow::Borrowed("已读取导入的 Raycast 导出文件；Raycast 实时数据库已加密。");
+        }
         _ => {}
+    }
+    if let Some(date) = status
+        .strip_prefix("Read launcher preferences and imported Raycast export (")
+        .and_then(|s| s.strip_suffix(")."))
+    {
+        return Cow::Owned(format!("已读取启动器偏好设置及导入的 Raycast 导出文件（{date}）。"));
+    }
+    if let Some(date) = status
+        .strip_prefix("Read imported Raycast export (")
+        .and_then(|s| s.strip_suffix("). Live databases are encrypted."))
+    {
+        return Cow::Owned(format!("已读取导入的 Raycast 导出文件（{date}）；Raycast 实时数据库已加密。"));
     }
     if let Some(err) = status.strip_prefix("Could not read BetterTouchTool configuration directory (").and_then(|s| s.strip_suffix(')')) {
         return Cow::Owned(format!("无法读取 BetterTouchTool 配置目录（{err}）"));

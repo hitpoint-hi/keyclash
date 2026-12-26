@@ -3,6 +3,7 @@
 mod better_touch_tool;
 mod keyboard_maestro;
 mod raycast;
+pub mod raycast_import;
 
 use crate::keys::{clean_trigger, keycode_key};
 use crate::model::{AppInfo, Origin, Scope, Shortcut, SourceNote, Trigger};
@@ -14,7 +15,13 @@ pub const KM: &str = "com.stairways.keyboardmaestro.editor";
 pub const KM_ENGINE: &str = "com.stairways.keyboardmaestro.engine";
 pub const RAYCAST: &str = "com.raycast.macos";
 
+#[cfg(test)]
 pub fn read(home: &Path, apps: &[AppInfo]) -> Vec<(Vec<Shortcut>, SourceNote)> {
+    let data_dir = home.join("Library/Application Support/Keyclash");
+    read_with_data_dir(home, &data_dir, apps)
+}
+
+pub fn read_with_data_dir(home: &Path, data_dir: &Path, apps: &[AppInfo]) -> Vec<(Vec<Shortcut>, SourceNote)> {
     let library = home.join("Library");
     let support = library.join("Application Support");
     let preferences = library.join("Preferences");
@@ -26,7 +33,7 @@ pub fn read(home: &Path, apps: &[AppInfo]) -> Vec<(Vec<Shortcut>, SourceNote)> {
         sources.extend(better_touch_tool::read(&support.join("BetterTouchTool"), &preferences, bundle));
     }
     if crate::sources::has_app(apps, RAYCAST) {
-        sources.extend(raycast::read(&preferences.join(format!("{RAYCAST}.plist")), &support.join(RAYCAST)));
+        sources.extend(raycast::read(&preferences, &support.join(RAYCAST), data_dir));
     }
     sources
 }
