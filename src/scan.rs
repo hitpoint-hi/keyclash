@@ -14,6 +14,9 @@ pub struct ScanResult {
     pub menu_titles: HashMap<String, crate::ax::MenuTitles>,
     /// Bundle ids with a partial or unavailable live read.
     pub incomplete_live_bundles: HashSet<String>,
+    /// Bundle ids whose latest remembered/watcher read was incomplete (`complete: false`),
+    /// kept separate from `incomplete_live_bundles` so freshly observed rows are never marked `retained_menu`.
+    pub incomplete_remembered: HashSet<String>,
     /// Bundle ids with remembered menus, and when (seconds since 1970).
     pub remembered: Vec<(String, u64)>,
     /// Legacy remembered rows may come from partial scans. Only verified menus replace static rows.
@@ -225,9 +228,9 @@ pub fn remember_in(quick: &mut ScanResult, bundle: &str, list: &[Shortcut], now:
         quick.remembered.push((bundle.to_owned(), now));
     }
     if complete {
-        quick.incomplete_live_bundles.remove(bundle);
+        quick.incomplete_remembered.remove(bundle);
     } else {
-        quick.incomplete_live_bundles.insert(bundle.to_owned());
+        quick.incomplete_remembered.insert(bundle.to_owned());
     }
 }
 
@@ -380,10 +383,10 @@ pub fn merge(quick: &ScanResult, deep: Option<&ScanResult>) -> ScanResult {
         r.notes.extend(d.notes.iter().cloned());
         r.live_bundles = d.live_bundles.clone();
         r.menu_titles.extend(d.menu_titles.clone());
+        r.incomplete_live_bundles = d.incomplete_live_bundles.clone();
         for b in &d.live_bundles {
-            r.incomplete_live_bundles.remove(b);
+            r.incomplete_remembered.remove(b);
         }
-        r.incomplete_live_bundles.extend(d.incomplete_live_bundles.iter().cloned());
         r.ax_trusted = d.ax_trusted;
     }
     let live: HashSet<_> = r.live_bundles.iter().map(String::as_str).collect();
