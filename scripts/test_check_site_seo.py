@@ -32,6 +32,30 @@ class SiteSeoTests(unittest.TestCase):
             status = seo.main()
         self.assertEqual(status, 0, errors.getvalue())
 
+    def test_privacy_redirect_and_homepage_footer(self):
+        home = (seo.SITE / "index.html").read_text(encoding="utf-8")
+        footer = home.split('<footer class="wrap">', 1)[1].split("</footer>", 1)[0]
+        self.assertRegex(footer, r'<a href="#privacy">Privacy</a\s*>')
+        self.assertIn("privacy", seo.Page(home).anchors)
+
+        path = seo.SITE / "privacy/index.html"
+        source = path.read_text(encoding="utf-8")
+        self.assertIn('<a class="button" href="/#privacy">Go to Keyclash privacy details</a>', source)
+        page = seo.Page(source)
+        seo.check_noindex_page(path, page)
+        self.assertEqual(page.errors, [])
+
+    def test_privacy_requires_one_immediate_refresh_to_homepage_privacy(self):
+        for content in ("", "5; url=/#privacy", "0; url=/privacy/", "0; url=/#guides"):
+            with self.subTest(content=content):
+                page = seo.Page(
+                    '<head><meta name="robots" content="noindex">'
+                    '<link rel="canonical" href="https://keyclash.app/#privacy">'
+                    f'<meta http-equiv="refresh" content="{content}"></head>'
+                )
+                seo.check_noindex_page(seo.SITE / "privacy/index.html", page)
+                self.assertEqual(page.errors, ["expected one immediate meta refresh to /#privacy"])
+
     def test_social_images_require_absolute_https_on_the_site_origin(self):
         for tag in ("og:image", "twitter:image"):
             for url in (
