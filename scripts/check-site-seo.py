@@ -51,6 +51,7 @@ class Page(HTMLParser):
         self.title = []
         self.in_title = False
         self.meta = {}
+        self.refresh = []
         self.canonical = []
         self.anchors = set()
         self.references = []
@@ -70,6 +71,8 @@ class Page(HTMLParser):
             self.title.append("")
             self.in_title = True
         if tag == "meta" and self.in_head:
+            if attrs.get("http-equiv", "").lower() == "refresh":
+                self.refresh.append(attrs.get("content", "").strip())
             key = attrs.get("property") or attrs.get("name")
             if key in (*SOCIAL_TAGS, "description", "robots"):
                 if key in self.meta:
@@ -276,6 +279,19 @@ def check_page(path, page, titles):
         page.errors.append(f"missing JSON-LD types: {', '.join(sorted(required - types))}")
 
 
+def check_noindex_page(path, page):
+    directives = {part.strip().lower() for part in page.meta.get("robots", "").split(",")}
+    if "noindex" not in directives:
+        page.errors.append("must include a noindex robots meta tag")
+    if path == SITE / "privacy/index.html":
+        if page.refresh != ["0; url=/#privacy"]:
+            page.errors.append("expected one immediate meta refresh to /#privacy")
+        if page.canonical != [f"{ORIGIN}/#privacy"]:
+            page.errors.append(f"expected one canonical link to {ORIGIN}/#privacy")
+        if page.json_ld:
+            page.errors.append("privacy redirect must not contain inline scripts")
+
+
 def check_reference(value, kind, base, pages, stylesheets):
     if not value.strip():
         return "empty link or asset URL"
@@ -322,32 +338,25 @@ def main():
         *sorted((SITE / "guides").glob("*/index.html")),
     ]
     errors, sitemap_urls = check_crawl(paths)
-    pages = {path: Page(path.read_text(encoding="utf-8")) for path in paths}
+    noindex = [SITE / "privacy/index.html"]
+    not_found = SITE / "404.html"
+    if not_found.is_file():
+        noindex.append(not_found)
+    pages = {path: Page(path.read_text(encoding="utf-8")) for path in paths + noindex}
     titles = set()
     stylesheets = set()
     errors.extend(check_llms(SITE / "llms.txt", sitemap_urls, pages, stylesheets))
     for path, page in pages.items():
-        check_page(path, page, titles)
+        if path in noindex:
+            check_noindex_page(path, page)
+        else:
+            check_page(path, page, titles)
+        base = f"{ORIGIN}/404.html" if path == not_found else canonical_url(path)
         for line, value, kind in page.references:
-            error = check_reference(value, kind, canonical_url(path), pages, stylesheets)
+            error = check_reference(value, kind, base, pages, stylesheets)
             if error:
                 page.errors.append(f"{line}: {error}")
         errors.extend(f"{path.relative_to(SITE)}: {error}" for error in page.errors)
-
-    not_found = SITE / "404.html"
-    checked_pages = len(pages)
-    if not_found.is_file():
-        checked_pages += 1
-        page_404 = Page(not_found.read_text(encoding="utf-8"))
-        robots_directives = {part.strip().lower() for part in page_404.meta.get("robots", "").split(",") if part.strip()}
-        if "noindex" not in robots_directives:
-            page_404.errors.append("404.html must include a noindex robots meta tag")
-        pages_with_404 = {**pages, not_found: page_404}
-        for line, value, kind in page_404.references:
-            error = check_reference(value, kind, f"{ORIGIN}/404.html", pages_with_404, stylesheets)
-            if error:
-                page_404.errors.append(f"{line}: {error}")
-        errors.extend(f"404.html: {error}" for error in page_404.errors)
 
     checked_css = set()
     while stylesheets - checked_css:
@@ -364,7 +373,7 @@ def main():
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1
-    print(f"Checked robots.txt, sitemap.xml, llms.txt, {checked_pages} HTML pages, and {len(checked_css)} stylesheets.")
+    print(f"Checked robots.txt, sitemap.xml, llms.txt, {len(pages)} HTML pages, and {len(checked_css)} stylesheets.")
     return 0
 
 
