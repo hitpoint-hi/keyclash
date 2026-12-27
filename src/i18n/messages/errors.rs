@@ -553,7 +553,7 @@ messages! {
     reload_app(a, b) => [
         "Quit and open {0} again. macOS applies App Shortcuts when an app starts. The menu title must match exactly; if two menus have an item named \"{1}\", both get the new keys.",
         "请退出并重新打开 {0}。macOS 在应用启动时应用快捷键。菜单标题必须完全一致，若两个菜单都有“{1}”，二者都会使用新按键。",
-        "請退出並重新開啟 {0}。macOS 在 App 啟動時 App 快速鍵。選單標題必須完全一致，若兩個選單都有「{1}」，二者都會使用新按鍵。",
+        "請退出並重新開啟 {0}。macOS 在 App 啟動時套用快速鍵。選單標題必須完全一致，若兩個選單都有「{1}」，二者都會使用新按鍵。",
         "{0}を開き直してください。macOSは起動時にショートカットを適用します。メニュー名は完全一致が必要で、「{1}」が2つあれば両方に適用されます。",
         "{0} 앱을 종료하고 다시 여세요. macOS는 앱 시작 시 단축키를 적용합니다. 메뉴 제목이 정확히 일치해야 하며 ‘{1}’ 항목이 두 개면 둘 다 적용됩니다.",
         "Cierra y abre {0}. macOS aplica los atajos al iniciar. El título debe coincidir exactamente. Si dos menús contienen «{1}», se cambiarán ambos.",
@@ -703,7 +703,7 @@ messages! {
     recovery_required => [
         "A previous write needs recovery. Call undo_last before applying another plan.",
         "上次写入需要恢复。应用其他方案前请调用 undo_last。",
-        "上次寫入需要恢復。App 其他方案前請呼叫 undo_last。",
+        "上次寫入需要恢復。套用其他方案前請呼叫 undo_last。",
         "前の書き込みの復旧が必要です。次の変更の前にundo_lastを実行してください。",
         "이전 쓰기를 복구해야 합니다. 다음 변경 전에 undo_last를 실행하세요.",
         "Recupera la escritura anterior con undo_last antes de aplicar otro cambio.",
@@ -733,7 +733,7 @@ messages! {
     changed_during_apply => [
         "The file changed during apply.",
         "应用更改时文件发生了变化。",
-        "App 更改時檔案發生了變化。",
+        "套用變更時檔案發生了變化。",
         "適用中にファイルが変更されました。",
         "적용 중 파일이 변경되었습니다.",
         "El archivo cambió durante la aplicación.",

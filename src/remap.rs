@@ -34,14 +34,16 @@ pub enum Writer {
     MenuKeys { domain: String, title: String },
 }
 
+const AEROSPACE_WRITER: &str = "AeroSpace config file";
 const OMNIWM_WRITER: &str = "OmniWM config file";
+const SKHD_WRITER: &str = "skhd config file";
 
 impl Writer {
     pub fn label(&self) -> &'static str {
         match self {
-            Writer::Aerospace { .. } => "AeroSpace config file",
+            Writer::Aerospace { .. } => AEROSPACE_WRITER,
             Writer::Omniwm { .. } => OMNIWM_WRITER,
-            Writer::Skhd { .. } => "skhd config file",
+            Writer::Skhd { .. } => SKHD_WRITER,
             Writer::MenuKeys { .. } => "macOS App Shortcuts (NSUserKeyEquivalents)",
         }
     }
@@ -507,12 +509,26 @@ pub struct Plan {
     pub new_typed: String,
     pub writer: String,
     pub change: Change,
-    /// What the person or agent does after the write so the tool sees it.
+    /// Canonical English for saved history and agents. Localize only in the UI.
     pub after_apply: String,
     pub created: u64,
 }
 
 impl Plan {
+    // Older UI builds could save localized hints. Rebuild those from structured fields
+    // before an agent reads a plan or undo returns it, leaving unknown writers intact.
+    fn restore_english_hint(&mut self) {
+        self.after_apply = match &self.change {
+            Change::MenuKeys { domain, title, .. } => reload_app(&self.app, domain, title),
+            Change::File { .. } => match self.writer.as_str() {
+                AEROSPACE_WRITER => RELOAD_AEROSPACE,
+                OMNIWM_WRITER => RELOAD_OMNI,
+                SKHD_WRITER => RELOAD_SKHD,
+                _ => return,
+            }.to_owned(),
+        };
+    }
+
     /// The changed lines, as "- old" and "+ new".
     pub fn diff(&self) -> String {
         match &self.change {
@@ -545,6 +561,15 @@ fn fnv(text: &str) -> u64 {
 /// A short stable id for a text.
 pub fn short_id(prefix: &str, text: &str) -> String {
     format!("{prefix}{:010x}", fnv(text) & 0xff_ffff_ffff)
+}
+
+pub(crate) const RELOAD_AEROSPACE: &str = "Run `aerospace reload-config` so AeroSpace uses the new keys.";
+pub(crate) const RELOAD_OMNI: &str = "OmniWM reads its settings file again when it changes. If the old keys still work, quit and open OmniWM.";
+pub(crate) const RELOAD_SKHD: &str = "Run `skhd --reload` (or restart skhd) so it uses the new keys.";
+
+fn reload_app(app: &str, domain: &str, title: &str) -> String {
+    let app = if domain == "NSGlobalDomain" { "each app" } else { app };
+    format!(r#"Quit and open {app} again. macOS applies App Shortcuts when an app starts. The menu title must match exactly; if two menus have an item named "{title}", both get the new keys."#)
 }
 
 /// Make a plan. Nothing is written.
@@ -585,7 +610,7 @@ pub fn propose(s: &Shortcut, shortcut_id: &str, new: &Trigger, menus: &MenuAcces
             }
             let after = edit_aerospace(&before, mode, key, &new_key)?;
             check_aerospace(&before, &after, mode, key, &new_key)?;
-            (Change::File { path: path.display().to_string(), before, after }, tr::reload_aerospace().to_string())
+            (Change::File { path: path.display().to_string(), before, after }, RELOAD_AEROSPACE.to_owned())
         }
         Writer::Omniwm { path, id } => {
             let before = read_text(path)?;
@@ -602,7 +627,7 @@ pub fn propose(s: &Shortcut, shortcut_id: &str, new: &Trigger, menus: &MenuAcces
             }
             let after = edit_omniwm(&before, id, old, &new_b)?;
             check_omniwm(&before, &after, id, &new_b)?;
-            (Change::File { path: path.display().to_string(), before, after }, tr::reload_omni().to_string())
+            (Change::File { path: path.display().to_string(), before, after }, RELOAD_OMNI.to_owned())
         }
         Writer::Skhd { path } => {
             let before = read_text(path)?;
@@ -611,16 +636,15 @@ pub fn propose(s: &Shortcut, shortcut_id: &str, new: &Trigger, menus: &MenuAcces
                 return Err(tr::skhd_roundtrip(&lhs));
             }
             let after = edit_skhd(&before, &s.trigger, s.modifiers, &s.action, &lhs)?;
-            (Change::File { path: path.display().to_string(), before, after }, tr::reload_skhd().to_string())
+            (Change::File { path: path.display().to_string(), before, after }, RELOAD_SKHD.to_owned())
         }
         Writer::MenuKeys { domain, title } => {
             let equiv = menu_equivalent(new)?;
             let before = read_menu_keys(domain)?;
             let after = changed_menu_keys(before.as_ref(), title, equiv)?;
-            let app = if domain == "NSGlobalDomain" { tr::each_app().to_string() } else { s.app.clone() };
             (
                 Change::MenuKeys { domain: domain.clone(), title: title.clone(), before, after },
-                tr::reload_app(&app, &title),
+                reload_app(&s.app, domain, title),
             )
         }
     };
@@ -766,9 +790,25 @@ impl Storage {
         write_file(&self.dir.join(name), &text)
     }
 
+    fn plans(&self) -> Result<Vec<Plan>, String> {
+        let mut plans = self.load::<Plan>("plans.json")?;
+        for plan in &mut plans {
+            plan.restore_english_hint();
+        }
+        Ok(plans)
+    }
+
+    fn history(&self) -> Result<Vec<Applied>, String> {
+        let mut log = self.load::<Applied>("applied.json")?;
+        for entry in &mut log {
+            entry.plan.restore_english_hint();
+        }
+        Ok(log)
+    }
+
     fn save_plan(&self, plan: &Plan) -> Result<(), String> {
         let _lock = self.lock()?;
-        let mut list: Vec<Plan> = self.load("plans.json")?;
+        let mut list = self.plans()?;
         list.retain(|p| p.plan_id != plan.plan_id);
         list.push(plan.clone());
         let n = list.len();
@@ -778,7 +818,7 @@ impl Storage {
 
     fn apply(&self, plan: &Plan) -> Result<Applied, String> {
         let _lock = self.lock()?;
-        let mut log: Vec<Applied> = self.load("applied.json")?;
+        let mut log = self.history()?;
         if log.last().is_some_and(|a| a.pending) {
             return Err(tr::recovery_required().into());
         }
@@ -853,7 +893,7 @@ impl Storage {
 
     fn undo_locked(&self, expected: Option<(&str, u64)>) -> Result<(Applied, bool), String> {
         let _lock = self.lock()?;
-        let mut log: Vec<Applied> = self.load("applied.json")?;
+        let mut log = self.history()?;
         if let Some((want_id, want_at)) = expected {
             let matches = log.last().is_some_and(|last| last.plan.plan_id == want_id && last.applied_at == want_at);
             if !matches {
@@ -908,10 +948,10 @@ fn written_after(change: &Change) -> Result<bool, String> {
 pub fn save_plan(plan: &Plan) -> Result<(), String> { Storage::current().save_plan(plan) }
 
 pub fn find_plan(plan_id: &str) -> Result<Option<Plan>, String> {
-    Ok(Storage::current().load::<Plan>("plans.json")?.into_iter().find(|p| p.plan_id == plan_id))
+    Ok(Storage::current().plans()?.into_iter().find(|p| p.plan_id == plan_id))
 }
 
-pub fn applied_log() -> Result<Vec<Applied>, String> { Storage::current().load("applied.json") }
+pub fn applied_log() -> Result<Vec<Applied>, String> { Storage::current().history() }
 
 fn unique_stamp() -> u128 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
@@ -945,12 +985,17 @@ pub fn undo_expected(plan_id: &str, applied_at: u64) -> Result<(Applied, bool), 
 
 #[cfg(test)]
 pub(crate) fn applied_log_in(dir: &Path) -> Result<Vec<Applied>, String> {
-    Storage { dir: dir.to_path_buf() }.load("applied.json")
+    Storage { dir: dir.to_path_buf() }.history()
 }
 
 #[cfg(test)]
 pub(crate) fn apply_in(dir: &Path, plan: &Plan) -> Result<Applied, String> {
     Storage { dir: dir.to_path_buf() }.apply(plan)
+}
+
+#[cfg(test)]
+fn undo_last_in(dir: &Path) -> Result<(Applied, bool), String> {
+    Storage { dir: dir.to_path_buf() }.undo_last()
 }
 
 #[cfg(test)]
@@ -1179,6 +1224,66 @@ mod tests {
             .bundle(Some(AEROSPACE)).detail(format!("{} · [mode.main.binding] alt-h", cfg.display()));
         let plan = propose(&s, "k1", &Trigger::combo(OPT | CMD, "J"), &MenuAccess::new(&[])).unwrap();
         (Storage { dir: dir.join("data") }, cfg, plan)
+    }
+
+    #[test]
+    fn japanese_ui_keeps_reload_hints_english_through_apply_and_undo() {
+        use crate::i18n::{Lang, after_apply_hint, with_test_lang};
+
+        let _ja = with_test_lang(Lang::Ja);
+        let (storage, cfg, plan) = fixture();
+        let english = "Run `aerospace reload-config` so AeroSpace uses the new keys.";
+        let japanese = "`aerospace reload-config`を実行して反映してください。";
+        assert_eq!(plan.after_apply, english);
+        let applied = apply_in(&storage.dir, &plan).unwrap();
+        // Inspect the actual file before the history loader can normalize its contents.
+        let log = storage.load::<Applied>("applied.json").unwrap();
+        let (undone, restored) = undo_last_in(&storage.dir).unwrap();
+        assert!(restored);
+        for p in [&plan, &applied.plan, &log[0].plan, &undone.plan] {
+            assert_eq!(p.after_apply, english);
+            assert_eq!(after_apply_hint(p), japanese);
+        }
+        std::fs::remove_dir_all(cfg.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn localized_hints_from_older_builds_do_not_reach_agents() {
+        let (storage, cfg, mut plan) = fixture();
+        plan.after_apply = "`aerospace reload-config`を実行して反映してください。".into();
+        storage.save_plan(&plan).unwrap();
+        let loaded = storage.plans().unwrap().pop().unwrap();
+        assert_eq!(loaded.after_apply, RELOAD_AEROSPACE);
+        let mut applied = storage.apply(&loaded).unwrap();
+        applied.plan.after_apply = plan.after_apply;
+        storage.store("applied.json", &[applied]).unwrap();
+        let (undone, restored) = storage.undo_last().unwrap();
+        assert!(restored);
+        assert_eq!(undone.plan.after_apply, RELOAD_AEROSPACE);
+        std::fs::remove_dir_all(cfg.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn menu_reload_hints_preserve_names_and_localize_global_scope() {
+        use crate::i18n::{Lang, after_apply_hint, with_test_lang};
+
+        let (_, cfg, mut plan) = fixture();
+        let title = r#"Save "A" again."#;
+        plan.app = "Example Editor".to_owned();
+        for (domain, english, japanese) in [
+            ("com.example.editor", "Example Editor", "Example Editor"),
+            ("NSGlobalDomain", "each app", "各アプリ"),
+        ] {
+            let _ja = with_test_lang(Lang::Ja);
+            plan.change = Change::MenuKeys {
+                domain: domain.into(), title: title.into(), before: None, after: BTreeMap::new(),
+            };
+            plan.after_apply = reload_app(&plan.app, domain, title);
+            assert_eq!(after_apply_hint(&plan), tr::reload_app(japanese, title));
+            let _en = with_test_lang(Lang::En);
+            assert_eq!(plan.after_apply, tr::reload_app(english, title));
+        }
+        std::fs::remove_dir_all(cfg.parent().unwrap()).unwrap();
     }
 
     #[test]

@@ -493,7 +493,7 @@ messages! {
     preview_remap => [
         "Preview and apply a safe remap with undo",
         "预览并应用可撤销的安全改绑",
-        "預覽並 App 可還原的安全重新指定",
+        "預覽並套用可還原的安全重新指定",
         "変更を確認して安全に適用します。取り消しも可能です",
         "변경 사항을 미리 보고 안전하게 적용합니다. 실행 취소할 수 있습니다",
         "Previsualiza y aplica el cambio con opción de deshacer",

@@ -23,7 +23,7 @@ messages! {
     permission_reset_failed => [
         "Could not clear the old entry. In the list, select Keyclash, press − to remove it, then press \"Ask macOS for permission\".",
         "无法清除旧条目。请在列表中选中 Keyclash，按 − 将其移除，然后点击“向 macOS 请求权限”。",
-        "無法清除舊條目。請在列表中選中 Keyclash，按 − 將其移除，然後按一下「向 macOS 請求權限」。",
+        "無法清除舊條目。請在列表中選取 Keyclash，按 − 將其移除，然後按一下「向 macOS 請求權限」。",
         "古い項目を削除できません。リストでKeyclashを選び、−で削除してから「macOSに許可を求める」をクリックしてください。",
         "이전 항목을 지울 수 없습니다. 목록에서 Keyclash를 선택하고 −로 삭제한 뒤 ‘macOS에 권한 요청’을 누르세요.",
         "No se pudo borrar la entrada anterior. Selecciona Keyclash, pulsa − y luego «Pedir permiso a macOS».",

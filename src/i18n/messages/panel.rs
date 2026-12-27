@@ -563,7 +563,7 @@ messages! {
     peek_keyboard_help => [
         "↑↓←→ move · ↩ run · ⌥↩ star · ⇥ highlight · ⌘± size · esc close",
         "↑↓←→ 移动 · ↩ 运行 · ⌥↩ 收藏 · ⇥ 高亮 · ⌘± 字号 · esc 关闭",
-        "↑↓←→ 移動 · ↩ 執行 · ⌥↩ 加星號 · ⇥ 醒目標示 · ⌘± 字號 · esc 關閉",
+        "↑↓←→ 移動 · ↩ 執行 · ⌥↩ 加星號 · ⇥ 醒目標示 · ⌘± 字級 · esc 關閉",
         "↑↓←→ 移動 · ↩ 実行 · ⌥↩ お気に入り · ⇥ 強調 · ⌘± サイズ · esc 閉じる",
         "↑↓←→ 이동 · ↩ 실행 · ⌥↩ 즐겨찾기 · ⇥ 강조 · ⌘± 크기 · esc 닫기",
         "↑↓←→ mover · ↩ ejecutar · ⌥↩ favorito · ⇥ resaltar · ⌘± tamaño · esc cerrar",

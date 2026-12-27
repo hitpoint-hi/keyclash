@@ -243,7 +243,7 @@ messages! {
     fix_macro(a) => [
         "In the Keyboard Maestro Editor, select the macro \"{0}\" and click its Hot Key Trigger field to record new keys.",
         "在 Keyboard Maestro 编辑器中选中宏“{0}”，点击其 Hot Key Trigger 输入框录入新按键。",
-        "在 Keyboard Maestro 編輯器中選中宏「{0}」，按一下其 Hot Key Trigger 輸入框錄入新按鍵。",
+        "在 Keyboard Maestro 編輯器中選取宏「{0}」，按一下其 Hot Key Trigger 輸入框錄製新按鍵。",
         "Keyboard Maestro Editorでマクロ「{0}」を選び、Hot Key Trigger欄をクリックして新しいキーを記録します。",
         "Keyboard Maestro Editor에서 ‘{0}’ 매크로를 선택하고 Hot Key Trigger 필드를 클릭해 새 키를 기록하세요.",
         "En Keyboard Maestro Editor, selecciona la macro «{0}» y pulsa el campo Hot Key Trigger para grabar las nuevas teclas.",
@@ -263,7 +263,7 @@ messages! {
     fix_btt(a) => [
         "In BetterTouchTool, select Keyboard Shortcuts, choose All Apps or the target app, then select \"{0}\" and record new keys in its trigger settings.",
         "在 BetterTouchTool 中选择 Keyboard Shortcuts，选中 All Apps 或目标应用，然后选择“{0}”并在触发器设置中录入新按键。",
-        "在 BetterTouchTool 中選擇 Keyboard Shortcuts，選中 All Apps 或目標 App，然後選擇「{0}」並在觸發條件設定中錄入新按鍵。",
+        "在 BetterTouchTool 中選擇 Keyboard Shortcuts，選取 All Apps 或目標 App，然後選擇「{0}」並在觸發條件設定中錄製新按鍵。",
         "BetterTouchToolのKeyboard ShortcutsでAll Appsまたは対象のアプリを選び、「{0}」のトリガー設定で新しいキーを記録します。",
         "BetterTouchTool의 Keyboard Shortcuts에서 All Apps 또는 대상 앱을 선택한 뒤 ‘{0}’의 트리거 설정에서 새 키를 기록하세요.",
         "En Keyboard Shortcuts de BetterTouchTool, elige All Apps o la app, selecciona «{0}» y graba las teclas en los ajustes del activador.",
@@ -283,7 +283,7 @@ messages! {
     fix_raycast => [
         "In Raycast, open Settings › General and record new keys in Raycast Hotkey.",
         "在 Raycast 中打开 Settings › General，并在 Raycast Hotkey 中录入新按键。",
-        "在 Raycast 中開啟 Settings › General，並在 Raycast Hotkey 中錄入新按鍵。",
+        "在 Raycast 中開啟 Settings › General，並在 Raycast Hotkey 中錄製新按鍵。",
         "RaycastのSettings › GeneralでRaycast Hotkeyに新しいキーを記録します。",
         "Raycast의 Settings › General에서 Raycast Hotkey에 새 키를 기록하세요.",
         "En Raycast › Settings › General, graba las teclas en Raycast Hotkey.",

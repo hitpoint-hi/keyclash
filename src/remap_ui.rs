@@ -4,7 +4,7 @@
 //! `undo_expected`), keeping every safety guarantee: atomic backup, read-back verification,
 //! conflict checking via `crate::conflicts::find`, explicit reload instructions, and locked undo.
 
-use crate::i18n::messages as tr;
+use crate::i18n::{after_apply_hint, messages as tr};
 use crate::conflicts::{Conflict, Kind};
 use crate::keys::{check_typed, trigger_text};
 use crate::model::{AppInfo, CMD, CTRL, OPT, SHIFT, Shortcut, Trigger};
@@ -339,7 +339,7 @@ impl RemapUi {
                     let msg = if restored {
                         tr::undo_success(&p.app, &p.action, &p.old_keys)
                     } else { tr::cleared_record(&p.app, &p.action) };
-                    self.notice = Some((true, msg, Some(p.after_apply)));
+                    self.notice = Some((true, msg, Some(after_apply_hint(&p))));
                     self.scroll_requested = true;
                     rescan = true;
                 }
@@ -609,7 +609,7 @@ impl RemapUi {
                             );
                         } else {
                             ui.label(
-                                RichText::new(format!("{} {}", tr::after_apply(), plan.after_apply))
+                                RichText::new(format!("{} {}", tr::after_apply(), after_apply_hint(plan)))
                                     .size(12.0)
                                     .color(t.muted),
                             );
@@ -651,7 +651,7 @@ impl RemapUi {
                     self.cached_last_applied = None;
                     self.hidden_undo = None;
                     self.active = None;
-                    self.notice = Some((true, msg, Some(p.after_apply)));
+                    self.notice = Some((true, msg, Some(after_apply_hint(&p))));
                     self.scroll_requested = true;
                     return true;
                 }
@@ -1205,6 +1205,7 @@ mod tests {
 
     #[test]
     fn skhd_and_omniwm_configs_apply_and_undo_cleanly_through_remap_ui() {
+        let _ja = crate::i18n::with_test_lang(crate::i18n::Lang::Ja);
         let dir = tempfile::tempdir().unwrap();
         let skhd_cfg = dir.path().join("skhdrc");
         let skhd_orig = "alt - h : yabai -m window --focus west\n";
@@ -1223,12 +1224,12 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
 
-        for (target, cfg_path, orig, expected_snippet) in [
-            (skhd_target, &skhd_cfg, skhd_orig, "alt - j : yabai"),
-            (omni_target, &omni_cfg, omni_orig, "binding = \"Option+J\""),
+        for (target, cfg_path, orig, expected_snippet, english, japanese) in [
+            (skhd_target, &skhd_cfg, skhd_orig, "alt - j : yabai", remap::RELOAD_SKHD, tr::reload_skhd()),
+            (omni_target, &omni_cfg, omni_orig, "binding = \"Option+J\"", remap::RELOAD_OMNI, tr::reload_omni()),
         ] {
             let storage = dir.path().join(format!("agent-{}", target.app));
-            let mut ui_state = RemapUi { test_storage_dir: Some(storage), ..Default::default() };
+            let mut ui_state = RemapUi { test_storage_dir: Some(storage.clone()), ..Default::default() };
             ui_state.open(target.clone(), vec![target.clone()], Some(Trigger::combo(OPT, "J")), &[], &HashSet::new());
 
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1236,7 +1237,9 @@ mod tests {
             });
             out.textures_delta.clear();
             let nodes = out.platform_output.accesskit_update.unwrap().nodes;
-            let (apply_id, _) = nodes.iter().find(|(_, n)| n.label() == Some("Apply change")).expect("Apply button");
+            let preview = format!("{} {japanese}", tr::after_apply());
+            assert!(nodes.iter().any(|(_, n)| n.value() == Some(&preview) || n.label() == Some(&preview)));
+            let (apply_id, _) = nodes.iter().find(|(_, n)| n.label() == Some(tr::apply_change())).expect("Apply button");
             let click_apply = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: *apply_id, data: None };
             let mut out2 = ctx.run_ui(egui::RawInput { events: vec![egui::Event::AccessKitActionRequest(click_apply)], ..Default::default() }, |ui| {
                 assert!(ui_state.show(ui, std::slice::from_ref(&target), &[], &HashSet::new(), 1, false));
@@ -1244,18 +1247,21 @@ mod tests {
             out2.textures_delta.clear();
             assert!(std::fs::read_to_string(cfg_path).unwrap().contains(expected_snippet));
 
+            assert_eq!(remap::applied_log_in(&storage).unwrap()[0].plan.after_apply, english);
+            assert_eq!(ui_state.notice.as_ref().unwrap().2.as_deref(), Some(japanese));
             let mut out3 = ctx.run_ui(egui::RawInput::default(), |ui| {
                 ui_state.show(ui, std::slice::from_ref(&target), &[], &HashSet::new(), 1, false);
             });
             out3.textures_delta.clear();
             let nodes3 = out3.platform_output.accesskit_update.unwrap().nodes;
-            let (undo_id, _) = nodes3.iter().find(|(_, n)| n.label() == Some("Undo last remap")).expect("Undo button");
+            let (undo_id, _) = nodes3.iter().find(|(_, n)| n.label() == Some(tr::undo_last_remap())).expect("Undo button");
             let click_undo = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: *undo_id, data: None };
             let mut out4 = ctx.run_ui(egui::RawInput { events: vec![egui::Event::AccessKitActionRequest(click_undo)], ..Default::default() }, |ui| {
                 assert!(ui_state.show(ui, std::slice::from_ref(&target), &[], &HashSet::new(), 1, false));
             });
             out4.textures_delta.clear();
             assert_eq!(std::fs::read_to_string(cfg_path).unwrap(), orig);
+            assert_eq!(ui_state.notice.as_ref().unwrap().2.as_deref(), Some(japanese));
         }
     }
 }

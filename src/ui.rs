@@ -880,7 +880,7 @@ impl AtlasApp {
                 };
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    let action_w = (ui.available_width() - MEMBER_FIXED).clamp(170.0, 520.0);
+                    let action_w = (ui.available_width() - MEMBER_FIXED).clamp(100.0, 520.0);
                     ui.horizontal_wrapped(|ui| {
                         let (r, _) = ui.allocate_exact_size(egui::vec2(3.0, 26.0), egui::Sense::hover());
                         ui.painter().rect_filled(r, 1.5, color);
@@ -1688,7 +1688,7 @@ impl AtlasApp {
                 ] {
                     ui.horizontal_top(|ui| {
                         dot(ui, t.faint);
-                        ui.label(RichText::new(line).color(t.text2));
+                        ui.add(egui::Label::new(RichText::new(line).color(t.text2)).wrap());
                     });
                 }
             });
@@ -1696,9 +1696,14 @@ impl AtlasApp {
     }
 }
 
-/// Width of the fixed columns of a member row, with the gaps between all six columns.
-const MEMBER_GAP: f32 = 14.0;
-const MEMBER_FIXED: f32 = 170.0 + 100.0 + 140.0 + 92.0 + 120.0 + 5.0 * MEMBER_GAP;
+// Reserve space for the longest translated fix links before assigning the action column.
+const MEMBER_GAP: f32 = 10.0;
+const MEMBER_APP: f32 = 150.0;
+const MEMBER_SCOPE: f32 = 120.0;
+const MEMBER_SOURCE: f32 = 120.0;
+const MEMBER_STATUS: f32 = 92.0;
+const MEMBER_FIX: f32 = 166.0;
+const MEMBER_FIXED: f32 = MEMBER_APP + MEMBER_SCOPE + MEMBER_SOURCE + MEMBER_STATUS + MEMBER_FIX + 5.0 * MEMBER_GAP;
 
 /// A count with its label, in the header.
 fn stat(ui: &mut egui::Ui, n: usize, label: &str, color: Color32) {
@@ -1800,7 +1805,7 @@ fn scope_tag(ui: &mut egui::Ui, s: &Shortcut) {
 fn member_row(ui: &mut egui::Ui, s: &Shortcut, show_keys: bool, idle: bool, action_w: f32, can_remap: bool) -> Option<RowAct> {
     let t = th();
     let fg = if s.enabled { t.text } else { t.muted };
-    fixed(ui, 170.0, |ui| {
+    fixed(ui, MEMBER_APP, |ui| {
         crate::icons::show(ui, s.bundle.as_deref(), &s.app, 18.0);
         ui.add(egui::Label::new(semi(&s.app).color(fg)).truncate());
     });
@@ -1810,11 +1815,11 @@ fn member_row(ui: &mut egui::Ui, s: &Shortcut, show_keys: bool, idle: bool, acti
         }
         ui.add(egui::Label::new(RichText::new(s.display_action()).color(fg)).truncate()).on_hover_text(s.display_action());
     });
-    fixed(ui, 100.0, |ui| scope_tag(ui, s));
-    fixed(ui, 140.0, |ui| {
+    fixed(ui, MEMBER_SCOPE, |ui| scope_tag(ui, s));
+    fixed(ui, MEMBER_SOURCE, |ui| {
         ui.add(egui::Label::new(RichText::new(s.source_label()).color(t.muted).size(12.0)).truncate()).on_hover_text(s.display_detail());
     });
-    fixed(ui, 92.0, |ui| {
+    fixed(ui, MEMBER_STATUS, |ui| {
         if s.estimated {
             guess_tag(ui);
         }
@@ -1829,7 +1834,7 @@ fn member_row(ui: &mut egui::Ui, s: &Shortcut, show_keys: bool, idle: bool, acti
     // Where to change it (safe in-app Remap button when supported, else manual fallback link).
     let fix = crate::fix::fix_for(s);
     let mut act = None;
-    ui.horizontal(|ui| {
+    fixed(ui, MEMBER_FIX, |ui| {
         if can_remap {
             let remap_btn = ui
                 .small_button(tr::remap())
@@ -3506,7 +3511,18 @@ mod tests {
                     }
                 }
             };
-            let mut app = test_app(Vec::new(), storage.path().to_owned());
+            let trigger = Trigger::combo(OPT | CMD, "J");
+            let shortcuts = vec![
+                Shortcut::new("macOS", "Show Desktop", trigger.clone(), Scope::Global, Origin::SystemSettings)
+                    .bundle(Some(crate::sources::MACOS)),
+                Shortcut::new("Editor", "Jump to Selection", trigger, Scope::App, Origin::MenuFile)
+                    .bundle(Some("test.editor")).estimated(true),
+                Shortcut::new("Keyboard Maestro", "Run Macro", Trigger::combo(OPT, "K"), Scope::Global, Origin::AppSettings)
+                    .bundle(Some(crate::launchers::KM)),
+                Shortcut::new("BetterTouchTool", "Move Window", Trigger::combo(OPT, "K"), Scope::Global, Origin::AppSettings)
+                    .bundle(Some(crate::launchers::BTT)),
+            ];
+            let mut app = test_app(shortcuts, storage.path().to_owned());
             for tab in [
                 Tab::Conflicts,
                 Tab::All,
@@ -3536,6 +3552,28 @@ mod tests {
                             && n.label() != Some(tr::scan_again())
                             && n.label() != Some(tr::settings())
                     }));
+                }
+                // Cards can scroll vertically. The full link or bullet must fit horizontally
+                // between the root margin and card padding, including below the fold.
+                let check_card = |node: &Node| {
+                    let b = node.bounds().unwrap();
+                    assert!(b.x0 >= 36. && b.x1 <= 900. - 36. && b.x1 > b.x0, "{pref:?}: {node:?} outside card");
+                };
+                if tab == Tab::Conflicts {
+                    for label in [tr::keyboard_settings(), tr::give_other_keys(), tr::open_keyboard_maestro(), tr::open_btt()] {
+                        let text = format!("{label} ›");
+                        let link = nodes.iter().find(|n| n.role() == Role::Link && n.label() == Some(&text))
+                            .unwrap_or_else(|| panic!("{pref:?}: missing fix link {text}"));
+                        check_card(link);
+                    }
+                }
+                if tab == Tab::Sources {
+                    for line in [tr::code_only_menus(), tr::unreadable_hotkeys(), tr::web_shortcuts(), tr::guess_explanation()] {
+                        let bullet = nodes.iter().find(|n| n.label() == Some(line) || n.value() == Some(line))
+                            .unwrap_or_else(|| panic!("{pref:?}: missing limitation {line}"));
+                        check_card(bullet);
+                        controls.push(bullet);
+                    }
                 }
                 check(controls, 900., 560.);
             }

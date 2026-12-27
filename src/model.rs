@@ -270,6 +270,17 @@ impl Shortcut {
 
     /// Preserve scanned evidence (menu paths, keys, and file names) verbatim.
     pub fn display_detail(&self) -> std::borrow::Cow<'_, str> {
+        if let Some(context) = &self.app_context
+            && let Some((source, suffix)) = self.detail.rsplit_once(" · ")
+        {
+            // Localize only the suffix appended by in_apps, never a scanned action or path.
+            let scope = match context {
+                AppContext::Only(ids) if suffix.starts_with("Only in ") => tr::only_in(ids.join(tr::list_separator())),
+                AppContext::Except(ids) if suffix.starts_with("Except in ") => tr::except_in(ids.join(tr::list_separator())),
+                _ => return self.detail.as_str().into(),
+            };
+            return format!("{source} · {scope}").into();
+        }
         if self.bundle.as_deref() == Some(crate::bundle::BUNDLE_ID) && self.action == "Peek at this app's shortcuts" {
             return tr::peek_tip(crate::keys::mod_symbols(self.trigger.mods()).join("")).into();
         }
@@ -366,6 +377,24 @@ pub struct SourceNote {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_details_localize_only_generated_text() {
+        use crate::i18n::{Lang, LanguagePref, resolve_with, with_test_lang};
+        let ids = vec!["com.example.A".to_owned(), "com.example.B".to_owned()];
+        let row = Shortcut::new("Tool", "Run", Trigger::combo(CMD, "K"), Scope::Global, Origin::AppSettings)
+            .detail("file · Only in my macro");
+        for pref in LanguagePref::ALL.into_iter().skip(1) {
+            let _lang = with_test_lang(resolve_with(pref, Lang::En));
+            let only = row.clone().in_apps(AppContext::Only(ids.clone()));
+            let except = row.clone().in_apps(AppContext::Except(ids.clone()));
+            let names = ids.join(tr::list_separator());
+            assert_eq!(only.display_detail(), format!("file · Only in my macro · {}", tr::only_in(&names)));
+            assert_eq!(except.display_detail(), format!("file · Only in my macro · {}", tr::except_in(&names)));
+            assert_eq!(only.detail, "file · Only in my macro · Only in com.example.A, com.example.B");
+            assert_eq!(except.detail, "file · Only in my macro · Except in com.example.A, com.example.B");
+        }
+    }
 
     #[test]
     fn classifies_every_shortcut_origin() {

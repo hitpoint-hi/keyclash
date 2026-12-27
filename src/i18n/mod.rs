@@ -6,6 +6,21 @@ pub mod messages;
 use serde::{Deserialize, Serialize};
 use std::sync::RwLock;
 
+/// Render a saved reload instruction without parsing app names or menu titles out of prose.
+pub fn after_apply_hint(plan: &crate::remap::Plan) -> String {
+    use crate::remap::{self, Change};
+    if let Change::MenuKeys { domain, title, .. } = &plan.change {
+        let app = if domain == "NSGlobalDomain" { messages::each_app() } else { &plan.app };
+        return messages::reload_app(app, title);
+    }
+    match plan.after_apply.as_str() {
+        remap::RELOAD_AEROSPACE => messages::reload_aerospace(),
+        remap::RELOAD_OMNI => messages::reload_omni(),
+        remap::RELOAD_SKHD => messages::reload_skhd(),
+        other => other,
+    }.to_owned()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LanguagePref {
@@ -459,6 +474,13 @@ mod tests {
                 assert!(messages::all_shortcuts().contains("快速鍵"));
                 assert!(messages::settings().contains("設定"));
                 assert_eq!(messages::conflicts(), "衝突");
+                assert_eq!(messages::apply_anyway(), "仍要套用");
+                assert_eq!(messages::apply_change(), "套用變更");
+                assert!(messages::waiting_for_scan().contains("再套用"));
+                assert!(messages::preview_remap().contains("預覽並套用"));
+                assert!(messages::recovery_required().contains("套用其他方案前"));
+                assert!(messages::changed_during_apply().contains("套用變更時"));
+                assert!(messages::reload_app("App", "Open").contains("啟動時套用快速鍵"));
             }
         }
         let auto: Settings = serde_json::from_str(r#"{"language":"auto"}"#).unwrap();

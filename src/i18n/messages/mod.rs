@@ -49,6 +49,13 @@ fn check(key: &str, labels: [&str; 8]) {
         fields
     }
     let expected = placeholders(labels[0]);
+    let zh_hant = labels[2];
+    for phrase in [
+        "App 更改", "仍要 App", "再 App", "App 其他方案", "預覽並 App", "啟動時 App",
+        "選中", "錄入", "字號",
+    ] {
+        assert!(!zh_hant.contains(phrase), "{key}: unexpected {phrase:?} in {zh_hant}");
+    }
     for label in labels {
         assert!(!label.trim().is_empty(), "{key}");
         assert_eq!(placeholders(label), expected, "{key}: {label}");

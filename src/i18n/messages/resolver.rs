@@ -273,7 +273,7 @@ messages! {
     apply_anyway => [
         "Apply anyway",
         "仍要应用",
-        "仍要 App",
+        "仍要套用",
         "このまま適用",
         "그래도 적용",
         "Aplicar de todos modos",
@@ -283,7 +283,7 @@ messages! {
     apply_change => [
         "Apply change",
         "应用更改",
-        "App 更改",
+        "套用變更",
         "変更を適用",
         "변경 적용",
         "Aplicar cambio",
@@ -303,7 +303,7 @@ messages! {
     waiting_for_scan => [
         "Waiting for scan to finish before applying…",
         "请等待当前扫描完成后再应用…",
-        "請等待目前掃描完成後再 App…",
+        "請等待目前掃描完成後再套用…",
         "スキャン完了後に適用できます…",
         "스캔 완료 후 적용할 수 있습니다…",
         "Esperando a que termine la exploración…",
