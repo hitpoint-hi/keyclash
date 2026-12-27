@@ -1,6 +1,7 @@
 //! How to change a shortcut, so a clash can be removed: which file, settings screen or app to open,
 //! and which key combinations near it are still free.
 
+use crate::i18n::messages as tr;
 use crate::model::*;
 use std::collections::HashSet;
 use std::process::Command;
@@ -28,15 +29,10 @@ pub struct Fix {
 
 /// Where the person changes this shortcut.
 pub fn fix_for(s: &Shortcut) -> Fix {
-    let zh = crate::i18n::is_zh();
     if s.bundle.as_deref() == Some(crate::bundle::BUNDLE_ID) && s.origin == Origin::AppSettings && s.scope == Scope::Global {
         return Fix {
-            label: if zh { "打开设置" } else { "Open Settings" },
-            how: if zh {
-                "在 Keyclash › 设置 › Peek 中修改 Peek 快捷键。".into()
-            } else {
-                "Change the Peek shortcut in Keyclash › Settings › Peek.".into()
-            },
+            label: tr::open_settings(),
+            how: tr::fix_peek().into(),
             action: FixAction::OpenSettings,
         };
     }
@@ -47,12 +43,8 @@ pub fn fix_for(s: &Shortcut) -> Fix {
     };
     if s.retained_menu {
         return Fix {
-            label: if zh { "在应用中验证" } else { "Verify in app" },
-            how: if zh {
-                format!("打开 {} 以验证此菜单快捷键，打开后再重新扫描。", s.app)
-            } else {
-                format!("Open {} to verify this menu shortcut. Scan again after opening it.", s.app)
-            },
+            label: tr::verify_in_app(),
+            how: tr::verify_menu(&s.app),
             action: app_action(),
         };
     }
@@ -63,96 +55,56 @@ pub fn fix_for(s: &Shortcut) -> Fix {
             if file.starts_with('/') {
                 let at = if line.is_empty() {
                     String::new()
-                } else if zh {
-                    format!(" 查找：{line}")
-                } else {
-                    format!(" Look for: {line}")
-                };
+                } else { tr::look_for(&line) };
                 Fix {
-                    label: if zh { "编辑文件" } else { "Edit file" },
-                    how: if zh {
-                        format!("在 {file} 中修改按键。{at}")
-                    } else {
-                        format!("Change the keys in {file}.{at}")
-                    },
+                    label: tr::edit_file(),
+                    how: tr::fix_file(&file, &at),
                     action: FixAction::OpenFile(file.to_string()),
                 }
             } else {
                 Fix {
-                    label: if zh { "打开应用" } else { "Open app" },
-                    how: if zh {
-                        format!("在 {} 的设置中修改此快捷键。", s.app)
-                    } else {
-                        format!("Change this in the settings of {}.", s.app)
-                    },
+                    label: tr::open_app(),
+                    how: tr::fix_app(&s.app),
                     action: app_action(),
                 }
             }
         }
         Origin::SystemSettings if s.detail == crate::sources::SERVICES_DETAIL => Fix {
-            label: if zh { "键盘设置" } else { "Keyboard settings" },
-            how: if zh {
-                format!("打开“系统设置 › 键盘 › 键盘快捷键… › 服务”，找到“{}”，修改按键或将其关闭。", s.action)
-            } else {
-                format!("System Settings › Keyboard › Keyboard Shortcuts… › Services. Find \"{}\". Change its keys or turn it off.", s.action)
-            },
+            label: tr::keyboard_settings(),
+            how: tr::fix_service(s.display_action()),
             action: FixAction::KeyboardSettings,
         },
         Origin::SystemSettings => Fix {
-            label: if zh { "键盘设置" } else { "Keyboard settings" },
-            how: if zh {
-                format!("打开“系统设置 › 键盘 › 键盘快捷键…”，找到“{}”，修改按键或将其关闭。", s.action)
-            } else {
-                format!("System Settings › Keyboard › Keyboard Shortcuts… Find \"{}\". Change its keys or turn it off.", s.action)
-            },
+            label: tr::keyboard_settings(),
+            how: tr::fix_system(s.display_action()),
             action: FixAction::KeyboardSettings,
         },
         Origin::AppSettings if s.detail.starts_with("Custom menu shortcut") => Fix {
-            label: if zh { "键盘设置" } else { "Keyboard settings" },
-            how: if zh {
-                format!("这是你自定义的快捷键：系统设置 › 键盘 › 键盘快捷键… › App 快捷键 › “{}”。", s.action)
-            } else {
-                format!("You set this one: System Settings › Keyboard › Keyboard Shortcuts… › App Shortcuts › \"{}\".", s.action)
-            },
+            label: tr::keyboard_settings(),
+            how: tr::fix_custom_menu(s.display_action()),
             action: FixAction::KeyboardSettings,
         },
         Origin::AppSettings if s.bundle.as_deref() == Some(crate::launchers::KM) && !s.detail.starts_with("Settings key ") => Fix {
-            label: if zh { "打开 Keyboard Maestro" } else { "Open Keyboard Maestro" },
-            how: if zh {
-                format!("在 Keyboard Maestro 编辑器中选中宏“{}”，点击其 Hot Key Trigger 输入框录入新按键。", s.action)
-            } else {
-                format!("In the Keyboard Maestro Editor, select the macro \"{}\" and click its Hot Key Trigger field to record new keys.", s.action)
-            },
+            label: tr::open_keyboard_maestro(),
+            how: tr::fix_macro(s.display_action()),
             action: app_action(),
         },
         Origin::AppSettings if matches!(s.bundle.as_deref(), Some(crate::launchers::BTT | crate::launchers::BTT_SETAPP))
             && !s.detail.starts_with("Settings key ") => Fix {
-            label: if zh { "打开 BetterTouchTool" } else { "Open BetterTouchTool" },
-            how: if zh {
-                format!("在 BetterTouchTool 中选择 Keyboard Shortcuts，选中 All Apps 或目标应用，然后选择“{}”并在触发器设置中录入新按键。", s.action)
-            } else {
-                format!("In BetterTouchTool, select Keyboard Shortcuts, choose All Apps or the target app, then select \"{}\" and record new keys in its trigger settings.", s.action)
-            },
+            label: tr::open_btt(),
+            how: tr::fix_btt(s.display_action()),
             action: app_action(),
         },
         Origin::AppSettings if s.bundle.as_deref() == Some(crate::launchers::RAYCAST) && s.detail.ends_with(" · raycastGlobalHotkey") => Fix {
-            label: if zh { "打开 Raycast" } else { "Open Raycast" },
-            how: if zh {
-                "在 Raycast 中打开 Settings › General，并在 Raycast Hotkey 中录入新按键。".into()
-            } else {
-                "In Raycast, open Settings › General and record new keys in Raycast Hotkey.".into()
-            },
+            label: tr::open_raycast(),
+            how: tr::fix_raycast().into(),
             action: app_action(),
         },
         Origin::LiveMenu | Origin::RememberedMenu | Origin::MenuFile => menu_fix(s),
         Origin::ElectronBundle if s.scope == Scope::App => menu_fix(s),
         Origin::AppSettings | Origin::BuiltInDefault | Origin::ElectronBundle => Fix {
-            label: if zh { "打开应用" } else { "Open app" },
-            how: if zh {
-                format!("打开 {} 并在其设置中修改“{}”。", s.app, s.action)
-            } else {
-                format!("Open {} and change \"{}\" in its settings.", s.app, s.action)
-            },
+            label: tr::open_app(),
+            how: tr::fix_app_action(&s.app, s.display_action()),
             action: app_action(),
         },
     }
@@ -160,20 +112,9 @@ pub fn fix_for(s: &Shortcut) -> Fix {
 
 /// A menu item has fixed keys; macOS can give it other keys.
 fn menu_fix(s: &Shortcut) -> Fix {
-    let zh = crate::i18n::is_zh();
     Fix {
-        label: if zh { "改绑按键" } else { "Give other keys" },
-        how: if zh {
-            format!(
-                "打开“系统设置 › 键盘 › 键盘快捷键… › App 快捷键 › +”，选择 {}，准确输入菜单标题“{}”，再按下新快捷键。",
-                s.app, s.action
-            )
-        } else {
-            format!(
-                "System Settings › Keyboard › Keyboard Shortcuts… › App Shortcuts › +. Choose {}, type the menu title \"{}\" exactly, then press the new keys.",
-                s.app, s.action
-            )
-        },
+        label: tr::give_other_keys(),
+        how: tr::fix_menu(&s.app, s.display_action()),
         action: FixAction::KeyboardSettings,
     }
 }

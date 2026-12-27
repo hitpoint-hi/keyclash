@@ -1,6 +1,7 @@
 //! The welcome page (first start) and the Settings window.
 
-use crate::i18n::{LanguagePref, is_zh, pick};
+use crate::i18n::messages as tr;
+use crate::i18n::LanguagePref;
 use crate::settings::{self, PanelKey};
 use crate::theme::{card, dot, medium, overline, segmented, semi, th};
 use crate::updates::{Check, Checker, InstallMethod, InstallStatus, Manifest, Status as UpdateStatus};
@@ -9,21 +10,15 @@ use eframe::egui::{self, RichText};
 
 /// One sentence that says what the app is for.
 pub fn purpose() -> &'static str {
-    pick(
-        "Use the keyboard more and the mouse less. Keyclash shows each shortcut on this Mac, finds the shortcuts that clash, and shows which shortcuts you use.",
-        "多用键盘，少用鼠标。Keyclash 可列出这台 Mac 上的全部快捷键，找出相互冲突的组合键，并展示你的实际使用情况。",
-    )
+    tr::purpose()
 }
 
 fn count_label() -> &'static str {
-    pick("Count my shortcut presses", "统计我的快捷键使用次数")
+    tr::count_label()
 }
 
 fn count_detail() -> &'static str {
-    pick(
-        "Keyclash then counts each key press with ⌘, ⌃, ⌥ or 🌐, per app and per day, so you see which shortcuts you use. It does not record what you type.",
-        "开启后，Keyclash 会按应用和日期统计带有 ⌘、⌃、⌥ 或 🌐 的按键次数，让你了解常用的快捷键。它不会记录你的打字内容。",
-    )
+    tr::count_detail()
 }
 
 /// The welcome page. `count` is the tick box for the use counter. True when "Start" was clicked.
@@ -46,12 +41,8 @@ pub fn show(ui: &mut egui::Ui, count: &mut bool, logo: Option<&egui::TextureHand
                     }
                     ui.vertical(|ui| {
                         ui.add_space(6.0);
-                        ui.label(semi(pick("Welcome to Keyclash", "欢迎使用 Keyclash")).size(26.0).color(t.text));
-                        let ver = if is_zh() {
-                            format!("版本 {}", crate::bundle::VERSION)
-                        } else {
-                            format!("Version {}", crate::bundle::VERSION)
-                        };
+                        ui.label(semi(tr::welcome()).size(26.0).color(t.text));
+                        let ver = tr::version(&crate::bundle::VERSION);
                         ui.label(RichText::new(ver).size(12.5).color(t.muted));
                     });
                 });
@@ -60,25 +51,16 @@ pub fn show(ui: &mut egui::Ui, count: &mut bool, logo: Option<&egui::TextureHand
                 ui.add_space(12.0);
                 for (title, text) in [
                     (
-                        pick("What Keyclash reads", "Keyclash 读取的内容"),
-                        pick(
-                            "The keyboard shortcut settings of macOS and of your apps, the config files of key tools, and the menus of your apps. Keyclash reads them. It does not change them.",
-                            "macOS 与各应用的键盘快捷键设置、快捷键工具的配置文件，以及应用的菜单栏。Keyclash 仅读取这些信息，不会主动修改它们。",
-                        ),
+                        tr::reads_title(),
+                        tr::reads_detail(),
                     ),
                     (
-                        pick("The permission it asks for", "需要请求的权限"),
-                        pick(
-                            "Accessibility. With it, Keyclash reads the exact menus of open apps, and it knows when you press the panel key two times. Without it, Keyclash still shows the shortcuts that it finds in files.",
-                            "辅助功能权限。授予后，Keyclash 可读取运行中应用的准确菜单，并感知你双击面板快捷键的操作；即使不授予，它仍可展示从本地文件读取到的快捷键。",
-                        ),
+                        tr::permission_title(),
+                        tr::permission_detail(),
                     ),
                     (
-                        pick("What it keeps", "数据存放位置"),
-                        pick(
-                            "Your shortcut data and settings stay on this Mac. Keyclash checks keyclash.app for new versions. You can turn off automatic checks in Settings.",
-                            "你的快捷键数据和设置都保存在本地 Mac 上。Keyclash 会向 keyclash.app 检查是否有新版本，你可以在设置中关闭自动检查。",
-                        ),
+                        tr::storage_title(),
+                        tr::storage_detail(),
                     ),
                 ] {
                     card().show(ui, |ui| {
@@ -90,17 +72,13 @@ pub fn show(ui: &mut egui::Ui, count: &mut bool, logo: Option<&egui::TextureHand
                 }
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(overline(pick("Your choice", "你的选择")));
+                    ui.label(overline(tr::choice()));
                     ui.checkbox(count, medium(count_label()).size(14.0).color(t.text));
-                    let detail = if is_zh() {
-                        format!("{} 统计功能默认关闭，需要你手动开启；之后随时可在设置中更改。", count_detail())
-                    } else {
-                        format!("{} The counter is off until you turn it on. You can change this in Settings.", count_detail())
-                    };
+                    let detail = tr::counter_opt_in(&count_detail());
                     ui.label(RichText::new(detail).size(13.0).color(t.text2));
                 });
                 ui.add_space(14.0);
-                let button = egui::Button::new(semi(pick("Start", "开始使用")).size(15.0).color(t.on_accent)).fill(t.accent).min_size(egui::vec2(120.0, 34.0));
+                let button = egui::Button::new(semi(tr::start()).size(15.0).color(t.on_accent)).fill(t.accent).min_size(egui::vec2(120.0, 34.0));
                 if ui.add(button).clicked() {
                     start = true;
                 }
@@ -130,62 +108,55 @@ pub(super) fn release_actions(ui: &mut egui::Ui, release: &Manifest, updates: &C
             let command = "brew upgrade --cask keyclash";
             let id = ui.scope_id().with("brew_copied_until");
             let now = ui.input(|i| i.time);
-            let copy_label = if is_zh() { format!("复制 {command}") } else { format!("Copy {command}") };
+            let copy_label = tr::copy(&command);
             if ui.small_button(copy_label).clicked() {
                 ui.ctx().copy_text(command.into());
                 ui.data_mut(|d| d.insert_temp(id, now + 2.0));
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs(2));
             }
             if ui.data(|d| d.get_temp::<f64>(id)).is_some_and(|until| now < until) {
-                let copied = ui.label(RichText::new(pick("Copied", "已复制")).color(th().text2));
+                let copied = ui.label(RichText::new(tr::copied()).color(th().text2));
                 ui.ctx().accesskit_node_builder(copied.id, |node| node.set_live(egui::accesskit::Live::Polite));
             }
-            ui.hyperlink_to(pick("Release notes", "更新日志"), &release.release_notes_url);
+            ui.hyperlink_to(tr::release_notes(), &release.release_notes_url);
         }
         InstallMethod::Direct => match &updates.install {
             InstallStatus::Installing(version) => {
                 ui.spinner();
-                let text = if is_zh() {
-                    format!("正在更新到 v{version}…")
-                } else {
-                    format!("Updating to v{version}…")
-                };
+                let text = tr::updating(&version);
                 let status = ui.label(RichText::new(text).color(th().text2));
                 ui.ctx().accesskit_node_builder(status.id, |node| node.set_live(egui::accesskit::Live::Polite));
-                ui.hyperlink_to(pick("Release notes", "更新日志"), &release.release_notes_url);
+                ui.hyperlink_to(tr::release_notes(), &release.release_notes_url);
             }
             InstallStatus::ReadyToRelaunch => {
-                let status = ui.label(RichText::new(pick("Relaunching Keyclash…", "正在重启 Keyclash…")).color(th().text2));
+                let status = ui.label(RichText::new(tr::relaunching()).color(th().text2));
                 ui.ctx().accesskit_node_builder(status.id, |node| node.set_live(egui::accesskit::Live::Polite));
             }
             InstallStatus::Failed(err) => {
                 let msg = ui.label(RichText::new(err.message()).color(th().text));
                 ui.ctx().accesskit_node_builder(msg.id, |node| node.set_live(egui::accesskit::Live::Polite));
                 if err.retryable() && updates.can_install_in_place(release)
-                    && ui.small_button(pick("Try again", "重试")).clicked()
+                    && ui.small_button(tr::retry()).clicked()
                 {
                     install_clicked = true;
                 }
                 if *err != crate::updates::InstallError::RelaunchFailed {
                     ui.hyperlink_to(release.download_label(), &release.dmg_url);
                 }
-                ui.hyperlink_to(pick("Release notes", "更新日志"), &release.release_notes_url);
+                ui.hyperlink_to(tr::release_notes(), &release.release_notes_url);
             }
             InstallStatus::Idle => {
                 if updates.can_install_in_place(release) {
                     let button = ui
                         .small_button(release.update_label())
-                        .on_hover_text(pick(
-                            "Download, verify, replace Keyclash.app, and relaunch",
-                            "下载、校验并替换当前 Keyclash.app，然后重启",
-                        ));
+                        .on_hover_text(tr::install_update_tip());
                     if button.clicked() {
                         install_clicked = true;
                     }
                 } else {
                     ui.hyperlink_to(release.download_label(), &release.dmg_url);
                 }
-                ui.hyperlink_to(pick("Release notes", "更新日志"), &release.release_notes_url);
+                ui.hyperlink_to(tr::release_notes(), &release.release_notes_url);
             }
         },
     }
@@ -196,39 +167,32 @@ fn update_settings(ui: &mut egui::Ui, s: &settings::Settings, updates: &Checker)
     let t = th();
     card().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(semi(pick("Updates", "更新")).size(15.0).color(t.text));
+        ui.label(semi(tr::updates()).size(15.0).color(t.text));
         let mut automatic = s.automatic_update_checks;
-        if ui.checkbox(&mut automatic, pick("Check for updates automatically", "自动检查更新")).changed() {
+        if ui.checkbox(&mut automatic, tr::automatic_checks()).changed() {
             settings::update(|s| s.automatic_update_checks = automatic);
             ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
         }
         ui.label(
-            RichText::new(pick(
-                "Update checks read keyclash.app/version.json. No tracking; your shortcut data stays on this Mac.",
-                "检查更新仅读取 keyclash.app/version.json，不包含任何追踪，你的快捷键数据始终保留在本地 Mac。",
-            ))
+            RichText::new(tr::update_privacy())
             .size(13.0)
             .color(t.text2),
         );
         ui.horizontal_wrapped(|ui| {
             let busy = matches!(updates.status, UpdateStatus::Checking(Check::Manual)) || updates.is_installing();
-            let mut action = if ui.add_enabled(!busy, egui::Button::new(pick("Check for Updates…", "检查更新…"))).clicked() {
+            let mut action = if ui.add_enabled(!busy, egui::Button::new(tr::check_updates())).clicked() {
                 Change::CheckForUpdates
             } else {
                 Change::Nothing
             };
             let status = match &updates.status {
-                UpdateStatus::Current => Some(pick("You’re up to date.", "已是最新版本。").into()),
-                UpdateStatus::Checking(Check::Manual) => Some(pick("Checking…", "正在检查…").into()),
-                UpdateStatus::Failed => Some(pick("Couldn’t reach keyclash.app. Try again.", "无法连接 keyclash.app，请重试。").into()),
+                UpdateStatus::Current => Some(tr::current().into()),
+                UpdateStatus::Checking(Check::Manual) => Some(tr::checking().into()),
+                UpdateStatus::Failed => Some(tr::unreachable().into()),
                 UpdateStatus::Available(release, kind)
                     if *kind == Check::Manual || updates.banner(s).is_some() || updates.install != InstallStatus::Idle =>
                 {
-                    Some(if is_zh() {
-                        format!("发现新版本 Keyclash v{}", release.version)
-                    } else {
-                        format!("Keyclash v{} is available", release.version)
-                    })
+                    Some(tr::version_available(&release.version))
                 }
                 _ => None,
             };
@@ -255,13 +219,13 @@ pub fn settings_content(ui: &mut egui::Ui, save_appearance: bool, updates: &Chec
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(semi(pick("Appearance", "外观")).size(15.0).color(t.text));
+                ui.label(semi(tr::appearance()).size(15.0).color(t.text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut pref = crate::theme::pref();
                     let choices = [
-                        (crate::theme::Pref::System, pick("Auto", "自动"), pick("Follow the macOS appearance", "跟随 macOS 外观")),
-                        (crate::theme::Pref::Light, pick("Light", "浅色"), ""),
-                        (crate::theme::Pref::Dark, pick("Dark", "深色"), ""),
+                        (crate::theme::Pref::System, tr::auto_appearance(), tr::appearance_tip()),
+                        (crate::theme::Pref::Light, tr::light(), ""),
+                        (crate::theme::Pref::Dark, tr::dark(), ""),
                     ];
                     if segmented(ui, &mut pref, &choices) {
                         crate::theme::set_pref(ui.ctx(), pref, save_appearance);
@@ -270,17 +234,27 @@ pub fn settings_content(ui: &mut egui::Ui, save_appearance: bool, updates: &Chec
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(semi(pick("Language", "语言")).size(15.0).color(t.text));
+                ui.label(semi(tr::language()).size(15.0).color(t.text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let current = crate::i18n::pref();
                     let mut lang_pref = current;
-                    let choices = [
-                        (LanguagePref::Auto, pick("Auto", "跟随系统"), pick("Follow the macOS language", "跟随 macOS 系统语言")),
-                        (LanguagePref::En, "English", "English"),
-                        (LanguagePref::ZhHans, "简体中文", "简体中文"),
-                    ];
-                    if segmented(ui, &mut lang_pref, &choices) && lang_pref != current {
+                    let picker = egui::ComboBox::from_id_salt("language")
+                        .width(172.0)
+                        .height(300.0)
+                        .selected_text(current.label())
+                        .show_ui(ui, |ui| {
+                            for choice in LanguagePref::ALL {
+                                ui.selectable_value(&mut lang_pref, choice, choice.label());
+                            }
+                        });
+                    ui.ctx().accesskit_node_builder(picker.response.id, |node| {
+                        node.set_label(tr::language());
+                        node.set_value(current.label());
+                    });
+                    picker.response.on_hover_text(tr::language_tip());
+                    if lang_pref != current {
                         crate::i18n::set_user_pref(lang_pref);
+                        crate::theme::set_language_fonts(ui.ctx());
                         if save_appearance {
                             settings::update(|s| s.language = lang_pref);
                         }
@@ -301,20 +275,17 @@ pub fn settings_content(ui: &mut egui::Ui, save_appearance: bool, updates: &Chec
             ui.set_width(ui.available_width());
             ui.label(semi(crate::panel::NAME).size(15.0).color(t.text));
             ui.label(
-                RichText::new(pick(
-                    "Press this key two times in any app to see the shortcuts of that app. A quick double press opens Peek with the keyboard: type to filter, use the arrow keys, and press Return to run a shortcut. Hold the second press to see Peek only while you hold.",
-                    "在任意应用中双击此键即可查看该应用的快捷键。快速双击会以键盘模式打开 Peek：可直接输入筛选、用方向键选择并按回车执行；第二次按下并按住时，Peek 仅在按住期间显示。",
-                ))
+                RichText::new(tr::peek_instructions())
                 .size(13.0)
                 .color(t.text2),
             );
             ui.add_space(6.0);
             let mut key = s.panel_key;
             let options = [
-                (PanelKey::Command, "⌘ ⌘", pick("Command two times", "双击 Command")),
-                (PanelKey::Option, "⌥ ⌥", pick("Option two times", "双击 Option")),
-                (PanelKey::Control, "⌃ ⌃", pick("Control two times", "双击 Control")),
-                (PanelKey::Off, pick("Off", "关闭"), pick("No key opens the panel", "不使用按键打开面板")),
+                (PanelKey::Command, "⌘ ⌘", tr::double_command()),
+                (PanelKey::Option, "⌥ ⌥", tr::double_option()),
+                (PanelKey::Control, "⌃ ⌃", tr::double_control()),
+                (PanelKey::Off, tr::panel_off(), tr::no_panel_key()),
             ];
             if segmented(ui, &mut key, &options) && key != s.panel_key {
                 settings::update(|s| s.panel_key = key);
@@ -322,10 +293,7 @@ pub fn settings_content(ui: &mut egui::Ui, save_appearance: bool, updates: &Chec
             }
             ui.add_space(2.0);
             ui.label(
-                RichText::new(pick(
-                    "If another tool uses the same key, the Conflicts tab shows it under \"Same key by itself\".",
-                    "如果其他工具也使用同一按键，它会在“冲突”标签页的“同修饰键单按”下显示。",
-                ))
+                RichText::new(tr::modifier_hint())
                 .size(12.5)
                 .color(t.muted),
             );
@@ -335,12 +303,12 @@ pub fn settings_content(ui: &mut egui::Ui, save_appearance: bool, updates: &Chec
             ui.horizontal(|ui| {
                 let size = settings::get().panel_font;
                 let (lo, hi) = settings::PANEL_FONT_RANGE;
-                ui.label(RichText::new(pick("Text size", "文字大小")).color(t.muted).size(12.0));
-                if ui.add_enabled(size > lo, egui::Button::new("−")).on_hover_text(pick("Smaller text (⌘ − in Peek)", "缩小文字（Peek 中按 ⌘ −）")).clicked() {
+                ui.label(RichText::new(tr::text_size()).color(t.muted).size(12.0));
+                if ui.add_enabled(size > lo, egui::Button::new("−")).on_hover_text(tr::smaller()).clicked() {
                     settings::update(|s| s.panel_font = (size - 1.0).max(lo));
                 }
                 ui.label(RichText::new(format!("{size:.0} pt")).color(t.text));
-                if ui.add_enabled(size < hi, egui::Button::new("+")).on_hover_text(pick("Larger text (⌘ + in Peek)", "放大文字（Peek 中按 ⌘ +）")).clicked() {
+                if ui.add_enabled(size < hi, egui::Button::new("+")).on_hover_text(tr::larger()).clicked() {
                     settings::update(|s| s.panel_font = (size + 1.0).min(hi));
                 }
             });
@@ -349,21 +317,17 @@ pub fn settings_content(ui: &mut egui::Ui, save_appearance: bool, updates: &Chec
 
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(semi(pick("Use counter", "使用统计")).size(15.0).color(t.text));
+            ui.label(semi(tr::counter()).size(15.0).color(t.text));
             let mut on = s.count_keys;
             if ui.checkbox(&mut on, medium(count_label()).size(14.0).color(t.text)).changed() {
                 usage::set_paused(!on);
             }
-            let detail = if is_zh() {
-                format!("{} 统计结果会显示在“使用统计”标签页和键盘视图中。", count_detail())
-            } else {
-                format!("{} The counts are on the Use tab and on the keyboard map.", count_detail())
-            };
+            let detail = tr::counter_location(&count_detail());
             ui.label(RichText::new(detail).size(13.0).color(t.text2));
             if on && !usage::counting() {
                 ui.horizontal(|ui| {
                     dot(ui, t.warn);
-                    ui.label(RichText::new(pick("This copy does not count. Only the Keyclash app counts.", "当前副本不进行统计，仅从“应用程序”运行的 Keyclash 会统计。")).size(12.5).color(t.text2));
+                    ui.label(RichText::new(tr::counter_unavailable()).size(12.5).color(t.text2));
                 });
             }
         });
@@ -371,11 +335,11 @@ pub fn settings_content(ui: &mut egui::Ui, save_appearance: bool, updates: &Chec
 
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(semi(pick("Your data", "你的数据")).size(15.0).color(t.text));
+            ui.label(semi(tr::your_data()).size(15.0).color(t.text));
             let dir = crate::sources::data_dir();
-            ui.label(RichText::new(pick("Your settings, stars, counts and saved menus stay in one folder on this Mac.", "你的设置、星标、统计记录和已保存菜单都存放在本地 Mac 的同一个文件夹中。")).size(13.0).color(t.text2));
+            ui.label(RichText::new(tr::data_detail()).size(13.0).color(t.text2));
             ui.add(egui::Label::new(RichText::new(dir.display().to_string()).size(12.5).color(t.muted).monospace()).wrap());
-            if ui.button(pick("Show in Finder", "在访达中显示")).clicked() {
+            if ui.button(tr::show_finder()).clicked() {
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = std::process::Command::new("/usr/bin/open").arg(&dir).spawn();
             }
@@ -384,11 +348,11 @@ pub fn settings_content(ui: &mut egui::Ui, save_appearance: bool, updates: &Chec
 
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(semi(pick("About", "关于")).size(15.0).color(t.text));
+            ui.label(semi(tr::about()).size(15.0).color(t.text));
             ui.label(RichText::new(format!("Keyclash {}", crate::bundle::VERSION)).size(13.5).color(t.text));
             ui.label(RichText::new(purpose()).size(13.0).color(t.text2));
             ui.add_space(4.0);
-            if ui.add(egui::Button::new(RichText::new(pick("Show the welcome page again", "再次显示欢迎页")).size(12.5)).small()).clicked() {
+            if ui.add(egui::Button::new(RichText::new(tr::welcome_again()).size(12.5)).small()).clicked() {
                 change = Change::ShowWelcome;
             }
         });
@@ -400,6 +364,58 @@ pub fn settings_content(ui: &mut egui::Ui, save_appearance: bool, updates: &Chec
 mod tests {
     use super::*;
     use egui::accesskit::{Action, ActionRequest, Live, Role, TreeId};
+
+    #[test]
+    fn language_menu_exposes_every_choice_at_minimum_size() {
+        for language in LanguagePref::ALL.into_iter().skip(1) {
+            let _guard = crate::i18n::with_test_lang(crate::i18n::resolve_with(language, crate::i18n::Lang::En));
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            crate::theme::setup(&ctx, Some(crate::theme::Pref::Light));
+            let checker = Checker::default();
+            let frame = |events| {
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560., 420.));
+                let input = egui::RawInput {
+                    events,
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(20, 14)))
+                        .show(ui, |ui| {
+                            settings_content(ui, false, &checker);
+                        });
+                });
+                output.textures_delta.clear();
+                output.platform_output.accesskit_update.unwrap().nodes
+            };
+            frame(vec![]);
+            let nodes = frame(vec![]);
+            let (id, _) = nodes.iter().find(|(_, n)| n.role() == Role::ComboBox).unwrap();
+            let click = ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node: *id,
+                data: None,
+            };
+            frame(vec![egui::Event::AccessKitActionRequest(click)]);
+            let menu = frame(vec![]);
+            let mut bottom = 0.0;
+            for pref in LanguagePref::ALL {
+                let option = menu
+                    .iter()
+                    .find(|(_, n)| n.role() == Role::Button && n.label() == Some(pref.label()));
+                let (_, node) = option.unwrap_or_else(|| panic!("missing option {pref:?}"));
+                let rect = node.bounds().unwrap();
+                assert!(
+                    rect.y0 >= bottom && rect.x0 >= 0. && rect.x1 <= 560. && rect.y1 <= 420.,
+                    "{pref:?} {rect:?}"
+                );
+                bottom = rect.y1;
+            }
+        }
+    }
 
     #[test]
     fn manual_check_is_accessible_with_automatic_checks_off_and_a_skipped_version() {

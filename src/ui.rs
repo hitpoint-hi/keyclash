@@ -1,7 +1,7 @@
 //! The window: clashes first, then lookup, the full list, apps and sources.
 
+use crate::i18n::messages as tr;
 use crate::conflicts::{self, Conflict, Kind};
-use crate::i18n::{is_zh, pick};
 use crate::keys::*;
 use crate::model::*;
 use crate::scan::{self, ScanResult};
@@ -40,7 +40,7 @@ pub fn keycaps(ui: &mut egui::Ui, t: &Trigger, size: f32) {
             }
         }
     });
-    response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, ui.is_enabled(), trigger_words(t)));
+    response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, ui.is_enabled(), spoken_trigger(t)));
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -149,7 +149,7 @@ impl<'a> ShortcutSearch<'a> {
         if self.words.is_empty() || self.trigger.as_ref() == Some(&s.trigger) {
             return true;
         }
-        let hay = format!("{} {} {} {}", s.app, s.action, trigger_text(&s.trigger), trigger_words(&s.trigger)).to_lowercase();
+        let hay = format!("{} {} {} {} {} {}", s.app, s.action, s.display_action(), trigger_text(&s.trigger), trigger_words(&s.trigger), spoken_trigger(&s.trigger)).to_lowercase();
         self.words.iter().all(|&word| hay.contains(word))
     }
 }
@@ -389,7 +389,7 @@ impl AtlasApp {
         if app.screenshot.is_some() && app.settings_open {
             cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(560.0, 420.0)));
             cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(680.0, 760.0)));
-            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Title(pick("Keyclash Settings", "Keyclash 设置").into()));
+            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Title(tr::keyclash_settings().into()));
         }
         // Start a screenshot with its browse filters set.
         app.custom_only = app.screenshot.is_some() && args.iter().any(|a| a == "--custom-only");
@@ -509,11 +509,7 @@ impl AtlasApp {
                     if shortcuts.is_empty() { continue; }
                     let count = shortcuts.len();
                     scan::learn_menu(&mut self.quick, self.deep.as_mut(), &bundle, shortcuts, crate::sources::now_secs(), complete);
-                    let msg = if is_zh() {
-                        format!("已从 {name} 读取 {count} 个快捷键")
-                    } else {
-                        format!("Learned {count} shortcuts from {name}")
-                    };
+                    let msg = tr::learned_shortcuts(&count, &name);
                     self.learned = Some((msg, std::time::Instant::now()));
                 }
             }
@@ -551,10 +547,10 @@ impl AtlasApp {
         self.export_msg = Some(match std::fs::write(&path, md) {
             Ok(()) => {
                 let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(&path).spawn();
-                if is_zh() { format!("已保存到 {}", path.display()) } else { format!("Saved {}", path.display()) }
+                tr::saved(&path.display())
             }
             Err(e) => {
-                if is_zh() { format!("无法保存到 {}：{e}", path.display()) } else { format!("Could not save {}: {e}", path.display()) }
+                tr::save_failed(&path.display(), &e)
             }
         });
     }
@@ -588,23 +584,19 @@ impl AtlasApp {
                 ui.label(semi("Keyclash").size(18.0).color(t.text));
                 let apps: HashSet<String> = self.data.shortcuts.iter().map(|s| s.owner()).collect();
                 let enabled_count = self.data.shortcuts.iter().filter(|s| s.enabled).count();
-                let subtitle = if is_zh() {
-                    format!("共 {} 个快捷键，来自本机 {} 个应用和工具", num(enabled_count), apps.len())
-                } else {
-                    format!("{} shortcuts from {} apps and tools on this Mac", num(enabled_count), apps.len())
-                };
+                let subtitle = tr::inventory_summary(&num(enabled_count), &apps.len());
                 ui.label(RichText::new(subtitle).size(12.5).color(t.muted));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(!self.scanning, egui::Button::new(medium(pick("Scan again", "重新扫描")))).clicked() {
+                if ui.add_enabled(!self.scanning, egui::Button::new(medium(tr::scan_again()))).clicked() {
                     self.start_scan(&ctx);
                 }
-                if ui.button(medium(pick("Settings…", "设置…"))).on_hover_text(pick("Open Settings (⌘,)", "打开设置 (⌘,)")).clicked() {
+                if ui.button(medium(tr::settings())).on_hover_text(tr::settings_tip()).clicked() {
                     self.open_settings(&ctx);
                 }
                 if self.scanning {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(pick("Reading app code and live menus…", "正在读取应用代码和实时菜单…")).size(12.5).color(t.muted));
+                    ui.label(RichText::new(tr::scanning()).size(12.5).color(t.muted));
                     ui.spinner();
                 } else if let Some((note, when)) = &self.learned {
                     // Show for a short time what the background watcher read.
@@ -612,7 +604,7 @@ impl AtlasApp {
                     if left > 0.0 {
                         ui.add_space(4.0);
                         ui.label(RichText::new(note).size(12.5).color(t.good))
-                            .on_hover_text(pick("Keyclash reads the menus of each app a few seconds after the app starts.", "Keyclash 会在应用启动几秒后自动读取其菜单栏。"));
+                            .on_hover_text(tr::learned_tip());
                         dot(ui, t.good);
                         ctx.request_repaint_after(std::time::Duration::from_secs_f32(left));
                     }
@@ -637,15 +629,15 @@ impl AtlasApp {
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 20.0;
+            ui.spacing_mut().item_spacing.x = if ui.available_width() < 1020.0 { 10.0 } else { 20.0 };
             for (tb, name) in [
-                (Tab::Conflicts, pick("Conflicts", "冲突")),
-                (Tab::Keyboard, pick("Keyboard map", "键盘视图")),
-                (Tab::Lookup, pick("Look up keys", "按键查询")),
-                (Tab::All, pick("All shortcuts", "全部快捷键")),
-                (Tab::Apps, pick("By app", "按应用")),
-                (Tab::Usage, pick("Use", "使用统计")),
-                (Tab::Sources, pick("Where we looked", "扫描来源")),
+                (Tab::Conflicts, tr::conflicts()),
+                (Tab::Keyboard, tr::keyboard_map()),
+                (Tab::Lookup, tr::look_up_keys()),
+                (Tab::All, tr::all_shortcuts()),
+                (Tab::Apps, tr::by_app()),
+                (Tab::Usage, tr::usage()),
+                (Tab::Sources, tr::sources()),
             ] {
                 if tab(ui, self.tab == tb, name) {
                     self.tab = tb;
@@ -656,9 +648,9 @@ impl AtlasApp {
                     let r = ui
                         .add(
                             egui::TextEdit::singleline(&mut self.search)
-                                .hint_text(pick("Filter by app, action or keys (cmd t)", "按应用、操作或按键筛选（如 cmd t）"))
+                                .hint_text(tr::filter_hint())
                                 .margin(egui::Margin::symmetric(9, 5))
-                                .desired_width(270.0),
+                                .desired_width((ui.available_width() - 18.0).min(270.0)),
                         )
                         .on_hover_text("⌘F");
                     if r.changed() {
@@ -679,19 +671,11 @@ impl AtlasApp {
         let roomy = ui.available_width() > 430.0;
         let key = crate::settings::get().panel_key;
         let on = key != crate::settings::PanelKey::Off;
-        let label = if roomy { pick("Try it", "试一试") } else { crate::panel::NAME };
+        let label = if roomy { tr::try_it() } else { crate::panel::NAME };
         let tip = if on {
-            if is_zh() {
-                format!("Peek：在任意应用中快速双击 {} 即可查看该应用的快捷键。点击此按钮可为上一个使用过的应用打开 Peek，触发键可在设置中修改。", key.symbol())
-            } else {
-                format!("Peek: press {} twice quickly in any app to see that app's shortcuts. This button opens Peek for the last app you used. Change the key in Settings.", key.symbol())
-            }
+            tr::peek_tip(&key.symbol())
         } else {
-            pick(
-                "The Peek key is off. This button opens Peek for the last app you used. Turn the key on in Settings.",
-                "Peek 快捷键已关闭。点击此按钮可为上一个使用过的应用打开 Peek，可在设置中重新开启。",
-            )
-            .to_string()
+            tr::peek_off_tip().to_string()
         };
         if ui.button(label).on_hover_text(tip).clicked()
         {
@@ -702,9 +686,9 @@ impl AtlasApp {
             }
         }
         if roomy && on {
-            ui.label(RichText::new(pick("twice in any app to see its shortcuts", "可在任意应用查看快捷键")).size(12.5).color(t.muted));
+            ui.label(RichText::new(tr::peek_twice()).size(12.5).color(t.muted));
             cap(ui, key.symbol(), t.sym(key.symbol()), 11.5);
-            ui.label(RichText::new(pick("Press", "双击")).size(12.5).color(t.muted));
+            ui.label(RichText::new(tr::press()).size(12.5).color(t.muted));
         } else if roomy {
             ui.label(RichText::new(crate::panel::NAME).size(12.5).color(t.muted));
         }
@@ -712,11 +696,11 @@ impl AtlasApp {
             ui.add_space(4.0);
             use crate::hotkey::ListenerState;
             let (word, color, tip) = match crate::hotkey::listener_state() {
-                ListenerState::Off => (pick("listener off", "监听已关"), t.muted, pick("Peek hotkey and use counting are off.", "Peek 快捷键与使用统计均已关闭。")),
-                ListenerState::Listening => (pick("listening", "监听中"), t.good, pick("The global key listener is running for Peek or use counting.", "全局按键监听正在运行，用于 Peek 或使用统计。")),
-                ListenerState::NeedsAccessibility => (pick("limited", "受限"), t.warn, pick("Allow Keyclash in Accessibility to start the global key listener.", "请在辅助功能中允许 Keyclash，以启动全局按键监听。")),
-                ListenerState::InputMonitoringDenied => (pick("limited", "受限"), t.warn, pick("macOS reports that Keyclash cannot read key events. Check Input Monitoring in Privacy & Security.", "macOS 提示 Keyclash 无法读取按键事件，请检查“隐私与安全性 › 输入监控”。")),
-                ListenerState::Waiting => (pick("limited", "受限"), t.warn, pick("Keyclash is waiting to start the global key listener.", "Keyclash 正在等待启动全局按键监听。")),
+                ListenerState::Off => (tr::listener_off(), t.muted, tr::listener_off_tip()),
+                ListenerState::Listening => (tr::listening(), t.good, tr::listening_tip()),
+                ListenerState::NeedsAccessibility => (tr::limited(), t.warn, tr::listener_permission()),
+                ListenerState::InputMonitoringDenied => (tr::limited(), t.warn, tr::input_monitoring()),
+                ListenerState::Waiting => (tr::limited(), t.warn, tr::listener_wait()),
             };
             ui.label(RichText::new(word).size(12.0).color(color)).on_hover_text(tip);
             dot(ui, color);
@@ -736,7 +720,7 @@ impl AtlasApp {
             if crate::ax::is_trusted() {
                 self.data.ax_trusted = true;
                 self.quick.ax_trusted = true;
-                self.install_msg = Some(pick("Permission is on. Reading live menus now…", "权限已开启，正在读取实时菜单…").into());
+                self.install_msg = Some(tr::permission_on().into());
                 if !self.scanning {
                     self.start_scan(&ctx);
                 }
@@ -748,12 +732,9 @@ impl AtlasApp {
         callout(t.warn).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.label(semi(pick("Live menus are off.", "实时菜单读取未开启。")).color(t.warn));
+                ui.label(semi(tr::live_menus_off()).color(t.warn));
                 ui.label(
-                    RichText::new(pick(
-                        "Menus now come from files inside each app. Turn on Accessibility to read the exact menus of open apps.",
-                        "当前菜单数据来自各应用内部文件。开启辅助功能权限后，即可读取运行中应用的准确菜单。",
-                    ))
+                    RichText::new(tr::live_menus_detail())
                     .color(t.text),
                 );
             });
@@ -761,51 +742,41 @@ impl AtlasApp {
             ui.horizontal_wrapped(|ui| {
                 step(ui, 1);
                 if as_app {
-                    if ui.button(pick("Ask macOS for permission", "向 macOS 请求权限")).on_hover_text(pick("macOS adds Keyclash to the Accessibility list.", "macOS 会将 Keyclash 添加到辅助功能列表中。")).clicked() {
+                    if ui.button(tr::ask_permission()).on_hover_text(tr::ask_permission_tip()).clicked() {
                         crate::ax::request_trust();
                     }
                     if ui
-                        .button(pick("Repair permission", "修复权限"))
-                        .on_hover_text(pick(
-                            "Use this when Keyclash is already ticked in Accessibility but live menus stay off. The tick belonged to an older version.",
-                            "如果 Keyclash 在辅助功能中已勾选但实时菜单仍未生效，可使用此操作清除旧版本残留授权。",
-                        ))
+                        .button(tr::repair_permission())
+                        .on_hover_text(tr::repair_tip())
                         .clicked()
                     {
                         self.install_msg = Some(crate::bundle::repair_permission());
                     }
                 } else if ui
-                    .button(pick("Install as a Mac app", "安装为 Mac 应用"))
-                    .on_hover_text(pick(
-                        "Makes \"Keyclash\" in your Applications folder and opens it. Use that window from now on.",
-                        "在“应用程序”文件夹中创建并打开 Keyclash 应用，此后请使用该窗口。",
-                    ))
+                    .button(tr::install_app())
+                    .on_hover_text(tr::install_tip())
                     .clicked()
                 {
                     self.install_msg = Some(match crate::bundle::install_and_open() {
                         Ok(p) => {
-                            if is_zh() {
-                                format!("已安装到 {}。请在新打开的 Keyclash 窗口中点击“向 macOS 请求权限”，之后可关闭此窗口。", p.display())
-                            } else {
-                                format!("Installed {}. Use the new Keyclash window and press \"Ask macOS for permission\" there. You can close this one.", p.display())
-                            }
+                            tr::installed_prompt(&p.display())
                         }
                         Err(e) => {
-                            if is_zh() { format!("安装失败：{e}") } else { format!("Could not install: {e}") }
+                            tr::install_error(&e)
                         }
                     });
                 }
                 ui.add_space(6.0);
                 step(ui, 2);
-                if ui.button(pick("Open Accessibility settings", "打开辅助功能设置")).clicked() {
+                if ui.button(tr::open_accessibility()).clicked() {
                     crate::bundle::open_accessibility_settings();
                 }
                 ui.add_space(6.0);
                 step(ui, 3);
-                ui.label(RichText::new(pick("Turn on \"Keyclash\" in the list.", "在列表中开启“Keyclash”。")).color(t.text));
+                ui.label(RichText::new(tr::enable_keyclash()).color(t.text));
                 ui.add_space(6.0);
                 step(ui, 4);
-                if ui.button(pick("Check again", "重新检查")).clicked() {
+                if ui.button(tr::check_again()).clicked() {
                     self.last_trust_check = std::time::Instant::now() - std::time::Duration::from_secs(10);
                 }
             });
@@ -813,10 +784,7 @@ impl AtlasApp {
                 ui.label(RichText::new(m).color(t.good));
             } else if !as_app {
                 ui.label(
-                    RichText::new(pick(
-                        "This copy runs inside Craft Anything, so macOS cannot list it by name. Step 1 makes a real app first.",
-                        "当前副本并非以独立应用运行，macOS 无法按名称列出它。请先通过第 1 步创建标准应用。",
-                    ))
+                    RichText::new(tr::embedded_copy())
                     .color(t.muted)
                     .size(12.0),
                 );
@@ -846,13 +814,10 @@ impl AtlasApp {
         let t = th();
         ui.horizontal_wrapped(|ui| {
             custom_only_checkbox(ui, &mut self.custom_only);
-            ui.checkbox(&mut self.include_inactive, pick("Include inactive conflicts", "包含未运行工具的潜在冲突"))
-                .on_hover_text(pick(
-                    "Show potential clashes involving tools that are not open. Active conflicts appear first.",
-                    "显示涉及未运行工具的潜在冲突。当前生效的冲突仍会排在最前。",
-                ));
+            ui.checkbox(&mut self.include_inactive, tr::include_inactive())
+                .on_hover_text(tr::inactive_tip());
             if !self.include_inactive {
-                ui.label(RichText::new(pick("Showing conflicts involving active tools.", "仅显示涉及当前运行中工具的冲突。")).size(12.5).color(t.muted));
+                ui.label(RichText::new(tr::active_only()).size(12.5).color(t.muted));
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -864,10 +829,10 @@ impl AtlasApp {
                 }
             }
             if self.show_kind[&Kind::Shared] {
-                ui.checkbox(&mut self.hide_standard, RichText::new(pick("Hide standard Mac keys (⌘C, ⌘V…)", "隐藏 Mac 标准快捷键（⌘C、⌘V…）")).size(12.5).color(t.muted));
+                ui.checkbox(&mut self.hide_standard, RichText::new(tr::hide_standard()).size(12.5).color(t.muted));
             }
             ui.add_space(6.0);
-            if ui.button(pick("Save as Markdown", "导出为 Markdown")).on_hover_text(pick("Write this clash list, with how to change each shortcut, to your Downloads folder.", "将当前冲突列表及修改指引保存到“下载”文件夹。")).clicked() {
+            if ui.button(tr::save_markdown()).on_hover_text(tr::save_conflicts_tip()).clicked() {
                 self.export_markdown();
             }
             if let Some(m) = &self.export_msg {
@@ -892,8 +857,8 @@ impl AtlasApp {
             if visible.is_empty() {
                 empty(
                     ui,
-                    pick("No conflicts match these filters.", "没有符合当前筛选条件的冲突。"),
-                    pick("Include inactive conflicts to inspect closed tools, choose another kind, or clear the filter box.", "可勾选“包含未运行工具的潜在冲突”、切换其他类型，或清空筛选框。"),
+                    tr::no_conflicts(),
+                    tr::adjust_conflict_filters(),
                 );
                 return;
             }
@@ -906,16 +871,16 @@ impl AtlasApp {
                 };
                 let title = match blocker {
                     Some(s) if s.estimated || self.is_idle(s) => {
-                        if is_zh() { format!("可能被 {} 拦截", s.app) } else { format!("May be blocked by {}", s.app) }
+                        tr::may_be_blocked_by(&s.app)
                     }
                     Some(s) => {
-                        if is_zh() { format!("被 {} 拦截", s.app) } else { format!("Blocked by {}", s.app) }
+                        tr::blocked_by(&s.app)
                     }
                     None => c.kind.title().to_string(),
                 };
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    let action_w = (ui.available_width() - MEMBER_FIXED).clamp(170.0, 520.0);
+                    let action_w = (ui.available_width() - MEMBER_FIXED).clamp(100.0, 520.0);
                     ui.horizontal_wrapped(|ui| {
                         let (r, _) = ui.allocate_exact_size(egui::vec2(3.0, 26.0), egui::Sense::hover());
                         ui.painter().rect_filled(r, 1.5, color);
@@ -923,28 +888,24 @@ impl AtlasApp {
                         if c.kind == Kind::SameModifier {
                             let m = mod_symbols(c.trigger.mods()).join("");
                             cap(ui, &m, t.sym(&m), 15.0);
-                            ui.label(medium(&c.label).size(14.0).color(t.text));
+                            ui.label(medium(tr::solo_modifier(mod_words(c.trigger.mods()))).size(14.0).color(t.text));
                         } else {
                             keycaps(ui, &c.trigger, 15.0);
                         }
                         ui.add_space(4.0);
                         pill(ui, &title, color);
                         if !c.active_now {
-                            pill(ui, pick("not active now", "当前未生效"), t.muted)
-                                .on_hover_text(pick("The required tools are not open together. This is a potential conflict.", "相关工具目前未同时运行，这是一个潜在冲突。"));
+                            pill(ui, tr::inactive(), t.muted)
+                                .on_hover_text(tr::inactive_detail());
                         }
                         if blocker.is_none() {
                             ui.add(egui::Label::new(RichText::new(c.kind.explain()).color(t.muted).size(12.5)).truncate());
                         }
                     });
                     if let Some(s) = blocker {
-                        let explain_block = if is_zh() {
-                            format!("当 {} 正在运行且启用了此全局快捷键时，它会先于下方应用的操作截获这组按键。", s.app)
-                        } else {
-                            format!("While {} is running with this system-wide shortcut enabled, it takes these keys before the app actions below.", s.app)
-                        };
+                        let explain_block = tr::blocker_explanation(&s.app);
                         ui.label(RichText::new(explain_block).color(t.muted).size(12.5));
-                        ui.label(RichText::new(pick("Use an app's menu, or change one of the shortcuts.", "请通过应用菜单点击执行，或修改其中一个快捷键。")).color(t.muted).size(12.5));
+                        ui.label(RichText::new(tr::use_menu()).color(t.muted).size(12.5));
                     }
                     ui.add_space(6.0);
                     let key = format!("{:?}{}{:?}", c.kind, c.label, c.members);
@@ -988,19 +949,13 @@ impl AtlasApp {
                             ui.horizontal_wrapped(|ui| {
                                 let (label, hover) = if any_clickable {
                                     (
-                                        pick("Click a free key to preview remap:", "点击空闲按键预览改绑："),
-                                        pick(
-                                            "No app or tool we could read uses these. Click one to preview moving a conflicting shortcut here.",
-                                            "已扫描的应用和工具均未使用这些组合键。点击即可预览将冲突项改绑到此按键。",
-                                        ),
+                                        tr::preview_free_key_prompt(),
+                                        tr::preview_free_tip(),
                                     )
                                 } else {
                                     (
-                                        pick("Free with the same modifier keys", "相同修饰键下的空闲按键"),
-                                        pick(
-                                            "No app or tool we could read uses these.",
-                                            "已扫描的应用和工具均未使用这些组合键。",
-                                        ),
+                                        tr::free_same_modifiers(),
+                                        tr::free_same_tip(),
                                     )
                                 };
                                 ui.label(RichText::new(label).color(t.muted).size(12.0)).on_hover_text(hover);
@@ -1025,12 +980,8 @@ impl AtlasApp {
                     }
                     if members.len() > 8 {
                         let txt = if open {
-                            pick("Show fewer", "收起").to_string()
-                        } else if is_zh() {
-                            format!("显示全部 {} 个应用", members.len())
-                        } else {
-                            format!("Show all {} apps", members.len())
-                        };
+                            tr::show_fewer().to_string()
+                        } else { tr::show_all_apps(&members.len()) };
                         if ui.link(RichText::new(txt).size(12.5).color(t.accent)).clicked() {
                             toggle = Some(key);
                         }
@@ -1061,8 +1012,8 @@ impl AtlasApp {
         let mut new_lookup: Option<String> = None;
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(semi(pick("Which apps use these keys?", "哪些应用在使用这组按键？")).size(16.0).color(t.text));
-            ui.label(RichText::new(pick("Type keys in words or symbols, or press Record and press the keys.", "输入按键名称或符号，或点击“录制”后直接按下快捷键。")).color(t.muted));
+            ui.label(semi(tr::lookup_title()).size(16.0).color(t.text));
+            ui.label(RichText::new(tr::lookup_hint()).color(t.muted));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let r = ui.add(
@@ -1076,7 +1027,7 @@ impl AtlasApp {
                     self.lookup_sel = None;
                 }
                 field = Some(r.id);
-                let rec = if self.recording { pick("Done", "完成") } else { pick("Record", "录制") };
+                let rec = if self.recording { tr::done() } else { tr::record() };
                 if ui.add(egui::Button::new(medium(rec)).selected(self.recording).min_size(egui::vec2(76.0, 34.0))).clicked() {
                     self.recording = !self.recording;
                     self.lookup_recorder = LookupRecorder::default();
@@ -1125,13 +1076,9 @@ impl AtlasApp {
                 ui.horizontal(|ui| {
                     // Accent, not red: red means a clash in this window.
                     dot(ui, t.accent);
-                    ui.label(RichText::new(pick("Press a shortcut or release a modifier to look it up.", "按下快捷键，或松开单个修饰键以查询。")).color(t.text2));
+                    ui.label(RichText::new(tr::record_tip()).color(t.text2));
                     if mods != 0 {
-                        let hold = if is_zh() {
-                            format!("正按住 {}", crate::keys::mod_symbols(mods).join(""))
-                        } else {
-                            format!("Holding {}", crate::keys::mod_symbols(mods).join(""))
-                        };
+                        let hold = tr::holding(&crate::keys::mod_symbols(mods).join(""));
                         ui.label(semi(hold).color(t.accent));
                     }
                 });
@@ -1139,7 +1086,7 @@ impl AtlasApp {
             }
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(pick("Try", "示例")).size(12.5).color(t.muted));
+                ui.label(RichText::new(tr::try_example()).size(12.5).color(t.muted));
                 for ex in ["cmd t", "cmd ,", "cmd a", "ctrl opt cmd left", "opt tab", "double option", "hold fn", "cmd space"] {
                     if ui.add(egui::Button::new(RichText::new(ex).size(12.0).color(t.text2)).small()).clicked() {
                         new_lookup = Some(ex.into());
@@ -1157,7 +1104,7 @@ impl AtlasApp {
         let query = match check_lookup(&self.lookup) {
             Ok(tr) => tr,
             Err(e) if e.is_empty() => {
-                empty(ui, pick("Type a key to look it up.", "输入按键以查询使用情况。"), pick("For example: cmd shift t", "例如：cmd shift t"));
+                empty(ui, tr::lookup_empty(), tr::lookup_example());
                 self.apply_lookup(new_lookup);
                 return;
             }
@@ -1168,10 +1115,7 @@ impl AtlasApp {
                     let r = ui.label(semi(&e).size(14.5).color(t.warn));
                     ui.ctx().accesskit_node_builder(r.id, |n| n.set_live(egui::accesskit::Live::Polite));
                     ui.label(
-                        RichText::new(pick(
-                            "Use modifier words (cmd, shift, opt, ctrl, fn) and one key, for example t, space, left, or f5.",
-                            "请使用修饰键名称（cmd、shift、opt、ctrl、fn）和一个主键，例如 t、space、left 或 f5。",
-                        ))
+                        RichText::new(tr::lookup_syntax())
                         .color(t.muted),
                     );
                 });
@@ -1196,63 +1140,37 @@ impl AtlasApp {
         };
         let mode_only = n > 0 && enabled().all(|s| s.scope == Scope::Mode);
         let (msg, col) = if self.custom_only && hits.is_empty() {
-            (pick("No custom shortcuts match these keys.", "没有自定义快捷键匹配这组按键。").to_string(), t.shared)
+            (tr::no_custom_matches().to_string(), t.shared)
         } else if self.custom_only {
-            let text = if is_zh() {
-                format!("匹配到 {} 个自定义快捷键。", hits.len())
-            } else {
-                let noun = if hits.len() == 1 { "shortcut" } else { "shortcuts" };
-                format!("{} matching custom {noun}.", hits.len())
-            };
+            let text = if hits.len() == 1 { tr::matching_custom_shortcut(&hits.len()) } else { tr::matching_custom_shortcuts(&hits.len()) };
             (text, t.shared)
         } else if modifiers_only && hits.is_empty() {
-            (pick("No app or tool we could read uses just these modifier keys.", "已扫描的应用和工具均未单独使用这些修饰键。").to_string(), t.good)
+            (tr::modifiers_unused().to_string(), t.good)
         } else if modifiers_only {
             let count = hits.len();
-            let text = if is_zh() {
-                format!("匹配到 {count} 个快捷键。")
-            } else {
-                let noun = if count == 1 { "shortcut" } else { "shortcuts" };
-                format!("{count} matching {noun}.")
-            };
+            let text = if count == 1 { tr::matching_shortcut(&count) } else { tr::matching_shortcuts(&count) };
             (text, t.shared)
         } else if hits.is_empty() {
-            (pick("Free: no app or tool we could read uses these keys.", "空闲：已扫描的应用和工具均未使用这组按键。").to_string(), t.good)
+            (tr::free_keys().to_string(), t.good)
         } else if globals.len() >= 2 {
-            let text = if is_zh() {
-                format!("冲突：有 {} 个全局快捷键占用了这组按键。", globals.len())
-            } else {
-                format!("Clash: {} system-wide shortcuts want these keys.", globals.len())
-            };
+            let text = tr::global_clash(&globals.len());
             (text, t.clash)
         } else if enabled().any(|s| s.scope != Scope::Mode && s.app_context.is_some()) {
-            (pick("These keys have app-specific rules. See where each shortcut works below.", "这组按键有特定应用的生效规则，请在下方查看各自的生效范围。").to_string(), t.shared)
+            (tr::app_rules().to_string(), t.shared)
         } else if globals.len() == 1 && n >= 2 {
-            (pick("A system-wide shortcut takes these keys before any app sees them.", "某个全局快捷键会先于应用截获这组按键。").to_string(), t.blocks)
+            (tr::global_priority().to_string(), t.blocks)
         } else if n == 0 {
-            (pick("Only shortcuts that are turned off use these keys.", "仅有已关闭的快捷键使用这组按键。").to_string(), t.shared)
+            (tr::disabled_only().to_string(), t.shared)
         } else if globals.len() == 1 {
-            let text = if is_zh() {
-                format!("全局：{} 会在所有应用中接管这组按键。", names(Scope::Global))
-            } else {
-                format!("System-wide: {} takes these keys in every app.", names(Scope::Global))
-            };
+            let text = tr::global_owner(&names(Scope::Global));
             (text, t.shared)
         } else if mode_only {
-            let text = if is_zh() {
-                format!("仅在 {} 的特定模式内生效。", names(Scope::Mode))
-            } else {
-                format!("Works only inside a mode of {}.", names(Scope::Mode))
-            };
+            let text = tr::mode_owner(&names(Scope::Mode));
             (text, t.shared)
         } else if n == 1 {
-            (pick("Used by 1 app, only while it is in front.", "由 1 个应用使用，仅在处于前台时生效。").to_string(), t.shared)
+            (tr::one_app_only().to_string(), t.shared)
         } else {
-            let text = if is_zh() {
-                format!("由 {n} 个应用共用，各自仅在处于前台时生效。")
-            } else {
-                format!("Used by {n} apps, each only while it is in front.")
-            };
+            let text = tr::shared_count(&n);
             (text, t.shared)
         };
         // VoiceOver reads the verdict once typing stops, not at each letter.
@@ -1292,13 +1210,10 @@ impl AtlasApp {
                 });
             });
             if self.custom_only && hits.is_empty() {
-                ui.label(RichText::new(pick("Turn off Custom only to check all shortcuts.", "关闭“仅自定义”以检查全部快捷键。")).color(t.muted));
+                ui.label(RichText::new(tr::check_all()).color(t.muted));
             } else if hits.is_empty() {
                 ui.label(
-                    RichText::new(pick(
-                        "Apps whose menus are built only in code can still use them. Open such an app and scan again with live menus on.",
-                        "仅通过代码动态构建菜单的应用仍可能使用这组按键。打开此类应用并在开启实时菜单后重新扫描即可检查。",
-                    ))
+                    RichText::new(tr::unknown_menus())
                     .color(t.muted),
                 );
             }
@@ -1306,24 +1221,20 @@ impl AtlasApp {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     if !near.is_empty() {
-                        ui.label(RichText::new(pick("Also used:", "相近组合：")).size(12.5).color(t.muted));
+                        ui.label(RichText::new(tr::also_used()).size(12.5).color(t.muted));
                         for (tr, k) in &near {
-                            let text = if is_zh() {
-                                format!("{}  {k} 个应用", trigger_text(tr))
-                            } else {
-                                format!("{}  {k} {}", trigger_text(tr), if *k == 1 { "app" } else { "apps" })
-                            };
-                            if ui.add(egui::Button::new(RichText::new(text).size(12.0).color(t.text2)).small()).on_hover_text(pick("Look up these keys", "查询这组按键")).clicked() {
+                            let text = if *k == 1 { tr::one_app_key(&trigger_text(tr), &k) } else { tr::many_app_key(&trigger_text(tr), &k) };
+                            if ui.add(egui::Button::new(RichText::new(text).size(12.0).color(t.text2)).small()).on_hover_text(tr::lookup_action()).clicked() {
                                 new_lookup = Some(typed_text(tr));
                             }
                         }
                     }
                     if !free.is_empty() {
                         ui.add_space(10.0);
-                        ui.label(RichText::new(pick("Free with the same modifier keys:", "相同修饰键下的空闲按键：")).size(12.5).color(t.muted))
-                            .on_hover_text(pick("No app or tool we could read uses these.", "已扫描的应用和工具均未使用这些组合键。"));
+                        ui.label(RichText::new(tr::free_modifiers_heading()).size(12.5).color(t.muted))
+                            .on_hover_text(tr::free_same_tip());
                         for f in &free {
-                            if ui.add(egui::Button::new(RichText::new(trigger_text(f)).size(12.0).color(t.good)).small()).on_hover_text(pick("Look up these keys", "查询这组按键")).clicked() {
+                            if ui.add(egui::Button::new(RichText::new(trigger_text(f)).size(12.0).color(t.good)).small()).on_hover_text(tr::lookup_action()).clicked() {
                                 new_lookup = Some(typed_text(f));
                             }
                         }
@@ -1414,23 +1325,20 @@ impl AtlasApp {
         let (mut scope_v, mut only_v) = (scope, only);
         let mut export = None;
         let mut rows: Vec<&Shortcut> = ui.horizontal(|ui| {
-            ui.label(RichText::new(pick("Works", "范围")).size(12.5).color(t.muted));
+            ui.label(RichText::new(tr::works()).size(12.5).color(t.muted));
             segmented(
                 ui,
                 &mut scope_v,
                 &[
-                    (ScopeFilter::All, pick("All", "全部"), ""),
-                    (ScopeFilter::Global, pick("System-wide", "全局"), pick("Works in every app", "在所有应用中生效")),
-                    (ScopeFilter::App, pick("In apps", "应用内"), pick("Works only while its app is in front", "仅在该应用处于前台时生效")),
-                    (ScopeFilter::Mode, pick("In a mode", "模式内"), pick("Works only in a mode of a tool, such as an AeroSpace mode", "仅在工具的特定模式内生效，例如 AeroSpace 模式")),
+                    (ScopeFilter::All, tr::all(), ""),
+                    (ScopeFilter::Global, tr::system_wide(), tr::global_tip()),
+                    (ScopeFilter::App, tr::in_apps(), tr::app_tip()),
+                    (ScopeFilter::Mode, tr::in_a_mode(), tr::mode_tip()),
                 ],
             );
             ui.add_space(10.0);
-            ui.checkbox(&mut only_v, RichText::new(pick("Only my apps", "仅我的应用")).size(12.5))
-                .on_hover_text(pick(
-                    "Apps that are open now or had presses in the last 30 days, with macOS, key remappers, and tools without an app.",
-                    "仅显示当前运行中或过去 30 天使用过的应用，以及 macOS、改键工具和无独立应用窗口的工具。",
-                ));
+            ui.checkbox(&mut only_v, RichText::new(tr::only_my_apps()).size(12.5))
+                .on_hover_text(tr::my_apps_tip());
             custom_only_checkbox(ui, &mut self.custom_only);
             let rows: Vec<_> = self.data.shortcuts.iter()
                 .filter(|s| scope_v.keeps(s))
@@ -1439,12 +1347,12 @@ impl AtlasApp {
                 .filter(|s| search.matches(s))
                 .collect();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.menu_button(pick("Export", "导出"), |ui| {
-                    if ui.button(pick("Save as Markdown", "导出为 Markdown")).on_hover_text(pick("These rows, as a table, in your Downloads folder", "将当前列表以表格形式保存到“下载”文件夹")).clicked() {
+                ui.menu_button(tr::export(), |ui| {
+                    if ui.button(tr::save_markdown()).on_hover_text(tr::markdown_tip()).clicked() {
                         export = Some(false);
                         ui.close();
                     }
-                    if ui.button(pick("Save as CSV", "导出为 CSV")).on_hover_text(pick("These rows, for a spreadsheet, in your Downloads folder", "将当前列表以 CSV 格式保存到“下载”文件夹")).clicked() {
+                    if ui.button(tr::save_csv()).on_hover_text(tr::csv_tip()).clicked() {
                         export = Some(true);
                         ui.close();
                     }
@@ -1463,9 +1371,9 @@ impl AtlasApp {
         self.only_mine = only_v;
         if rows.is_empty() {
             if self.custom_only {
-                empty(ui, pick("No custom shortcuts match.", "没有匹配的自定义快捷键。"), pick("Change the other filters or turn off Custom only.", "请调整其他筛选条件，或关闭“仅自定义”。"));
+                empty(ui, tr::no_custom_shortcuts(), tr::adjust_custom_filters());
             } else {
-                empty(ui, pick("No shortcuts match.", "没有匹配的快捷键。"), pick("Clear the filter box, choose All under Works, or turn off Only my apps.", "请清空筛选框、将范围切回“全部”，或关闭“仅我的应用”。"));
+                empty(ui, tr::no_shortcuts(), tr::adjust_filters());
             }
             return;
         }
@@ -1589,12 +1497,12 @@ impl AtlasApp {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.app_filter)
                                 .id(filter_id)
-                                .hint_text(pick("Find an app", "查找应用"))
+                                .hint_text(tr::find_app())
                                 .margin(egui::Margin::symmetric(9, 5))
                                 .desired_width(f32::INFINITY),
                         )
                     }).inner;
-                    let r = r.on_hover_text(pick("⌘F. ↑ and ↓ move through the list.", "⌘F 聚焦，↑ 和 ↓ 上下切换应用。"));
+                    let r = r.on_hover_text(tr::list_navigation());
                     if self.focus_search {
                         self.focus_search = false;
                         r.request_focus();
@@ -1602,14 +1510,14 @@ impl AtlasApp {
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
                         ui.add_space(4.0);
-                        ui.label(RichText::new(pick("Sort", "排序")).size(12.0).color(t.muted));
+                        ui.label(RichText::new(tr::sort()).size(12.0).color(t.muted));
                         segmented(
                             ui,
                             &mut self.app_sort,
                             &[
-                                (AppSort::Name, pick("Name", "名称"), pick("By name", "按名称排序")),
-                                (AppSort::Count, pick("Shortcuts", "数量"), pick("Most shortcuts first", "按快捷键数量从多到少")),
-                                (AppSort::Use, pick("Use", "频率"), pick("Most presses in the last 30 days first (Use counter)", "按过去 30 天使用次数从多到少")),
+                                (AppSort::Name, tr::name(), tr::by_name()),
+                                (AppSort::Count, tr::shortcut_column(), tr::most_shortcuts()),
+                                (AppSort::Use, tr::use_column(), tr::most_presses()),
                             ],
                         );
                     });
@@ -1617,7 +1525,7 @@ impl AtlasApp {
                     egui::ScrollArea::vertical().id_salt("app-list").auto_shrink([false, false]).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
                         let (open_rows, closed_rows): (Vec<&AppEntry>, Vec<&AppEntry>) = visible.iter().partition(|r| r.open);
-                        for (title, part) in [(pick("Open now", "运行中"), open_rows), (pick("Not open", "未运行"), closed_rows)] {
+                        for (title, part) in [(tr::open_group(), open_rows), (tr::closed_group(), closed_rows)] {
                             if part.is_empty() {
                                 continue;
                             }
@@ -1641,11 +1549,11 @@ impl AtlasApp {
                             ui.add_space(12.0);
                             ui.horizontal(|ui| {
                                 ui.add_space(4.0);
-                                ui.label(overline(pick("No shortcuts found yet", "暂未发现快捷键")));
+                                ui.label(overline(tr::no_shortcuts_yet()));
                             });
                             ui.horizontal(|ui| {
                                 ui.add_space(4.0);
-                                ui.label(RichText::new(pick("Open the app once while live menus are on.", "开启实时菜单后打开该应用一次即可读取。")).color(t.muted).size(11.5));
+                                ui.label(RichText::new(tr::open_once()).color(t.muted).size(11.5));
                             });
                             ui.add_space(2.0);
                             for a in none.iter().filter(|a| f.is_empty() || a.name.to_lowercase().contains(&f)) {
@@ -1680,18 +1588,10 @@ impl AtlasApp {
                         ui.label(RichText::new(browse_count(items.len(), custom_only)).color(t.muted));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if b.contains('.') && b != crate::sources::MACOS {
-                                let r = ui.add_enabled(running, egui::Button::new(medium(pick("Open in Peek", "在 Peek 中打开"))));
-                                let disabled_tip = if is_zh() {
-                                    format!("请先打开 {name}。Peek 会在运行中的应用中执行快捷键。")
-                                } else {
-                                    format!("Open {name} first. Peek runs shortcuts in the open app.")
-                                };
+                                let r = ui.add_enabled(running, egui::Button::new(medium(tr::open_in_peek())));
+                                let disabled_tip = tr::open_before_peek(&name);
                                 let tip = if running {
-                                    if is_zh() {
-                                        format!("为 {name} 打开 Peek，可直接从中触发快捷键。")
-                                    } else {
-                                        format!("Show Peek for {name}. From Peek you can run a shortcut in {name}.")
-                                    }
+                                    tr::show_peek(&name)
                                 } else {
                                     disabled_tip.clone()
                                 };
@@ -1699,7 +1599,7 @@ impl AtlasApp {
                                     open_peek = Some(b.clone());
                                 }
                             }
-                            let filter_hint = if is_zh() { format!("筛选 {name}") } else { format!("Filter {name}") };
+                            let filter_hint = tr::filter(&name);
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.pane_filter)
                                     .hint_text(filter_hint)
@@ -1711,14 +1611,10 @@ impl AtlasApp {
                     // Row 2: the held keys and how they pick rows.
                     ui.horizontal(|ui| {
                         if held != 0 {
-                            let hold = if is_zh() {
-                                format!("正按住 {}", crate::keys::mod_symbols(held).join(""))
-                            } else {
-                                format!("Holding {}", crate::keys::mod_symbols(held).join(""))
-                            };
+                            let hold = tr::holding(&crate::keys::mod_symbols(held).join(""));
                             ui.label(semi(hold).color(t.accent));
                         } else {
-                            ui.label(RichText::new(pick("Hold ⌃ ⌥ ⇧ ⌘ to highlight", "按住 ⌃ ⌥ ⇧ ⌘ 高亮匹配项")).color(t.muted).size(12.0));
+                            ui.label(RichText::new(tr::hold_hint()).color(t.muted).size(12.0));
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), crate::panel::mode_picker);
                     });
@@ -1745,7 +1641,7 @@ impl AtlasApp {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(semi(pick("Where shortcuts were read from", "快捷键扫描来源")).size(16.0).color(t.text));
+                ui.label(semi(tr::source_title()).size(16.0).color(t.text));
                 ui.add_space(6.0);
                 egui::Grid::new("src").num_columns(4).min_col_width(8.0).spacing([12.0, 8.0]).show(ui, |ui| {
                     for n in &self.data.notes {
@@ -1758,9 +1654,9 @@ impl AtlasApp {
                     }
                     if self.scanning {
                         ui.spinner();
-                        ui.label(medium(pick("App code and live menus", "应用代码和实时菜单")).color(t.text));
+                        ui.label(medium(tr::code_and_menus()).color(t.text));
                         ui.label("");
-                        ui.label(RichText::new(pick("still reading…", "正在读取…")).color(t.muted));
+                        ui.label(RichText::new(tr::still_reading()).color(t.muted));
                         ui.end_row();
                     }
                 });
@@ -1769,45 +1665,30 @@ impl AtlasApp {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui
-                            .button(pick("Open Full Disk Access settings", "打开完全磁盘访问权限设置"))
-                            .on_hover_text(pick(
-                                "Turn on Keyclash in the list, then press \"Scan again\". Keyclash only reads the settings files. It works without this permission, but it then cannot see the hotkeys of sandboxed apps.",
-                                "在列表中开启 Keyclash，然后点击“重新扫描”。Keyclash 仅读取设置文件；不开启也可正常使用，但无法读取沙盒应用的快捷键。",
-                            ))
+                            .button(tr::full_disk_access())
+                            .on_hover_text(tr::disk_access_help())
                             .clicked()
                         {
                             let _ = std::process::Command::new("/usr/bin/open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles").spawn();
                         }
-                        ui.label(RichText::new(pick("Optional. It adds the hotkeys of sandboxed apps to the list.", "可选。开启后可补充读取沙盒应用的快捷键。")).size(12.5).color(t.muted));
+                        ui.label(RichText::new(tr::disk_access_optional()).size(12.5).color(t.muted));
                     });
                 }
             });
             ui.add_space(4.0);
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(semi(pick("What this cannot see", "以下内容无法被扫描")).size(16.0).color(t.text));
+                ui.label(semi(tr::limitations()).size(16.0).color(t.text));
                 ui.add_space(4.0);
                 for line in [
-                    pick(
-                        "Menus that an app builds only in its code (SwiftUI, Chrome, many Microsoft apps) until the app runs and live menus are allowed.",
-                        "仅在代码中动态构建的菜单（如 SwiftUI、Chrome、许多 Microsoft 应用），需要应用处于运行状态且已开启实时菜单权限才能读取。",
-                    ),
-                    pick(
-                        "Hotkeys that apps keep in their own databases (for example Raycast) or in sandboxed settings macOS does not share.",
-                        "应用保存在自有数据库中的快捷键，或 macOS 未共享的沙盒设置文件。",
-                    ),
-                    pick(
-                        "Shortcuts inside web pages and terminal programs.",
-                        "网页内容及终端程序内部的快捷键。",
-                    ),
-                    pick(
-                        "Items marked \"guess\" come from app code or known defaults, not from your settings.",
-                        "标注为“推测”的项目来自应用代码或已知默认配置，而非你的个人设置。",
-                    ),
+                    tr::code_only_menus(),
+                    tr::unreadable_hotkeys(),
+                    tr::web_shortcuts(),
+                    tr::guess_explanation(),
                 ] {
                     ui.horizontal_top(|ui| {
                         dot(ui, t.faint);
-                        ui.label(RichText::new(line).color(t.text2));
+                        ui.add(egui::Label::new(RichText::new(line).color(t.text2)).wrap());
                     });
                 }
             });
@@ -1815,9 +1696,14 @@ impl AtlasApp {
     }
 }
 
-/// Width of the fixed columns of a member row, with the gaps between all six columns.
-const MEMBER_GAP: f32 = 14.0;
-const MEMBER_FIXED: f32 = 170.0 + 100.0 + 140.0 + 92.0 + 120.0 + 5.0 * MEMBER_GAP;
+// Reserve space for the longest translated fix links before assigning the action column.
+const MEMBER_GAP: f32 = 10.0;
+const MEMBER_APP: f32 = 150.0;
+const MEMBER_SCOPE: f32 = 120.0;
+const MEMBER_SOURCE: f32 = 120.0;
+const MEMBER_STATUS: f32 = 92.0;
+const MEMBER_FIX: f32 = 166.0;
+const MEMBER_FIXED: f32 = MEMBER_APP + MEMBER_SCOPE + MEMBER_SOURCE + MEMBER_STATUS + MEMBER_FIX + 5.0 * MEMBER_GAP;
 
 /// A count with its label, in the header.
 fn stat(ui: &mut egui::Ui, n: usize, label: &str, color: Color32) {
@@ -1856,9 +1742,9 @@ fn empty(ui: &mut egui::Ui, title: &str, hint: &str) {
 fn app_pane_owner<'a>(ui: &mut egui::Ui, visible: &[&AppEntry], selected: Option<&'a str>, custom_only: bool) -> Option<&'a str> {
     if !visible.is_empty() { return selected; }
     if custom_only {
-        empty(ui, pick("No matching apps with custom shortcuts.", "没有包含自定义快捷键的匹配应用。"), pick("Clear Find an app or turn off Custom only.", "请清空应用查找框，或关闭“仅自定义”。"));
+        empty(ui, tr::no_custom_apps(), tr::adjust_app_filters());
     } else {
-        empty(ui, pick("No matching apps.", "没有匹配的应用。"), pick("Clear Find an app to see available shortcuts.", "清空应用查找框以查看全部可用快捷键。"));
+        empty(ui, tr::no_apps(), tr::clear_app_search());
     }
     None
 }
@@ -1867,11 +1753,7 @@ fn app_pane_owner<'a>(ui: &mut egui::Ui, visible: &[&AppEntry], selected: Option
 fn app_row(ui: &mut egui::Ui, name: &str, n: usize, running: bool, selected: bool) -> egui::Response {
     let t = th();
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
-    let spoken = if is_zh() {
-        format!("{name}，{n} 个快捷键，{}", if running { "运行中" } else { "未运行" })
-    } else {
-        format!("{name}, {n} shortcuts, {}", if running { "open now" } else { "not open" })
-    };
+    let spoken = tr::app_summary(&name, &n, &if running { tr::open_now() } else { tr::not_open() });
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &spoken));
     if ui.is_rect_visible(rect) {
         if selected {
@@ -1893,7 +1775,7 @@ fn app_row(ui: &mut egui::Ui, name: &str, n: usize, running: bool, selected: boo
         }
     }
     theme::focus_ring(ui, &resp, 7);
-    resp.on_hover_text(if running { pick("Open now", "运行中") } else { pick("Not open now", "当前未运行") })
+    resp.on_hover_text(if running { tr::open_group() } else { tr::not_open_now() })
 }
 
 /// Where a shortcut works: a tag for system-wide, plain words for the rest.
@@ -1901,29 +1783,21 @@ fn scope_tag(ui: &mut egui::Ui, s: &Shortcut) {
     let t = th();
     match (s.scope, &s.app_context) {
         (Scope::Global, Some(AppContext::Except(apps))) => {
-            let tip = if is_zh() {
-                format!("在除 {} 以外的所有应用中生效。", apps.join("、"))
-            } else {
-                format!("Works in all apps except {}.", apps.join(", "))
-            };
-            pill(ui, pick("Global except", "全局（排除部分）"), t.accent).on_hover_text(tip);
+            let tip = tr::works_except(&apps.join(tr::list_separator()));
+            pill(ui, tr::global_except(), t.accent).on_hover_text(tip);
         }
         (Scope::App, Some(AppContext::Only(apps))) => {
-            let tip = if is_zh() {
-                format!("仅在以下应用处于前台时生效：{}", apps.join("、"))
-            } else {
-                format!("Works only while one of these apps is in front. {}", apps.join(", "))
-            };
-            ui.label(RichText::new(pick("Selected apps", "指定应用")).color(t.muted).size(12.0)).on_hover_text(tip);
+            let tip = tr::works_only(&apps.join(tr::list_separator()));
+            ui.label(RichText::new(tr::selected_apps()).color(t.muted).size(12.0)).on_hover_text(tip);
         }
         (Scope::Global, _) => {
-            pill(ui, pick("System-wide", "全局"), t.accent).on_hover_text(pick("Works in every app.", "在所有应用中生效。"));
+            pill(ui, tr::system_wide(), t.accent).on_hover_text(tr::works_everywhere());
         }
         (Scope::App, _) => {
-            ui.label(RichText::new(pick("In app", "应用内")).color(t.muted).size(12.0)).on_hover_text(pick("Works only while this app is in front.", "仅在该应用处于前台时生效。"));
+            ui.label(RichText::new(tr::in_app()).color(t.muted).size(12.0)).on_hover_text(tr::foreground_only());
         }
         (Scope::Mode, _) => {
-            ui.label(RichText::new(pick("In a mode", "模式内")).color(t.muted).size(12.0));
+            ui.label(RichText::new(tr::in_a_mode()).color(t.muted).size(12.0));
         }
     }
 }
@@ -1931,7 +1805,7 @@ fn scope_tag(ui: &mut egui::Ui, s: &Shortcut) {
 fn member_row(ui: &mut egui::Ui, s: &Shortcut, show_keys: bool, idle: bool, action_w: f32, can_remap: bool) -> Option<RowAct> {
     let t = th();
     let fg = if s.enabled { t.text } else { t.muted };
-    fixed(ui, 170.0, |ui| {
+    fixed(ui, MEMBER_APP, |ui| {
         crate::icons::show(ui, s.bundle.as_deref(), &s.app, 18.0);
         ui.add(egui::Label::new(semi(&s.app).color(fg)).truncate());
     });
@@ -1939,40 +1813,33 @@ fn member_row(ui: &mut egui::Ui, s: &Shortcut, show_keys: bool, idle: bool, acti
         if show_keys {
             keycaps(ui, &s.trigger, 11.5);
         }
-        ui.add(egui::Label::new(RichText::new(&s.action).color(fg)).truncate()).on_hover_text(&s.action);
+        ui.add(egui::Label::new(RichText::new(s.display_action()).color(fg)).truncate()).on_hover_text(s.display_action());
     });
-    fixed(ui, 100.0, |ui| scope_tag(ui, s));
-    fixed(ui, 140.0, |ui| {
-        ui.add(egui::Label::new(RichText::new(s.source_label()).color(t.muted).size(12.0)).truncate()).on_hover_text(&s.detail);
+    fixed(ui, MEMBER_SCOPE, |ui| scope_tag(ui, s));
+    fixed(ui, MEMBER_SOURCE, |ui| {
+        ui.add(egui::Label::new(RichText::new(s.source_label()).color(t.muted).size(12.0)).truncate()).on_hover_text(s.display_detail());
     });
-    fixed(ui, 92.0, |ui| {
+    fixed(ui, MEMBER_STATUS, |ui| {
         if s.estimated {
             guess_tag(ui);
         }
         if !s.enabled {
-            ui.label(RichText::new(pick("off", "已关闭")).color(t.muted).size(11.5));
+            ui.label(RichText::new(tr::off_status()).color(t.muted).size(11.5));
         }
         if idle {
-            ui.label(RichText::new(pick("not open", "未运行")).color(t.muted).size(11.5))
-                .on_hover_text(pick("This app is not open now. Its keys only work while it runs.", "此应用目前未运行，其快捷键仅在运行时生效。"));
+            ui.label(RichText::new(tr::not_open()).color(t.muted).size(11.5))
+                .on_hover_text(tr::idle_tip());
         }
     });
     // Where to change it (safe in-app Remap button when supported, else manual fallback link).
     let fix = crate::fix::fix_for(s);
     let mut act = None;
-    ui.horizontal(|ui| {
+    fixed(ui, MEMBER_FIX, |ui| {
         if can_remap {
             let remap_btn = ui
-                .small_button(pick("Remap…", "改绑…"))
-                .on_hover_text(pick(
-                    "Preview exact change, apply safely with backup, and undo anytime",
-                    "预览确切变更，安全写入并保留备份，随时可撤销",
-                ));
-            let spoken = if is_zh() {
-                format!("改绑 {} 的 {}", s.app, s.action)
-            } else {
-                format!("Remap {}: {}", s.app, s.action)
-            };
+                .small_button(tr::remap())
+                .on_hover_text(tr::backup_tip());
+            let spoken = tr::remap_action(&s.app, s.display_action());
             ui.ctx().accesskit_node_builder(remap_btn.id, |n| {
                 n.set_label(spoken);
             });
@@ -2002,8 +1869,8 @@ pub const GUESS_W: f32 = 46.0;
 /// The tag for a shortcut read from app code or a known default. Every list uses this one style.
 pub fn guess_tag(ui: &mut egui::Ui) -> egui::Response {
     let t = th();
-    ui.add(egui::Label::new(RichText::new(pick("guess", "推测")).color(t.warn).size(11.5)).selectable(false))
-        .on_hover_text(pick("Read from app code or a known default, not from your settings.", "来自应用代码或已知默认配置，并非读取自你的设置。"))
+    ui.add(egui::Label::new(RichText::new(tr::guess()).color(t.warn).size(11.5)).selectable(false))
+        .on_hover_text(tr::guess_tip())
 }
 
 /// The text size of the shortcut lists: the Peek size, so ⌘ + and ⌘ − change both.
@@ -2015,18 +1882,17 @@ fn list_font() -> f32 {
 const LOOKUP_SETTLE_SECS: f32 = 0.6;
 
 fn custom_only_checkbox(ui: &mut egui::Ui, custom_only: &mut bool) -> egui::Response {
-    ui.checkbox(custom_only, RichText::new(pick("Custom only", "仅自定义")).size(12.5))
-        .on_hover_text(pick("Show shortcuts from user settings, config files, and key remappers.", "仅显示来自用户设置、配置文件与改键工具的快捷键。"))
+    ui.checkbox(custom_only, RichText::new(tr::custom_only()).size(12.5))
+        .on_hover_text(tr::custom_tip())
 }
 
 fn browse_count(count: usize, custom_only: bool) -> String {
-    if is_zh() {
-        let custom = if custom_only { "自定义" } else { "" };
-        return format!("{} 个{custom}快捷键", num(count));
+    match (custom_only, count) {
+        (true, 1) => tr::custom_shortcut(&num(count)),
+        (true, _) => tr::custom_shortcuts(&num(count)),
+        (false, 1) => tr::shortcut(&num(count)),
+        (false, _) => tr::shortcuts(&num(count)),
     }
-    let custom = if custom_only { " custom" } else { "" };
-    let noun = if count == 1 { "shortcut" } else { "shortcuts" };
-    format!("{}{custom} {noun}", num(count))
 }
 
 /// Other modifier keys with the same key, and how many apps use each: ⌘T and ⌥⌘T for ⇧⌘T.
@@ -2100,22 +1966,22 @@ fn sort_rows(rows: &mut Vec<&Shortcut>, col: SortCol, desc: bool) {
 
 fn works_word(s: &Shortcut) -> &'static str {
     match (s.scope, &s.app_context) {
-        (Scope::Global, Some(AppContext::Except(_))) => pick("Global except", "全局（排除部分）"),
-        (Scope::App, Some(AppContext::Only(_))) => pick("Selected apps", "指定应用"),
-        (Scope::Global, _) => pick("System-wide", "全局"),
-        (Scope::App, _) => pick("In app", "应用内"),
-        (Scope::Mode, _) => pick("In a mode", "模式内"),
+        (Scope::Global, Some(AppContext::Except(_))) => tr::global_except(),
+        (Scope::App, Some(AppContext::Only(_))) => tr::selected_apps(),
+        (Scope::Global, _) => tr::system_wide(),
+        (Scope::App, _) => tr::in_app(),
+        (Scope::Mode, _) => tr::in_a_mode(),
     }
 }
 
 /// The rows as a Markdown table.
 fn list_markdown(rows: &[&Shortcut]) -> String {
     let cell = |s: &str| s.replace('|', "\\|");
-    let mut out = format!("# Keyclash shortcuts\n\n{} shortcuts.\n\n| Keys | App | Action | Works | Found in |\n|---|---|---|---|---|\n", rows.len());
+    let mut out = format!("# {}\n\n{}.\n\n| {} | {} | {} | {} | {} |\n|---|---|---|---|---|\n", tr::list_title(), tr::shortcuts(rows.len()), tr::keys(), tr::app(), tr::action(), tr::works(), tr::found_in());
     for s in rows {
-        let works = if s.enabled { works_word(s) } else { "Off" };
-        let found = if s.estimated { format!("{} (guess)", s.source_label()) } else { s.source_label().to_string() };
-        out.push_str(&format!("| {} | {} | {} | {} | {} |\n", cell(&trigger_text(&s.trigger)), cell(&s.app), cell(&s.action), works, cell(&found)));
+        let works = if s.enabled { works_word(s) } else { tr::off() };
+        let found = if s.estimated { format!("{} ({})", s.source_label(), tr::guess()) } else { s.source_label().to_string() };
+        out.push_str(&format!("| {} | {} | {} | {} | {} |\n", cell(&trigger_text(&s.trigger)), cell(&s.app), cell(s.display_action()), works, cell(&found)));
     }
     out
 }
@@ -2123,18 +1989,18 @@ fn list_markdown(rows: &[&Shortcut]) -> String {
 /// The rows as CSV, for a spreadsheet.
 fn list_csv(rows: &[&Shortcut]) -> String {
     let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
-    let mut out = String::from("Keys,Key words,App,Action,Works,Found in,Guess,On\n");
+    let mut out = format!("{}\n", [tr::keys(),tr::key_words(),tr::app(),tr::action(),tr::works(),tr::found_in(),tr::estimated(),tr::enabled()].join(","));
     for s in rows {
         out.push_str(&format!(
             "{},{},{},{},{},{},{},{}\n",
             q(&trigger_text(&s.trigger)),
             q(&typed_text(&s.trigger)),
             q(&s.app),
-            q(&s.action),
+            q(s.display_action()),
             works_word(s),
             q(s.source_label()),
-            if s.estimated { "yes" } else { "no" },
-            if s.enabled { "yes" } else { "no" },
+            if s.estimated { tr::yes() } else { tr::no() },
+            if s.enabled { tr::yes() } else { tr::no() },
         ));
     }
     out
@@ -2146,10 +2012,10 @@ fn save_download(name: &str, text: &str) -> String {
     match std::fs::write(&path, text) {
         Ok(()) => {
             let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(&path).spawn();
-            if is_zh() { format!("已保存到 {}", path.display()) } else { format!("Saved {}", path.display()) }
+            tr::saved(&path.display())
         }
         Err(e) => {
-            if is_zh() { format!("无法保存到 {}：{e}", path.display()) } else { format!("Could not save {}: {e}", path.display()) }
+            tr::save_failed(&path.display(), &e)
         }
     }
 }
@@ -2192,14 +2058,14 @@ impl ListCols {
     fn names(&self) -> Vec<(&'static str, f32, Option<SortCol>)> {
         let mut v = Vec::new();
         if let Some(w) = self.keys {
-            v.push((pick("Keys", "按键"), w, Some(SortCol::Keys)));
+            v.push((tr::keys(), w, Some(SortCol::Keys)));
         }
-        v.push((pick("App", "应用"), self.app, Some(SortCol::App)));
-        v.push((pick("Action", "操作"), self.action, Some(SortCol::Action)));
+        v.push((tr::app(), self.app, Some(SortCol::App)));
+        v.push((tr::action(), self.action, Some(SortCol::Action)));
         if let Some(w) = self.works {
-            v.push((pick("Works", "范围"), w, Some(SortCol::Works)));
+            v.push((tr::works(), w, Some(SortCol::Works)));
         }
-        v.push((pick("Found in", "来源"), self.found, Some(SortCol::Found)));
+        v.push((tr::found_in(), self.found, Some(SortCol::Found)));
         v.push(("", self.fix, None));
         v
     }
@@ -2226,14 +2092,14 @@ fn list_header(ui: &mut egui::Ui, c: &ListCols, mut sort: Option<(&mut SortCol, 
                     let text = overline(&format!("{name}{arrow}"));
                     let r = ui.add(egui::Label::new(if on { text.color(t.text2) } else { text }).sense(egui::Sense::click()).selectable(false));
                     let dir = if on {
-                        if **desc { pick(", sorted down", "，降序") } else { pick(", sorted up", "，升序") }
+                        if **desc { tr::sorted_down() } else { tr::sorted_up() }
                     } else {
                         ""
                     };
                     let label = format!("{name}{dir}");
                     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::ColumnHeader, true, on, &label));
                     theme::focus_ring(ui, &r, 4);
-                    let sort_tip = if is_zh() { format!("按{name}排序") } else { format!("Sort by {}", name.to_lowercase()) };
+                    let sort_tip = tr::sort_by(&name.to_lowercase());
                     if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(sort_tip).clicked() {
                         if on {
                             **desc = !**desc;
@@ -2350,7 +2216,7 @@ fn shortcut_list(ui: &mut egui::Ui, v: &ListView, sel: &mut Option<usize>) -> Op
         match sel.and_then(|i| v.rows.get(i)) {
             Some(s) => {
                 keycaps(ui, &s.trigger, 11.5);
-                ui.add(egui::Label::new(RichText::new(format!("{}: {}", s.app, s.action)).size(12.5).color(t.text2)).truncate().selectable(false));
+                ui.add(egui::Label::new(RichText::new(format!("{}: {}", s.app, s.display_action())).size(12.5).color(t.text2)).truncate().selectable(false));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // Right to left: add in reverse so the buttons read in menu order.
                     if let Some(a) = row_actions(ui, s, false, true) {
@@ -2359,7 +2225,7 @@ fn shortcut_list(ui: &mut egui::Ui, v: &ListView, sel: &mut Option<usize>) -> Op
                 });
             }
             None => {
-                ui.label(RichText::new(pick("↑ ↓ select a row · Return shows its app · right-click for more", "↑ ↓ 选择行 · 回车查看所属应用 · 右键查看更多操作")).size(12.0).color(t.muted));
+                ui.label(RichText::new(tr::row_navigation()).size(12.0).color(t.muted));
             }
         }
     });
@@ -2372,31 +2238,31 @@ fn row_actions(ui: &mut egui::Ui, s: &Shortcut, in_menu: bool, reversed: bool) -
     let starred = crate::favorites::is_starred(s);
     let hidden = crate::favorites::is_hidden(s);
     let fix = crate::fix::fix_for(s);
-    let show_app_label = if is_zh() { format!("在“按应用”中查看 {}", s.app) } else { format!("Show {} in By app", s.app) };
+    let show_app_label = tr::show_in_by_app(&s.app);
     let mut items: Vec<(String, String, u8)> = vec![
         (
-            (if starred { pick("Unstar", "取消收藏") } else { pick("Star", "收藏") }).into(),
-            pick("Starred shortcuts come first in Peek.", "已收藏的快捷键会在 Peek 中优先显示。").into(),
+            (if starred { tr::unstar() } else { tr::star() }).into(),
+            tr::starred_first().into(),
             0,
         ),
         (
-            (if hidden { pick("Show in Peek again", "在 Peek 中重新显示") } else { pick("Hide in Peek", "在 Peek 中隐藏") }).into(),
-            pick("Hidden rows move to the Hidden group in Peek and By app.", "隐藏后的条目会移至 Peek 和“按应用”的“已隐藏”分组。").into(),
+            (if hidden { tr::show_in_peek() } else { tr::hide_in_peek() }).into(),
+            tr::hidden_tip().into(),
             1,
         ),
         (
-            pick("Copy keys", "复制按键").into(),
-            pick("Copy the key symbols, for example ⇧⌘T.", "复制按键符号，例如 ⇧⌘T。").into(),
+            tr::copy_keys().into(),
+            tr::copy_tip().into(),
             2,
         ),
         (
             show_app_label,
-            pick("All shortcuts of this app, grouped by menu.", "按菜单分组查看此应用的全部快捷键。").into(),
+            tr::grouped_tip().into(),
             3,
         ),
         (
-            pick("Look up these keys", "查询这组按键").into(),
-            pick("Which other apps use the same keys.", "查看还有哪些应用使用同一组按键。").into(),
+            tr::lookup_action().into(),
+            tr::other_apps_tip().into(),
             4,
         ),
     ];
@@ -2427,22 +2293,22 @@ fn row_actions(ui: &mut egui::Ui, s: &Shortcut, in_menu: bool, reversed: bool) -
 
 /// The words VoiceOver reads for a row.
 fn row_words(s: &Shortcut, idle: bool) -> String {
-    let mut w = format!("{}, {}, {}", trigger_words(&s.trigger), s.app, s.action);
+    let mut w = format!("{}, {}, {}", spoken_trigger(&s.trigger), s.app, s.display_action());
     let works = if s.enabled {
-        if is_zh() { works_word(s).to_string() } else { works_word(s).to_lowercase() }
+        works_word(s).to_lowercase()
     } else {
-        pick("off", "已关闭").into()
+        tr::off_status().into()
     };
     w.push_str(&format!(", {works}"));
     w.push_str(&format!(", {}", s.source_label()));
     if s.estimated {
-        w.push_str(pick(", guess", "，推测"));
+        w.push_str(tr::row_guess());
     }
     if idle {
-        w.push_str(pick(", not open", "，未运行"));
+        w.push_str(tr::row_closed());
     }
     if crate::favorites::is_starred(s) {
-        w.push_str(pick(", starred", "，已收藏"));
+        w.push_str(tr::row_starred());
     }
     w
 }
@@ -2499,20 +2365,20 @@ fn list_row(ui: &mut egui::Ui, v: &ListView, i: usize, row_h: f32, sel: &mut Opt
             let line = egui::Rect::from_min_max(egui::pos2(r.rect.left() + v.font + 10.5, r.rect.bottom() - 4.0), egui::pos2(r.rect.right(), r.rect.bottom() - 3.0));
             ui.painter().rect_filled(line, 0.0, t.tint(fg, 0.5));
         }
-        let app_tip = if is_zh() { format!("在“按应用”中查看 {}", s.app) } else { format!("Show {} in By app", s.app) };
+        let app_tip = tr::show_in_by_app(&s.app);
         if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(app_tip).clicked() {
             act = Some(RowAct::ShowApp(s.owner()));
         }
     });
     cell(ui, row_h, c.action, |ui| {
-        ui.add(egui::Label::new(RichText::new(&s.action).size(v.font).color(fg)).truncate().selectable(false)).on_hover_text(&s.action);
+        ui.add(egui::Label::new(RichText::new(s.display_action()).size(v.font).color(fg)).truncate().selectable(false)).on_hover_text(s.display_action());
     });
     if let Some(w) = c.works {
         cell(ui, row_h, w, |ui| {
             if s.enabled {
                 scope_tag(ui, s);
             } else {
-                ui.label(RichText::new(pick("Off", "已关闭")).color(t.muted).size(12.0));
+                ui.label(RichText::new(tr::off()).color(t.muted).size(12.0));
             }
         });
     }
@@ -2522,17 +2388,17 @@ fn list_row(ui: &mut egui::Ui, v: &ListView, i: usize, row_h: f32, sel: &mut Opt
         // The tags follow the text; a long source is cut so the tags keep their room.
         ui.scope(|ui| {
             ui.set_max_width((c.found - tags).max(40.0));
-            ui.add(egui::Label::new(RichText::new(s.source_label()).color(t.muted).size(small)).truncate().selectable(false)).on_hover_text(&s.detail);
+            ui.add(egui::Label::new(RichText::new(s.source_label()).color(t.muted).size(small)).truncate().selectable(false)).on_hover_text(s.display_detail());
         });
         if s.estimated {
             guess_tag(ui);
         }
         if idle {
-            ui.label(RichText::new(pick("not open", "未运行")).color(t.muted).size(11.5))
-                .on_hover_text(pick("This app is not open now. Its keys only work while it runs.", "此应用目前未运行，其快捷键仅在运行时生效。"));
+            ui.label(RichText::new(tr::not_open()).color(t.muted).size(11.5))
+                .on_hover_text(tr::idle_tip());
         }
         if !s.enabled && c.works.is_none() {
-            ui.label(RichText::new(pick("off", "已关闭")).color(t.muted).size(11.5));
+            ui.label(RichText::new(tr::off_status()).color(t.muted).size(11.5));
         }
     });
     // Where to change it: on the row under the pointer and the selected row, so the list stays quiet.
@@ -2814,15 +2680,15 @@ impl AtlasApp {
             .show(ui, |ui| {
                 ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
                     node.set_role(egui::Role::Group);
-                    node.set_label(pick("Shortcut content", "快捷键内容"));
+                    node.set_label(tr::shortcut_content());
                 });
                 if !self.loaded {
                     ui.add_space(90.0);
                     ui.vertical_centered(|ui| {
                         ui.spinner();
                         ui.add_space(6.0);
-                        ui.label(medium(pick("Reading shortcuts…", "正在读取快捷键…")).size(16.0).color(t.text2));
-                        ui.label(RichText::new(pick("macOS, app settings, config files and app menus", "macOS、应用设置、配置文件与应用菜单")).color(t.muted));
+                        ui.label(medium(tr::reading_shortcuts()).size(16.0).color(t.text2));
+                        ui.label(RichText::new(tr::scan_sources()).color(t.muted));
                     });
                     return;
                 }
@@ -2919,11 +2785,7 @@ fn update_notice(ui: &mut egui::Ui, release: &crate::updates::Manifest, updates:
         .frame(egui::Frame::new().fill(t.raised).inner_margin(egui::Margin::symmetric(20, 7)))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                let text = if is_zh() {
-                    format!("发现新版本 Keyclash v{}", release.version)
-                } else {
-                    format!("Keyclash v{} is available", release.version)
-                };
+                let text = tr::version_available(&release.version);
                 let notice = ui.label(medium(text).color(t.text));
                 ui.ctx().accesskit_node_builder(notice.id, |node| node.set_live(egui::accesskit::Live::Polite));
                 if let Some(highlight) = release.short_highlight() {
@@ -2935,7 +2797,7 @@ fn update_notice(ui: &mut egui::Ui, release: &crate::updates::Manifest, updates:
                     BannerAction::None
                 };
                 if !updates.is_installing()
-                    && ui.small_button(pick("Skip this version", "跳过此版本")).clicked()
+                    && ui.small_button(tr::skip_version()).clicked()
                 {
                     action = BannerAction::Skip;
                 }
@@ -2956,7 +2818,7 @@ impl AtlasApp {
             return;
         }
         let builder = egui::ViewportBuilder::default()
-            .with_title(pick("Keyclash Settings", "Keyclash 设置"))
+            .with_title(tr::keyclash_settings())
             .with_inner_size([680.0, 760.0])
             .with_min_inner_size([560.0, 420.0])
             .with_resizable(true);
@@ -3095,7 +2957,7 @@ impl eframe::App for AtlasApp {
             std::process::exit(0);
         }
         if waited >= 80.0 {
-            eprintln!("no window picture after 80 s; giving up");
+            eprintln!("{}", tr::screenshot_timeout());
             std::process::exit(1);
         }
     }
@@ -3139,10 +3001,10 @@ fn save_png(img: &egui::ColorImage, path: &std::path::Path) {
     match image::RgbaImage::from_raw(w as u32, h as u32, buf) {
         Some(im) => {
             if let Err(e) = im.save(path) {
-                eprintln!("could not save screenshot: {e}");
+                eprintln!("{}", tr::screenshot_failed(e));
             }
         }
-        None => eprintln!("screenshot had an unexpected size"),
+        None => eprintln!("{}", tr::screenshot_size()),
     }
 }
 
@@ -3600,6 +3462,146 @@ mod tests {
         };
         app.apply();
         app
+    }
+
+    #[test]
+    fn minimum_windows_fit_in_every_language() {
+        use crate::i18n::{Lang, LanguagePref, resolve_with, with_test_lang};
+        use egui::accesskit::{Node, Role};
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::setup(&ctx, Some(theme::Pref::Light));
+        let render = |width, height, mut draw: &mut dyn FnMut(&mut egui::Ui)| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height))),
+                ..Default::default()
+            };
+            ctx.run_ui(input.clone(), &mut draw).textures_delta.clear();
+            let mut output = ctx.run_ui(input, draw);
+            output.textures_delta.clear();
+            output
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .into_iter()
+                .map(|(_, n)| n)
+                .collect::<Vec<_>>()
+        };
+        for pref in LanguagePref::ALL.into_iter().skip(1) {
+            let _guard = with_test_lang(resolve_with(pref, Lang::En));
+            theme::set_language_fonts(&ctx);
+            let check = |nodes: Vec<&Node>, width: f64, height: f64| {
+                for (i, n) in nodes.iter().enumerate() {
+                    let a = n.bounds().unwrap();
+                    assert!(
+                        a.x0 >= 0. && a.x1 <= width && a.y0 >= 0. && a.y1 <= height && a.x1 > a.x0 && a.y1 > a.y0,
+                        "{pref:?}: {:?} {a:?}",
+                        n.label()
+                    );
+                    for other in &nodes[..i] {
+                        let b = other.bounds().unwrap();
+                        assert!(
+                            a.x0 >= b.x1 || b.x0 >= a.x1 || a.y0 >= b.y1 || b.y0 >= a.y1,
+                            "{pref:?}: {:?} {a:?} overlaps {:?} {b:?}",
+                            n.label(),
+                            other.label()
+                        );
+                    }
+                }
+            };
+            let trigger = Trigger::combo(OPT | CMD, "J");
+            let shortcuts = vec![
+                Shortcut::new("macOS", "Show Desktop", trigger.clone(), Scope::Global, Origin::SystemSettings)
+                    .bundle(Some(crate::sources::MACOS)),
+                Shortcut::new("Editor", "Jump to Selection", trigger, Scope::App, Origin::MenuFile)
+                    .bundle(Some("test.editor")).estimated(true),
+                Shortcut::new("Keyboard Maestro", "Run Macro", Trigger::combo(OPT, "K"), Scope::Global, Origin::AppSettings)
+                    .bundle(Some(crate::launchers::KM)),
+                Shortcut::new("BetterTouchTool", "Move Window", Trigger::combo(OPT, "K"), Scope::Global, Origin::AppSettings)
+                    .bundle(Some(crate::launchers::BTT)),
+            ];
+            let mut app = test_app(shortcuts, storage.path().to_owned());
+            for tab in [
+                Tab::Conflicts,
+                Tab::All,
+                Tab::Keyboard,
+                Tab::Lookup,
+                Tab::Apps,
+                Tab::Sources,
+                Tab::Usage,
+            ] {
+                app.tab = tab;
+                let nodes = render(900., 560., &mut |ui| app.draw_main_ui(ui));
+                let mut controls = nodes.iter().filter(|n| n.role() == Role::Tab).collect::<Vec<_>>();
+                assert_eq!(controls.len(), 7, "{pref:?}");
+                assert_eq!(controls.iter().filter(|n| n.is_selected() == Some(true)).count(), 1);
+                for name in [tr::settings(), tr::scan_again()] {
+                    controls.push(nodes.iter().find(|n| n.label() == Some(name)).unwrap());
+                }
+                if matches!(tab, Tab::Conflicts | Tab::All) {
+                    controls.push(
+                        nodes
+                            .iter()
+                            .find(|n| n.role() == Role::TextInput)
+                            .expect("search field"),
+                    );
+                    controls.extend(nodes.iter().filter(|n| {
+                        matches!(n.role(), Role::CheckBox | Role::RadioButton | Role::Button)
+                            && n.label() != Some(tr::scan_again())
+                            && n.label() != Some(tr::settings())
+                    }));
+                }
+                // Cards can scroll vertically. The full link or bullet must fit horizontally
+                // between the root margin and card padding, including below the fold.
+                let check_card = |node: &Node| {
+                    let b = node.bounds().unwrap();
+                    assert!(b.x0 >= 36. && b.x1 <= 900. - 36. && b.x1 > b.x0, "{pref:?}: {node:?} outside card");
+                };
+                if tab == Tab::Conflicts {
+                    for label in [tr::keyboard_settings(), tr::give_other_keys(), tr::open_keyboard_maestro(), tr::open_btt()] {
+                        let text = format!("{label} ›");
+                        let link = nodes.iter().find(|n| n.role() == Role::Link && n.label() == Some(&text))
+                            .unwrap_or_else(|| panic!("{pref:?}: missing fix link {text}"));
+                        check_card(link);
+                    }
+                }
+                if tab == Tab::Sources {
+                    for line in [tr::code_only_menus(), tr::unreadable_hotkeys(), tr::web_shortcuts(), tr::guess_explanation()] {
+                        let bullet = nodes.iter().find(|n| n.label() == Some(line) || n.value() == Some(line))
+                            .unwrap_or_else(|| panic!("{pref:?}: missing limitation {line}"));
+                        check_card(bullet);
+                        controls.push(bullet);
+                    }
+                }
+                check(controls, 900., 560.);
+            }
+            let nodes = render(560., 420., &mut |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(20, 14)))
+                    .show(ui, |ui| {
+                        crate::welcome::settings_content(ui, false, &app.updates);
+                    });
+            });
+            let picker = nodes
+                .iter()
+                .find(|n| n.role() == Role::ComboBox)
+                .expect("language picker");
+            assert_eq!(picker.label(), Some(tr::language()));
+            assert_eq!(picker.value(), Some(crate::i18n::pref().label()));
+            let mut controls = vec![picker];
+            for label in [
+                tr::auto_appearance(),
+                tr::light(),
+                tr::dark(),
+                tr::check_updates(),
+                tr::automatic_checks(),
+            ] {
+                controls.push(nodes.iter().find(|n| n.label() == Some(label)).unwrap());
+            }
+            check(controls, 560., 420.);
+        }
     }
 
     #[test]

@@ -41,6 +41,7 @@ impl Fixture {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let path = std::iter::once(self.0.clone()).chain(std::env::split_paths(&path));
         cli.env("PATH", std::env::join_paths(path).unwrap())
+            .env("KEYCLASH_LANG", "ja")
             .env("KEYCLASH_DATA_DIR", self.0.join("data"))
             .env("XDG_CONFIG_HOME", self.0.join("config"))
             .args(["--report", "--json"]);

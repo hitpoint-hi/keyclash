@@ -96,7 +96,8 @@ Neutral surfaces distinguish the window, header, cards, and controls.
 
 ## Typography
 
-The app loads the macOS interface font from `SFNS.ttf`, with symbol fallbacks.
+The app uses `SFNS.ttf` with macOS symbol and CJK fallbacks. Prefer the active language’s Han glyph forms.
+Every font face needs standard TrueType or CFF outlines so egui can render it.
 Code and paths use `SFNSMono.ttf`. UI sizes are egui logical points, represented as pixels in portable tokens.
 The header title uses the title role. Section headings use the heading role. Dense rows use the body and label roles.
 Emphasis uses the existing `medium` and `semi` helpers.
@@ -137,6 +138,8 @@ Settings opens in one separate, nonmodal native window from the header or with �
 It preserves the selected main tab. Closing Settings leaves the main window open.
 The window starts at 680 by 760 logical points and supports resizing down to 560 by 420.
 Its cards fill the window width. A vertical scroll area keeps all controls accessible in shorter windows.
+The Language menu lists the localized automatic option followed by English, 简体中文, 繁體中文, 日本語, 한국어, Español, Deutsch, and Français.
+Keep these names in their own languages so users can always switch back.
 Appearance, Peek, use counting, local data, and About share the existing theme and controls.
 ⌘W, Escape, and the native close button close Settings. Changes apply immediately.
 

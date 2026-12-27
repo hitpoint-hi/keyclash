@@ -245,44 +245,7 @@ pub fn sync(ctx: &egui::Context) {
 
 /// Fonts, colors and spacing. `forced` (from `--theme`) wins over the saved choice and is not saved.
 pub fn setup(ctx: &egui::Context, forced: Option<Pref>) {
-    let mut fonts = egui::FontDefinitions::default();
-    // The macOS interface font first: it has weights and the ⌘ ⌥ ⇧ ⌃ symbols.
-    for (name, path, fam) in [
-        ("sf", "/System/Library/Fonts/SFNS.ttf", egui::FontFamily::Proportional),
-        ("sf-mono", "/System/Library/Fonts/SFNSMono.ttf", egui::FontFamily::Monospace),
-    ] {
-        if let Ok(bytes) = std::fs::read(path) {
-            let mut data = egui::FontData::from_owned(bytes);
-            // Use the small-text optical size: the default of this file is drawn for headlines.
-            if let Some(axis) = data.variation_axes().iter().find(|a| a.tag.to_string() == "opsz") {
-                data.tweak.coords.push("opsz", axis.range.min.max(17.0).min(axis.range.max));
-            }
-            fonts.font_data.insert(name.into(), Arc::new(data));
-            fonts.families.entry(fam).or_default().insert(0, name.into());
-        }
-    }
-    // Fallbacks for symbols the interface font lacks (⎋ ⌫ ⇥ …).
-    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/Apple Symbols.ttf") {
-        fonts.font_data.insert("symbols".into(), Arc::new(egui::FontData::from_owned(bytes)));
-        for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-            fonts.families.entry(fam).or_default().push("symbols".into());
-        }
-    }
-    // Native macOS Simplified Chinese UI font (PingFang SC -> Hiragino Sans GB -> STHeiti) before
-    // Arial Unicode so Chinese UI labels and Chinese app menus render crisply.
-    if let Some(cjk) = load_macos_cjk_font() {
-        fonts.font_data.insert("cjk".into(), Arc::new(cjk));
-        for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-            fonts.families.entry(fam).or_default().push("cjk".into());
-        }
-    }
-    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/Supplemental/Arial Unicode.ttf") {
-        fonts.font_data.insert("unicode".into(), Arc::new(egui::FontData::from_owned(bytes)));
-        for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-            fonts.families.entry(fam).or_default().push("unicode".into());
-        }
-    }
-    ctx.set_fonts(fonts);
+    set_language_fonts(ctx);
     ctx.set_visuals_of(egui::Theme::Dark, visuals(&DARK));
     ctx.set_visuals_of(egui::Theme::Light, visuals(&LIGHT));
     ctx.all_styles_mut(|s| {
@@ -305,13 +268,127 @@ pub fn setup(ctx: &egui::Context, forced: Option<Pref>) {
     set_pref(ctx, forced.or(saved).unwrap_or(Pref::System), false);
 }
 
-const CJK_PREFERRED_FACES: &[&str] = &[
-    ".PingFangUITextSC-Default",
-    "PingFangSC-Regular",
-    "HiraginoSansGB-W3",
-    "STHeitiSC-Light",
-    "STHeitiSC-Medium",
+struct Script {
+    id: &'static str,
+    faces: &'static [&'static str],
+    files: &'static [&'static str],
+    sample: &'static str,
+}
+
+const SCRIPTS: &[Script] = &[
+    Script {
+        id: "sc",
+        faces: &[
+            "PingFangSC-Regular",
+            "HiraginoSansGB-W3",
+            "STHeitiSC-Light",
+            "STHeitiSC-Medium",
+        ],
+        files: &[
+            "PingFang.ttc",
+            "Hiragino Sans GB.ttc",
+            "STHeiti Light.ttc",
+            "STHeiti Medium.ttc",
+        ],
+        sample: "简体中文快捷键设置冲突",
+    },
+    Script {
+        id: "tc",
+        faces: &[
+            "PingFangTC-Regular",
+            "HiraginoSansTC-W3",
+            "STHeitiTC-Light",
+            "STSongti-TC-Regular",
+        ],
+        files: &[
+            "PingFang.ttc",
+            "Hiragino Sans TC.ttc",
+            "STHeiti Light.ttc",
+            "Supplemental/Songti.ttc",
+        ],
+        sample: "繁體中文快速鍵設定衝突輔助功能",
+    },
+    Script {
+        id: "ja",
+        faces: &["HiraginoSans-W3", "HiraKakuProN-W3"],
+        files: &["ヒラギノ角ゴシック W3.ttc", "ヒラギノ角ゴ ProN W3.otf"],
+        sample: "ひらがなショートカット設定競合",
+    },
+    Script {
+        id: "ko",
+        faces: &["AppleSDGothicNeo-Regular", "AppleGothic"],
+        files: &["AppleSDGothicNeo.ttc", "Supplemental/AppleGothic.ttf"],
+        sample: "한국어단축키설정충돌손쉬운사용",
+    },
 ];
+
+fn system_fonts() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    // The macOS interface font first: it has weights and the ⌘ ⌥ ⇧ ⌃ symbols.
+    for (name, path, fam) in [
+        ("sf", "/System/Library/Fonts/SFNS.ttf", egui::FontFamily::Proportional),
+        (
+            "sf-mono",
+            "/System/Library/Fonts/SFNSMono.ttf",
+            egui::FontFamily::Monospace,
+        ),
+    ] {
+        if let Ok(bytes) = std::fs::read(path)
+            && renderable(&bytes, 0, "áñüßçé")
+        {
+            let mut data = egui::FontData::from_owned(bytes);
+            // Use the small-text optical size: the default of this file is drawn for headlines.
+            if let Some(axis) = data.variation_axes().iter().find(|a| a.tag.to_string() == "opsz") {
+                data.tweak
+                    .coords
+                    .push("opsz", axis.range.min.max(17.0).min(axis.range.max));
+            }
+            fonts.font_data.insert(name.into(), Arc::new(data));
+            fonts.families.entry(fam).or_default().insert(0, name.into());
+        }
+    }
+    for script in SCRIPTS {
+        if let Some(data) = load_script(script) {
+            fonts.font_data.insert(script.id.into(), Arc::new(data));
+        }
+    }
+    for (id, file) in [
+        ("symbols", "Apple Symbols.ttf"),
+        ("unicode", "Supplemental/Arial Unicode.ttf"),
+    ] {
+        if let Ok(bytes) = std::fs::read(format!("/System/Library/Fonts/{file}"))
+            && renderable(&bytes, 0, "")
+        {
+            fonts
+                .font_data
+                .insert(id.into(), Arc::new(egui::FontData::from_owned(bytes)));
+        }
+    }
+    fonts
+}
+
+/// The same Han code point can have different outlines by region. Prefer the
+/// current locale, retaining every script for the picker and imported menus.
+pub fn set_language_fonts(ctx: &egui::Context) {
+    use crate::i18n::Lang;
+    static FONTS: std::sync::LazyLock<egui::FontDefinitions> = std::sync::LazyLock::new(system_fonts);
+    let mut fonts = FONTS.clone();
+    let first = match crate::i18n::lang() {
+        Lang::ZhHant => "tc",
+        Lang::Ja => "ja",
+        Lang::Ko => "ko",
+        Lang::En | Lang::ZhHans | Lang::Es | Lang::De | Lang::Fr => "sc",
+    };
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        let list = fonts.families.entry(family).or_default();
+        for id in ["symbols", first, "sc", "tc", "ja", "ko", "unicode"] {
+            if fonts.font_data.contains_key(id) && !list.iter().any(|name| name == id) {
+                list.push(id.into());
+            }
+        }
+    }
+    ctx.set_fonts(fonts);
+}
 
 #[cfg(target_os = "macos")]
 fn coretext_font_path(postscript_name: &str) -> Option<std::path::PathBuf> {
@@ -365,30 +442,48 @@ fn coretext_font_path(_postscript_name: &str) -> Option<std::path::PathBuf> {
     None
 }
 
-fn load_macos_cjk_font() -> Option<egui::FontData> {
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    for ps_name in ["PingFangSC-Regular", "HiraginoSansGB-W3", "STHeitiSC-Light"] {
-        if let Some(p) = coretext_font_path(ps_name)
-            && !candidates.contains(&p)
-        {
-            candidates.push(p);
+/// Some macOS PingFang faces only have private hvgl outlines. A matching
+/// name and cmap alone do not mean that epaint can paint the glyphs.
+fn renderable(bytes: &[u8], index: u32, sample: &str) -> bool {
+    let Ok(face) = ttf_parser::Face::parse(bytes, index) else {
+        return false;
+    };
+    let t = face.tables();
+    (t.glyf.is_some() || t.cff.is_some() || t.cff2.is_some())
+        && sample.chars().all(|c| face.glyph_index(c).is_some_and(|id| id.0 != 0))
+}
+
+fn load_script(script: &Script) -> Option<egui::FontData> {
+    let mut seen = std::collections::HashSet::new();
+    let paths = script.faces.iter().filter_map(|name| coretext_font_path(name)).chain(
+        script
+            .files
+            .iter()
+            .map(|file| std::path::Path::new("/System/Library/Fonts").join(file)),
+    );
+    for path in paths {
+        if !seen.insert(path.clone()) {
+            continue;
         }
-    }
-    for fallback in [
-        "/System/Library/Fonts/PingFang.ttc",
-        "/System/Library/Fonts/Hiragino Sans GB.ttc",
-        "/System/Library/Fonts/STHeiti Light.ttc",
-        "/System/Library/Fonts/STHeiti Medium.ttc",
-    ] {
-        let p = std::path::PathBuf::from(fallback);
-        if !candidates.contains(&p) {
-            candidates.push(p);
-        }
-    }
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(&path)
-            && let Some(index) = find_renderable_cjk_face_index(&bytes, CJK_PREFERRED_FACES)
-        {
+        let Ok(bytes) = std::fs::read(path) else { continue };
+        let count = ttf_parser::fonts_in_collection(&bytes).unwrap_or(1);
+        let best = (0..count)
+            .filter_map(|index| {
+                let face = ttf_parser::Face::parse(&bytes, index).ok()?;
+                let rank = face
+                    .names()
+                    .into_iter()
+                    .filter(|n| n.name_id == ttf_parser::name_id::POST_SCRIPT_NAME)
+                    .filter_map(|n| {
+                        n.to_string()
+                            .or_else(|| std::str::from_utf8(n.name).ok().map(str::to_owned))
+                    })
+                    .filter_map(|name| script.faces.iter().position(|&candidate| candidate == name))
+                    .min()?;
+                renderable(&bytes, index, script.sample).then_some((rank, index))
+            })
+            .min();
+        if let Some((_, index)) = best {
             let mut data = egui::FontData::from_owned(bytes);
             data.index = index;
             return Some(data);
@@ -397,85 +492,23 @@ fn load_macos_cjk_font() -> Option<egui::FontData> {
     None
 }
 
-/// Find the face index in a `.ttf`/`.otf`/`.ttc` whose PostScript name (name ID 6)
-/// matches one of `preferred_names`, requiring a standard outline table (`glyf`, `CFF `, or `CFF2`).
-/// macOS 15+ `PingFangUI.ttc` stores outlines in Apple's private `hvgl` table, which `epaint`
-/// cannot rasterize; returning `None` lets the loader fall through to a renderable CJK font
-/// such as `Hiragino Sans GB.ttc` or `STHeiti Light.ttc`.
-fn find_renderable_cjk_face_index(bytes: &[u8], preferred_names: &[&str]) -> Option<u32> {
-    let read_u16 = |off: usize| -> Option<u16> {
-        let s: [u8; 2] = bytes.get(off..off + 2)?.try_into().ok()?;
-        Some(u16::from_be_bytes(s))
-    };
-    let read_u32 = |off: usize| -> Option<u32> {
-        let s: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
-        Some(u32::from_be_bytes(s))
-    };
-
-    let face_offsets: Vec<usize> = if bytes.get(0..4) == Some(b"ttcf") {
-        let num_fonts = read_u32(8)? as usize;
-        (0..num_fonts.min(128))
-            .filter_map(|i| read_u32(12 + i * 4).map(|o| o as usize))
-            .collect()
-    } else {
-        vec![0]
-    };
-
-    let mut best: Option<(usize, u32)> = None;
-    let mut first_renderable: Option<u32> = None;
-
-    for (idx, face_off) in face_offsets.into_iter().enumerate() {
-        let Some(num_tables) = read_u16(face_off + 4).map(usize::from) else { continue };
-        let mut has_outlines = false;
-        let mut name_off = None;
-        for t in 0..num_tables.min(64) {
-            let rec = face_off + 12 + t * 16;
-            let Some(tag) = bytes.get(rec..rec + 4) else { break };
-            if matches!(tag, b"glyf" | b"CFF " | b"CFF2") {
-                has_outlines = true;
-            } else if tag == b"name" {
-                name_off = read_u32(rec + 8).map(|o| o as usize);
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn check_catalog_glyphs(text: &str) {
+    let ctx = egui::Context::default();
+    set_language_fonts(&ctx);
+    let mut output = ctx.run_ui(Default::default(), |ui| {
+        let characters = text
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<std::collections::BTreeSet<_>>();
+        ui.fonts_mut(|fonts| {
+            for id in [egui::FontId::proportional(13.5), egui::FontId::monospace(13.0)] {
+                let missing: String = characters.iter().filter(|&&c| !fonts.has_glyph(&id, c)).collect();
+                assert!(missing.is_empty(), "{id:?} missing {missing}");
             }
-        }
-        if !has_outlines {
-            continue;
-        }
-        first_renderable.get_or_insert(idx as u32);
-
-        let Some(name_off) = name_off else { continue };
-        let (Some(count), Some(str_off)) = (read_u16(name_off + 2).map(usize::from), read_u16(name_off + 4).map(usize::from)) else {
-            continue;
-        };
-        for r in 0..count.min(256) {
-            let ro = name_off + 6 + r * 12;
-            let (Some(pid), Some(nid)) = (read_u16(ro), read_u16(ro + 6)) else { continue };
-            if nid != 6 {
-                continue;
-            }
-            let (Some(len), Some(soff)) = (read_u16(ro + 8).map(usize::from), read_u16(ro + 10).map(usize::from)) else {
-                continue;
-            };
-            let Some(start) = name_off.checked_add(str_off).and_then(|v| v.checked_add(soff)) else { continue };
-            let Some(raw) = start.checked_add(len).and_then(|end| bytes.get(start..end)) else { continue };
-            let ps_name = if pid == 0 || pid == 3 {
-                let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
-                match String::from_utf16(&units) {
-                    Ok(s) => s,
-                    Err(_) => continue,
-                }
-            } else if pid == 1 {
-                String::from_utf8_lossy(raw).into_owned()
-            } else {
-                continue;
-            };
-            if let Some(rank) = preferred_names.iter().position(|&want| want == ps_name)
-                && best.is_none_or(|(best_rank, _)| rank < best_rank)
-            {
-                best = Some((rank, idx as u32));
-            }
-        }
-    }
-    best.map(|(_, idx)| idx).or(first_renderable)
+        });
+    });
+    output.textures_delta.clear();
 }
 
 fn visuals(t: &Theme) -> egui::Visuals {
@@ -542,13 +575,19 @@ pub fn overline(text: &str) -> RichText {
     semi(text.to_uppercase()).size(10.5).extra_letter_spacing(0.7).color(th().muted)
 }
 
-/// "1,234".
+/// Group digits using the UI language, independently of the keyboard layout.
 pub fn num(n: usize) -> String {
+    use crate::i18n::Lang;
+    let separator = match crate::i18n::lang() {
+        Lang::De => '.',
+        Lang::Fr | Lang::Es => '\u{202f}',
+        Lang::En | Lang::ZhHans | Lang::ZhHant | Lang::Ja | Lang::Ko => ',',
+    };
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
         if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push(',');
+            out.push(separator);
         }
         out.push(c);
     }
@@ -827,22 +866,28 @@ mod tests {
         assert_eq!(num(7), "7");
         assert_eq!(num(1234), "1,234");
         assert_eq!(num(1234567), "1,234,567");
+        let _de = crate::i18n::with_test_lang(crate::i18n::Lang::De);
+        assert_eq!(num(1234), "1.234");
+        let _fr = crate::i18n::with_test_lang(crate::i18n::Lang::Fr);
+        assert_eq!(num(1234), "1\u{202f}234");
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn loads_native_macos_cjk_font_with_simplified_chinese_face() {
-        let font = load_macos_cjk_font().expect("macOS ships a renderable CJK font");
-        let bytes = (*font.font).as_ref();
-        assert!(!bytes.is_empty());
-        assert_eq!(find_renderable_cjk_face_index(bytes, CJK_PREFERRED_FACES), Some(font.index));
-        // Check that STHeiti Light (where index 0 is TC and index 1 is SC) resolves to SC when present.
-        if let Ok(st_bytes) = std::fs::read("/System/Library/Fonts/STHeiti Light.ttc") {
-            assert_eq!(find_renderable_cjk_face_index(&st_bytes, &["STHeitiSC-Light"]), Some(1));
+    fn native_faces_have_outlines_for_each_script() {
+        let fonts = system_fonts();
+        for (id, sample) in SCRIPTS
+            .iter()
+            .map(|s| (s.id, s.sample))
+            .chain([("sf", "áéíóúüñ¿¡äößçœèàê"), ("sf-mono", "áéíóúüñ¿¡äößçœèàê")])
+        {
+            let data = fonts.font_data.get(id).unwrap_or_else(|| panic!("missing {id}"));
+            assert!(renderable((*data.font).as_ref(), data.index, sample), "{id}: {sample}");
         }
-        // Check that Apple's private-outline PingFangUI.ttc (hvgl only) is rejected cleanly.
-        if let Ok(pf_bytes) = std::fs::read("/System/Library/PrivateFrameworks/FontServices.framework/Resources/Reserved/PingFangUI.ttc") {
-            assert_eq!(find_renderable_cjk_face_index(&pf_bytes, CJK_PREFERRED_FACES), None);
+        if let Ok(bytes) =
+            std::fs::read("/System/Library/PrivateFrameworks/FontServices.framework/Resources/Reserved/PingFangUI.ttc")
+        {
+            assert!(!renderable(&bytes, 0, "設定"));
         }
     }
 }

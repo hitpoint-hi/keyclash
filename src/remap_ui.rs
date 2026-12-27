@@ -4,8 +4,8 @@
 //! `undo_expected`), keeping every safety guarantee: atomic backup, read-back verification,
 //! conflict checking via `crate::conflicts::find`, explicit reload instructions, and locked undo.
 
+use crate::i18n::{after_apply_hint, messages as tr};
 use crate::conflicts::{Conflict, Kind};
-use crate::i18n::{is_zh, pick};
 use crate::keys::{check_typed, trigger_text};
 use crate::model::{AppInfo, CMD, CTRL, OPT, SHIFT, Shortcut, Trigger};
 use crate::remap::{self, Applied, MenuAccess, Plan, Writer};
@@ -270,9 +270,9 @@ impl RemapUi {
                     ui.horizontal_wrapped(|ui| {
                         let badge_color = if *ok { t.good } else { t.clash };
                         let badge = if *ok {
-                            pick("Remap updated", "已更新快捷键")
+                            tr::remap_updated()
                         } else {
-                            pick("Remap error", "改绑失败")
+                            tr::remap_error()
                         };
                         pill(ui, badge, badge_color);
                         let lbl = ui.label(RichText::new(msg).color(t.text).size(12.5));
@@ -283,7 +283,7 @@ impl RemapUi {
                             ui.label(RichText::new(format!("· {after}")).color(t.muted).size(12.0));
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button(pick("Dismiss", "关闭")).clicked() {
+                            if ui.small_button(tr::dismiss()).clicked() {
                                 dismiss_notice = true;
                             }
                         });
@@ -294,7 +294,7 @@ impl RemapUi {
                 }
                 if let Some(err) = &log_err {
                     ui.horizontal_wrapped(|ui| {
-                        pill(ui, pick("Undo history unreadable", "撤销记录无法读取"), t.warn);
+                        pill(ui, tr::history_unreadable(), t.warn);
                         let lbl = ui.label(RichText::new(err).color(t.text2).size(12.0));
                         ui.ctx().accesskit_node_builder(lbl.id, |n| {
                             n.set_live(egui::accesskit::Live::Polite);
@@ -304,28 +304,18 @@ impl RemapUi {
                 if let Some(applied) = &last {
                     ui.horizontal_wrapped(|ui| {
                         let p = &applied.plan;
-                        let summary = if is_zh() {
-                            format!(
-                                "最近一次改绑：{} · {}（{} → {}）",
-                                p.app, p.action, p.old_keys, p.new_keys
-                            )
-                        } else {
-                            format!(
-                                "Last remap: {} · {} ({} → {})",
-                                p.app, p.action, p.old_keys, p.new_keys
-                            )
-                        };
+                        let summary = tr::last_remap(&p.app, &p.action, &p.old_keys, &p.new_keys);
                         ui.label(RichText::new(summary).color(t.text2).size(12.0));
                         let btn_label = if applied.pending {
-                            pick("Recover / Undo", "恢复 / 撤销")
+                            tr::recover_undo()
                         } else {
-                            pick("Undo last remap", "撤销上次改绑")
+                            tr::undo_last_remap()
                         };
                         if ui.small_button(btn_label).clicked() {
                             undo_clicked = Some((p.plan_id.clone(), applied.applied_at));
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if !applied.pending && ui.small_button(pick("Hide", "隐藏")).clicked() {
+                            if !applied.pending && ui.small_button(tr::hide()).clicked() {
                                 hide_undo = Some((p.plan_id.clone(), applied.applied_at));
                             }
                         });
@@ -347,17 +337,9 @@ impl RemapUi {
                     self.hidden_undo = None;
                     let p = undone.plan;
                     let msg = if restored {
-                        if is_zh() {
-                            format!("已撤销 {} · {}，恢复为 {}。", p.app, p.action, p.old_keys)
-                        } else {
-                            format!("Undid {} · {} — restored {}.", p.app, p.action, p.old_keys)
-                        }
-                    } else if is_zh() {
-                        format!("已清理未完成的改绑记录（{} · {}）。", p.app, p.action)
-                    } else {
-                        format!("Cleared unfinished remap record for {} · {}.", p.app, p.action)
-                    };
-                    self.notice = Some((true, msg, Some(p.after_apply)));
+                        tr::undo_success(&p.app, &p.action, &p.old_keys)
+                    } else { tr::cleared_record(&p.app, &p.action) };
+                    self.notice = Some((true, msg, Some(after_apply_hint(&p))));
                     self.scroll_requested = true;
                     rescan = true;
                 }
@@ -438,7 +420,7 @@ impl RemapUi {
             ui.set_width(ui.available_width());
             // Header row: target app, action, current keys, writer badge, Close button.
             ui.horizontal_wrapped(|ui| {
-                ui.label(semi(pick("Remap shortcut", "改绑快捷键")).size(14.5).color(t.text));
+                ui.label(semi(tr::remap_shortcut()).size(14.5).color(t.text));
                 ui.add_space(4.0);
                 crate::icons::show(ui, act.target.bundle.as_deref(), &act.target.app, 18.0);
                 ui.label(medium(&act.target.app).size(13.0).color(t.text));
@@ -447,7 +429,7 @@ impl RemapUi {
                 keycaps(ui, &act.target.trigger, 11.5);
                 pill(ui, localized_writer_label(act.writer_label), t.accent);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button(pick("Close", "关闭")).clicked() {
+                    if ui.small_button(tr::close()).clicked() {
                         close = true;
                     }
                 });
@@ -457,7 +439,7 @@ impl RemapUi {
             if act.alternatives.len() > 1 {
                 ui.add_space(3.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(pick("Shortcut to move:", "选择要调整的项：")).size(12.0).color(t.muted));
+                    ui.label(RichText::new(tr::shortcut_to_move()).size(12.0).color(t.muted));
                     for alt in &act.alternatives {
                         let alt_id = crate::agent::shortcut_id(alt);
                         let is_cur = alt_id == act.shortcut_id;
@@ -475,7 +457,7 @@ impl RemapUi {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new(pick("Conflict-free suggestions:", "无冲突推荐按键："))
+                        RichText::new(tr::suggestions())
                             .size(12.0)
                             .color(t.muted),
                     );
@@ -494,15 +476,15 @@ impl RemapUi {
             ui.add_space(4.0);
             let mut candidate_status: Option<CandidateStatus> = None;
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(pick("New keys:", "新快捷键：")).size(12.0).color(t.muted));
+                ui.label(RichText::new(tr::new_keys()).size(12.0).color(t.muted));
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut act.custom_input)
                         .desired_width(210.0)
-                        .hint_text(pick("e.g. cmd shift j", "例如 cmd shift j")),
+                        .hint_text(tr::remap_example()),
                 );
                 act.edit_id = Some(edit.id);
                 ui.ctx().accesskit_node_builder(edit.id, |n| {
-                    n.set_label(pick("New replacement shortcut", "新的替换快捷键"));
+                    n.set_label(tr::replacement());
                 });
                 if edit.changed() {
                     match parse_remap_input(&act.custom_input) {
@@ -537,31 +519,19 @@ impl RemapUi {
                     };
                     let resp = match &status {
                         CandidateStatus::FreeAll => {
-                            pill(ui, pick("Free across all scanned apps", "全部已扫描应用中空闲"), t.good)
+                            pill(ui, tr::free_everywhere(), t.good)
                         }
                         CandidateStatus::FreeInApp { shared_count } => {
-                            let label = if is_zh() {
-                                format!("在 {} 中空闲（另有 {shared_count} 个应用使用）", act.target.app)
-                            } else {
-                                format!(
-                                    "Free in {} (used in {shared_count} other app{})",
-                                    act.target.app,
-                                    if *shared_count == 1 { "" } else { "s" }
-                                )
-                            };
+                            let label = if *shared_count == 1 { tr::free_in_app_one(&act.target.app, &shared_count) } else { tr::free_in_app_many(&act.target.app, &shared_count) };
                             pill(ui, &label, t.good)
                         }
                         CandidateStatus::Conflicts { summary, global } => {
                             let color = if *global { t.clash } else { t.blocks };
-                            let label = if is_zh() {
-                                format!("冲突：{summary}")
-                            } else {
-                                format!("Conflicts with {summary}")
-                            };
+                            let label = tr::conflicts_with(&summary);
                             pill(ui, &label, color)
                         }
                         CandidateStatus::SameAsCurrent => {
-                            pill(ui, pick("Same as current keys", "与当前按键相同"), t.muted)
+                            pill(ui, tr::same_keys(), t.muted)
                         }
                     };
                     ui.ctx().accesskit_node_builder(resp.id, |n| {
@@ -584,7 +554,7 @@ impl RemapUi {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.label(
-                                RichText::new(pick("Preview of exact change (nothing written yet):", "变更预览（尚未写入）："))
+                                RichText::new(tr::preview_change())
                                     .size(11.5)
                                     .color(t.muted),
                             );
@@ -614,38 +584,32 @@ impl RemapUi {
                     let creates_conflict = matches!(candidate_status, Some(CandidateStatus::Conflicts { .. }));
                     ui.horizontal_wrapped(|ui| {
                         let (btn_text, btn_fill) = if creates_conflict {
-                            (pick("Apply anyway", "仍要应用"), t.warn)
+                            (tr::apply_anyway(), t.warn)
                         } else {
-                            (pick("Apply change", "应用更改"), t.accent)
+                            (tr::apply_change(), t.accent)
                         };
                         let apply_btn = egui::Button::new(semi(btn_text).size(12.5).color(t.on_accent)).fill(btn_fill);
                         if ui.add_enabled(!scanning, apply_btn).clicked() {
                             apply_plan = Some(plan.clone());
                         }
-                        if ui.button(pick("Cancel", "取消")).clicked() {
+                        if ui.button(tr::cancel()).clicked() {
                             close = true;
                         }
                         if scanning {
                             ui.label(
-                                RichText::new(pick(
-                                    "Waiting for scan to finish before applying…",
-                                    "请等待当前扫描完成后再应用…",
-                                ))
+                                RichText::new(tr::waiting_for_scan())
                                 .size(12.0)
                                 .color(t.muted),
                             );
                         } else if creates_conflict {
                             ui.label(
-                                RichText::new(pick(
-                                    "Warning: this key already clashes with another shortcut.",
-                                    "注意：此组合键与其他快捷键冲突。",
-                                ))
+                                RichText::new(tr::remap_warning())
                                 .size(12.0)
                                 .color(t.warn),
                             );
                         } else {
                             ui.label(
-                                RichText::new(format!("{} {}", pick("After apply:", "生效方式："), plan.after_apply))
+                                RichText::new(format!("{} {}", tr::after_apply(), after_apply_hint(plan)))
                                     .size(12.0)
                                     .color(t.muted),
                             );
@@ -660,10 +624,7 @@ impl RemapUi {
                 }
                 None if act.input_error.is_none() => {
                     ui.label(
-                        RichText::new(pick(
-                            "Pick a suggested key above or type a replacement to preview the exact change.",
-                            "选择上方推荐按键或输入新快捷键，以预览确切变更。",
-                        ))
+                        RichText::new(tr::choose_replacement())
                         .size(12.0)
                         .color(t.muted),
                     );
@@ -686,15 +647,11 @@ impl RemapUi {
             match self.apply_plan(&plan) {
                 Ok(done) => {
                     let p = done.plan;
-                    let msg = if is_zh() {
-                        format!("已将 {} · {} 从 {} 改绑为 {}。", p.app, p.action, p.old_keys, p.new_keys)
-                    } else {
-                        format!("Remapped {} · {} from {} to {}.", p.app, p.action, p.old_keys, p.new_keys)
-                    };
+                    let msg = tr::remapped(&p.app, &p.action, &p.old_keys, &p.new_keys);
                     self.cached_last_applied = None;
                     self.hidden_undo = None;
                     self.active = None;
-                    self.notice = Some((true, msg, Some(p.after_apply)));
+                    self.notice = Some((true, msg, Some(after_apply_hint(&p))));
                     self.scroll_requested = true;
                     return true;
                 }
@@ -728,11 +685,7 @@ pub fn parse_remap_input(raw: &str) -> Result<Option<Trigger>, String> {
         )
     });
     if has_gesture_word {
-        return Err(pick(
-            "Enter a modifier plus a key (tap and hold gestures cannot be written here).",
-            "请输入修饰键加主按键（此处不支持双击或长按手势）。",
-        )
-        .into());
+        return Err(tr::no_gestures().into());
     }
     let trigger = check_typed(raw)?;
     is_safe_remap_trigger(&trigger)?;
@@ -751,19 +704,11 @@ pub fn is_safe_remap_trigger(trigger: &Trigger) -> Result<(), String> {
     match trigger {
         Trigger::Combo { mods, key } => {
             if (*mods & !SHIFT) == 0 && !is_function_key(key) {
-                return Err(pick(
-                    "Include Command, Option, Control, or Fn so normal typing is not intercepted.",
-                    "请包含 Command、Option、Control 或 Fn，以免拦截正常打字。",
-                )
-                .into());
+                return Err(tr::avoid_typing().into());
             }
             Ok(())
         }
-        Trigger::ModTap { .. } | Trigger::ModHold { .. } => Err(pick(
-            "Enter a modifier plus a key (for example cmd shift j).",
-            "请输入修饰键加主按键（例如 cmd shift j）。",
-        )
-        .into()),
+        Trigger::ModTap { .. } | Trigger::ModHold { .. } => Err(tr::modifier_example().into()),
     }
 }
 
@@ -785,18 +730,10 @@ pub fn keycap_choice_button_for(
     let mut resp = ui.add(btn);
     let spoken = match target_hint {
         Some((app, action)) => {
-            if is_zh() {
-                format!("将 {app} 的 {action} 改绑为 {text}")
-            } else {
-                format!("Remap {app}: {action} to {text}")
-            }
+            tr::suggested_remap(&app, &action, &text)
         }
         None => {
-            if is_zh() {
-                format!("改绑为 {text}")
-            } else {
-                format!("Remap to {text}")
-            }
+            tr::remap_to(&text)
         }
     };
     resp = resp.on_hover_text(&spoken);
@@ -806,14 +743,11 @@ pub fn keycap_choice_button_for(
 }
 
 fn localized_writer_label(raw: &'static str) -> &'static str {
-    if !is_zh() {
-        return raw;
-    }
     match raw {
-        "AeroSpace config file" => "AeroSpace 配置文件",
-        "OmniWM config file" => "OmniWM 配置文件",
-        "skhd config file" => "skhd 配置文件",
-        "macOS App Shortcuts (NSUserKeyEquivalents)" => "macOS App 快捷键（NSUserKeyEquivalents）",
+        "AeroSpace config file" => tr::aerospace_config(),
+        "OmniWM config file" => tr::omni_config(),
+        "skhd config file" => tr::skhd_config(),
+        "macOS App Shortcuts (NSUserKeyEquivalents)" => tr::macos_app_shortcuts(),
         _ => raw,
     }
 }
@@ -1271,6 +1205,7 @@ mod tests {
 
     #[test]
     fn skhd_and_omniwm_configs_apply_and_undo_cleanly_through_remap_ui() {
+        let _ja = crate::i18n::with_test_lang(crate::i18n::Lang::Ja);
         let dir = tempfile::tempdir().unwrap();
         let skhd_cfg = dir.path().join("skhdrc");
         let skhd_orig = "alt - h : yabai -m window --focus west\n";
@@ -1289,12 +1224,12 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
 
-        for (target, cfg_path, orig, expected_snippet) in [
-            (skhd_target, &skhd_cfg, skhd_orig, "alt - j : yabai"),
-            (omni_target, &omni_cfg, omni_orig, "binding = \"Option+J\""),
+        for (target, cfg_path, orig, expected_snippet, english, japanese) in [
+            (skhd_target, &skhd_cfg, skhd_orig, "alt - j : yabai", remap::RELOAD_SKHD, tr::reload_skhd()),
+            (omni_target, &omni_cfg, omni_orig, "binding = \"Option+J\"", remap::RELOAD_OMNI, tr::reload_omni()),
         ] {
             let storage = dir.path().join(format!("agent-{}", target.app));
-            let mut ui_state = RemapUi { test_storage_dir: Some(storage), ..Default::default() };
+            let mut ui_state = RemapUi { test_storage_dir: Some(storage.clone()), ..Default::default() };
             ui_state.open(target.clone(), vec![target.clone()], Some(Trigger::combo(OPT, "J")), &[], &HashSet::new());
 
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1302,7 +1237,9 @@ mod tests {
             });
             out.textures_delta.clear();
             let nodes = out.platform_output.accesskit_update.unwrap().nodes;
-            let (apply_id, _) = nodes.iter().find(|(_, n)| n.label() == Some("Apply change")).expect("Apply button");
+            let preview = format!("{} {japanese}", tr::after_apply());
+            assert!(nodes.iter().any(|(_, n)| n.value() == Some(&preview) || n.label() == Some(&preview)));
+            let (apply_id, _) = nodes.iter().find(|(_, n)| n.label() == Some(tr::apply_change())).expect("Apply button");
             let click_apply = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: *apply_id, data: None };
             let mut out2 = ctx.run_ui(egui::RawInput { events: vec![egui::Event::AccessKitActionRequest(click_apply)], ..Default::default() }, |ui| {
                 assert!(ui_state.show(ui, std::slice::from_ref(&target), &[], &HashSet::new(), 1, false));
@@ -1310,18 +1247,21 @@ mod tests {
             out2.textures_delta.clear();
             assert!(std::fs::read_to_string(cfg_path).unwrap().contains(expected_snippet));
 
+            assert_eq!(remap::applied_log_in(&storage).unwrap()[0].plan.after_apply, english);
+            assert_eq!(ui_state.notice.as_ref().unwrap().2.as_deref(), Some(japanese));
             let mut out3 = ctx.run_ui(egui::RawInput::default(), |ui| {
                 ui_state.show(ui, std::slice::from_ref(&target), &[], &HashSet::new(), 1, false);
             });
             out3.textures_delta.clear();
             let nodes3 = out3.platform_output.accesskit_update.unwrap().nodes;
-            let (undo_id, _) = nodes3.iter().find(|(_, n)| n.label() == Some("Undo last remap")).expect("Undo button");
+            let (undo_id, _) = nodes3.iter().find(|(_, n)| n.label() == Some(tr::undo_last_remap())).expect("Undo button");
             let click_undo = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: *undo_id, data: None };
             let mut out4 = ctx.run_ui(egui::RawInput { events: vec![egui::Event::AccessKitActionRequest(click_undo)], ..Default::default() }, |ui| {
                 assert!(ui_state.show(ui, std::slice::from_ref(&target), &[], &HashSet::new(), 1, false));
             });
             out4.textures_delta.clear();
             assert_eq!(std::fs::read_to_string(cfg_path).unwrap(), orig);
+            assert_eq!(ui_state.notice.as_ref().unwrap().2.as_deref(), Some(japanese));
         }
     }
 }

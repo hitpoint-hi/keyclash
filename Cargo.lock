@@ -1722,6 +1722,7 @@ dependencies = [
  "serde_json_lenient",
  "tempfile",
  "toml",
+ "ttf-parser",
  "url",
 ]
 

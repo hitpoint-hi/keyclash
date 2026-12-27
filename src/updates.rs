@@ -1,5 +1,6 @@
 //! Read the public release manifest off the UI thread. All check preferences stay on this Mac.
 
+use crate::i18n::messages as tr;
 use crate::settings::{self, Settings};
 use eframe::egui;
 use serde::Deserialize;
@@ -77,21 +78,13 @@ impl Manifest {
     }
 
     pub fn update_label(&self) -> String {
-        if crate::i18n::is_zh() {
-            format!("更新到 v{}", self.version)
-        } else {
-            format!("Update to v{}", self.version)
-        }
+        tr::update_to(&self.version)
     }
 
     pub fn download_label(&self) -> String {
         let path = self.dmg_url.split(['?', '#']).next().unwrap_or_default();
         let suffix = if path.ends_with(".dmg") { " DMG" } else { "" };
-        if crate::i18n::is_zh() {
-            format!("下载 v{}{suffix}", self.version)
-        } else {
-            format!("Download v{}{suffix}", self.version)
-        }
+        tr::download(&self.version, &suffix)
     }
 }
 
@@ -211,30 +204,12 @@ pub enum InstallError {
 impl InstallError {
     pub fn message(self) -> &'static str {
         match self {
-            Self::Translocated => crate::i18n::pick(
-                "Move Keyclash to Applications first, or download manually.",
-                "请先将 Keyclash 移到“应用程序”文件夹，或手动下载。",
-            ),
-            Self::PermissionDenied => crate::i18n::pick(
-                "Keyclash can’t update itself in this folder. Download manually instead.",
-                "无法在此文件夹中自动更新，请手动下载。",
-            ),
-            Self::DownloadFailed => crate::i18n::pick(
-                "Couldn’t download the update. Check your connection and try again.",
-                "无法下载更新，请检查网络连接后重试。",
-            ),
-            Self::VerificationFailed => crate::i18n::pick(
-                "Update verification failed. Your installed app wasn’t changed.",
-                "更新校验失败，已安装的应用未被修改。",
-            ),
-            Self::ReplaceFailed => crate::i18n::pick(
-                "Couldn’t replace Keyclash.app. Download manually instead.",
-                "无法替换 Keyclash.app，请手动下载。",
-            ),
-            Self::RelaunchFailed => crate::i18n::pick(
-                "Update installed. Quit and reopen Keyclash to use the new version.",
-                "更新已安装，请退出并重新打开 Keyclash 以使用新版本。",
-            ),
+            Self::Translocated => tr::move_to_applications(),
+            Self::PermissionDenied => tr::update_folder_error(),
+            Self::DownloadFailed => tr::download_failed(),
+            Self::VerificationFailed => tr::verification_failed(),
+            Self::ReplaceFailed => tr::replace_failed(),
+            Self::RelaunchFailed => tr::relaunch_failed(),
         }
     }
 

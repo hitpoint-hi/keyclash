@@ -1,5 +1,6 @@
 //! Key names, key codes, modifier flag formats and how a trigger is written.
 
+use crate::i18n::messages as tr;
 use crate::model::*;
 
 /// US-ANSI virtual key codes (Carbon `kVK_*`).
@@ -424,29 +425,62 @@ pub fn trigger_caps(t: &Trigger) -> (Vec<String>, String) {
             cap_label(key),
         ),
         Trigger::ModTap { mods, taps } => {
-            let sym = mod_symbols(*mods).join("");
             let n = (*taps).max(1) as usize;
             let note = match n {
-                1 => "press".to_string(),
-                2 => "double-tap".to_string(),
-                3 => "triple-tap".to_string(),
-                _ => format!("{n}× tap"),
+                1 => tr::tap_once().to_string(),
+                2 => tr::double_tap().to_string(),
+                3 => tr::triple_tap().to_string(),
+                _ => tr::tap_count(n),
             };
-            (vec![sym; n], note)
+            (vec![mod_symbols(*mods).join(""); n], note)
         }
-        Trigger::ModHold { mods } => (vec![mod_symbols(*mods).join("")], "hold".into()),
+        Trigger::ModHold { mods } => (vec![mod_symbols(*mods).join("")], tr::hold().into()),
     }
 }
 
-/// Plain text, for search and sorting: "⌃⌥⌘←", "⌥ ⌥ double-tap".
+/// The copyable and searchable representation stays in the input parser's language.
 pub fn trigger_text(t: &Trigger) -> String {
     match t {
         Trigger::Combo { mods, key } => format!("{}{}", mod_symbols(*mods).join(""), key_symbol(key)),
-        _ => {
-            let (caps, note) = trigger_caps(t);
-            format!("{} {}", caps.join(" "), note)
+        Trigger::ModTap { mods, taps } => {
+            let n = (*taps).max(1) as usize;
+            let note = match n {
+                1 => "press".to_owned(),
+                2 => "double-tap".to_owned(),
+                3 => "triple-tap".to_owned(),
+                _ => format!("{n}× tap"),
+            };
+            format!("{} {note}", vec![mod_symbols(*mods).join(""); n].join(" "))
         }
+        Trigger::ModHold { mods } => format!("{} hold", mod_symbols(*mods).join("")),
     }
+}
+
+/// VoiceOver descriptions are separate from the English aliases used in searches.
+pub fn spoken_trigger(t: &Trigger) -> String {
+    let mods = t.mods();
+    let mut words = Vec::new();
+    if mods & FN != 0 { words.push(tr::fn_globe()); }
+    if mods & CTRL != 0 { words.push(tr::ctrl_spoken()); }
+    if mods & OPT != 0 { words.push(tr::option_spoken()); }
+    if mods & SHIFT != 0 { words.push(tr::shift_spoken()); }
+    if mods & CMD != 0 { words.push(tr::cmd_spoken()); }
+    let tail = match t {
+        Trigger::Combo { key, .. } => match key.as_str() {
+            "Space" => tr::space_key().into(),
+            "Left" => tr::left_key().into(),
+            "Right" => tr::right_key().into(),
+            "Up" => tr::up_key().into(),
+            "Down" => tr::down_key().into(),
+            _ => key.to_lowercase(),
+        },
+        Trigger::ModTap { taps: 1, .. } => tr::tap_spoken().into(),
+        Trigger::ModTap { taps: 2, .. } => tr::double_spoken().into(),
+        Trigger::ModTap { taps, .. } => tr::tap_count(taps),
+        Trigger::ModHold { .. } => tr::hold().into(),
+    };
+    words.push(&tail);
+    words.join(" ")
 }
 
 /// Words for searching: "cmd shift t", "control option command left".
@@ -606,28 +640,15 @@ fn checked_input(input: &str) -> Result<(Trigger, bool), String> {
         return Err(String::new());
     }
     let t = scan_typed(input);
-    let zh = crate::i18n::is_zh();
     if !t.unknown.is_empty() {
-        let words: Vec<String> = t.unknown.iter().map(|w| if zh { format!("“{w}”") } else { format!("\"{w}\"") }).collect();
-        return Err(if zh {
-            format!("Keyclash 无法识别 {}。", words.join("、"))
-        } else {
-            format!("Keyclash cannot read {}.", words.join(" and "))
-        });
+        let words: Vec<String> = t.unknown.iter().map(tr::quote).collect();
+        return Err(tr::unknown_input(&words.join(tr::conjunction())));
     }
     if t.keys.len() > 1 {
-        return Err(if zh {
-            format!("一个快捷键只能包含一个主按键，当前输入包含 {}。", t.keys.join("、"))
-        } else {
-            format!("A shortcut has one key. This text names {}.", t.keys.join(" and "))
-        });
+        return Err(tr::multiple_keys(&t.keys.join(tr::conjunction())));
     }
     t.trigger.map(|trigger| (trigger, t.modifiers_only)).ok_or_else(|| {
-        crate::i18n::pick(
-            "Add a key or a modifier key, for example cmd t or double option.",
-            "请输入按键或修饰键，例如 cmd t 或 double option。",
-        )
-        .to_string()
+        tr::input_example().to_string()
     })
 }
 

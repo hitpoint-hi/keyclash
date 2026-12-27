@@ -1,5 +1,6 @@
 //! Shared data types: a shortcut, what triggers it, and where it was found.
 
+use crate::i18n::messages as tr;
 use serde::{Deserialize, Serialize};
 
 pub const CMD: u8 = 1;
@@ -72,15 +73,15 @@ pub enum Origin {
 impl Origin {
     pub fn label(self) -> &'static str {
         match self {
-            Origin::LiveMenu => crate::i18n::pick("Live menu", "实时菜单"),
-            Origin::RememberedMenu => crate::i18n::pick("Menu (remembered)", "菜单（已记住）"),
-            Origin::MenuFile => crate::i18n::pick("Menu file in app", "应用内菜单文件"),
-            Origin::ElectronBundle => crate::i18n::pick("App code (Electron)", "应用代码（Electron）"),
-            Origin::SystemSettings => crate::i18n::pick("macOS settings", "macOS 设置"),
-            Origin::AppSettings => crate::i18n::pick("App settings", "应用设置"),
-            Origin::ConfigFile => crate::i18n::pick("Config file", "配置文件"),
-            Origin::KeyRemap => crate::i18n::pick("Key remapper", "改键工具"),
-            Origin::BuiltInDefault => crate::i18n::pick("App default (guess)", "应用默认（推测）"),
+            Origin::LiveMenu => tr::live_menu(),
+            Origin::RememberedMenu => tr::remembered_menu(),
+            Origin::MenuFile => tr::app_menu_file(),
+            Origin::ElectronBundle => tr::electron_app(),
+            Origin::SystemSettings => tr::macos_settings(),
+            Origin::AppSettings => tr::app_settings(),
+            Origin::ConfigFile => tr::config_file(),
+            Origin::KeyRemap => tr::key_remapper(),
+            Origin::BuiltInDefault => tr::estimated_default(),
         }
     }
 }
@@ -249,8 +250,108 @@ impl Shortcut {
         self.bundle.clone().unwrap_or_else(|| self.app.clone())
     }
 
+    pub fn display_action(&self) -> &str {
+        if self.bundle.as_deref() == Some(crate::bundle::BUNDLE_ID) && self.action == "Peek at this app's shortcuts" {
+            tr::peek_action()
+        } else if self.origin == Origin::SystemSettings && self.bundle.as_deref() == Some(crate::sources::MACOS) {
+            match self.action.as_str() {
+                "Change input source" => tr::switch_input(),
+                "Show Emoji & Symbols" => tr::emoji_symbols(),
+                "Start Dictation" => tr::dictate(),
+                "Show Desktop" => tr::show_desktop(),
+                "Quick Note" => tr::quick_note(),
+                "Game Overlay" => tr::game_overlay(),
+                _ => &self.action,
+            }
+        } else {
+            &self.action
+        }
+    }
+
+    /// Preserve scanned evidence (menu paths, keys, and file names) verbatim.
+    pub fn display_detail(&self) -> std::borrow::Cow<'_, str> {
+        if let Some(context) = &self.app_context
+            && let Some((source, suffix)) = self.detail.rsplit_once(" · ")
+        {
+            // Localize only the suffix appended by in_apps, never a scanned action or path.
+            let scope = match context {
+                AppContext::Only(ids) if suffix.starts_with("Only in ") => tr::only_in(ids.join(tr::list_separator())),
+                AppContext::Except(ids) if suffix.starts_with("Except in ") => tr::except_in(ids.join(tr::list_separator())),
+                _ => return self.detail.as_str().into(),
+            };
+            return format!("{source} · {scope}").into();
+        }
+        if self.bundle.as_deref() == Some(crate::bundle::BUNDLE_ID) && self.action == "Peek at this app's shortcuts" {
+            return tr::peek_tip(crate::keys::mod_symbols(self.trigger.mods()).join("")).into();
+        }
+        if self.origin == Origin::SystemSettings
+            && let Some(rest) = self.detail.strip_prefix("Keyboard Shortcuts")
+        {
+            let mut parts = rest.split(" · ");
+            let mut description = format!("{}{}", tr::macos_keyboard_shortcuts(), parts.next().unwrap_or_default());
+            for part in parts {
+                description.push_str(" · ");
+                description.push_str(match part {
+                    "turned on, macOS default keys" => tr::default_keys(),
+                    "macOS default, never changed" => tr::system_default_keys(),
+                    _ => part,
+                });
+            }
+            return description.into();
+        }
+        if self.origin == Origin::AppSettings
+            && let Some(rest) = self.detail.strip_prefix("Settings key ")
+        {
+            let mut parts = rest.split(" · ");
+            let mut description = tr::settings_key(parts.next().unwrap_or_default());
+            for part in parts {
+                description.push_str(" · ");
+                description.push_str(match part {
+                    "only while its window is open" => tr::window_only(),
+                    "turned off in MacShot" => tr::macshot_off(),
+                    "the app has some hotkeys turned off, and Keyclash cannot tell which" => tr::disabled_unknown(),
+                    _ => part,
+                });
+            }
+            return description.into();
+        }
+        if self.origin == Origin::BuiltInDefault {
+            if let Some(key) = self
+                .detail
+                .strip_prefix("Rectangle default for ")
+                .and_then(|v| v.strip_suffix(" (not stored in its settings)"))
+            {
+                return tr::rectangle_default(key).into();
+            }
+            if let Some(version) = self
+                .detail
+                .strip_prefix("Spaceman ")
+                .and_then(|v| v.strip_suffix(" hotkey defaults; registration depends on Spaceman's runtime state"))
+            {
+                return tr::spaceman_detail(version).into();
+            }
+        }
+        match self.detail.as_str() {
+            "Keyboard › Press fn/Globe key to" => return tr::fn_setting().into(),
+            "accelerator in app.asar" => return tr::app_asar("accelerator").into(),
+            "globalShortcut.register in app.asar" => return tr::app_asar("globalShortcut.register").into(),
+            "Zethos default quick-entry shortcut (double-tap a modifier)" => return tr::zethos_default().into(),
+            "Zethos settings key \"customKeyboardShortcut\"" => {
+                return format!("Zethos · {}", tr::settings_key("customKeyboardShortcut")).into();
+            }
+            _ => {}
+        }
+        if let Some(rest) = self
+            .detail
+            .strip_prefix("Custom menu shortcut (System Settings › Keyboard › App Shortcuts)")
+        {
+            return format!("{}{rest}", tr::macos_app_shortcuts()).into();
+        }
+        std::borrow::Cow::Borrowed(&self.detail)
+    }
+
     pub fn source_label(&self) -> &'static str {
-        if self.retained_menu { crate::i18n::pick("Menu (unverified)", "菜单（未验证）") } else { self.origin.label() }
+        if self.retained_menu { tr::unverified_menu() } else { self.origin.label() }
     }
 }
 
@@ -276,6 +377,24 @@ pub struct SourceNote {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_details_localize_only_generated_text() {
+        use crate::i18n::{Lang, LanguagePref, resolve_with, with_test_lang};
+        let ids = vec!["com.example.A".to_owned(), "com.example.B".to_owned()];
+        let row = Shortcut::new("Tool", "Run", Trigger::combo(CMD, "K"), Scope::Global, Origin::AppSettings)
+            .detail("file · Only in my macro");
+        for pref in LanguagePref::ALL.into_iter().skip(1) {
+            let _lang = with_test_lang(resolve_with(pref, Lang::En));
+            let only = row.clone().in_apps(AppContext::Only(ids.clone()));
+            let except = row.clone().in_apps(AppContext::Except(ids.clone()));
+            let names = ids.join(tr::list_separator());
+            assert_eq!(only.display_detail(), format!("file · Only in my macro · {}", tr::only_in(&names)));
+            assert_eq!(except.display_detail(), format!("file · Only in my macro · {}", tr::except_in(&names)));
+            assert_eq!(only.detail, "file · Only in my macro · Only in com.example.A, com.example.B");
+            assert_eq!(except.detail, "file · Only in my macro · Except in com.example.A, com.example.B");
+        }
+    }
 
     #[test]
     fn classifies_every_shortcut_origin() {

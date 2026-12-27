@@ -39,6 +39,10 @@ Download [Keyclash.zip](https://github.com/hitpoint-hi/keyclash/releases/latest/
 2. Click **Ask macOS for permission**. Enable Keyclash in Accessibility to read live menus and use Peek.
 3. If **Where we looked** shows blocked app settings, you can enable Full Disk Access in **System Settings → Privacy & Security**. Then click **Scan again**.
 
+## Language
+
+Keyclash follows the first supported language in your macOS list. Choose English, 简体中文, 繁體中文, 日本語, 한국어, Español, Deutsch, or Français under **Settings → Language**. For one run, use `--lang` or `KEYCLASH_LANG` with `auto`, `en`, `zh-Hans`, `zh-Hant`, `ja`, `ko`, `es`, `de`, or `fr`. Regional tags such as `zh-TW` and `es-MX` also work.
+
 ## Updates
 
 The installed app checks `keyclash.app/version.json` automatically at most once every 24 hours. When an update is available, direct installs can click **Update to vX.Y.Z** to download, verify (SHA-256 and Apple Developer ID signature), replace `Keyclash.app` in place, and relaunch. Homebrew installs show a button to copy `brew upgrade --cask keyclash`. **Skip this version** hides that release. You can check manually or turn off automatic checks under **Settings → Updates**.
@@ -72,7 +76,7 @@ If you upgrade from 0.1.0, macOS may ask for Accessibility permission again beca
 
 ### New in v0.1.7
 
-- **Simplified Chinese interface.** Switch between automatic macOS language detection, English, and Simplified Chinese (`简体中文`) under **Settings → Language**, or override for one run with `--lang` / `KEYCLASH_LANG`. Native macOS CJK fonts render Chinese labels and Peek search terms without bundling extra font files. [Issue #28](https://github.com/hitpoint-hi/keyclash/issues/28), [#31](https://github.com/hitpoint-hi/keyclash/pull/31)
+- **Simplified Chinese interface.** Added automatic language detection and Simplified Chinese support. [Issue #28](https://github.com/hitpoint-hi/keyclash/issues/28), [#31](https://github.com/hitpoint-hi/keyclash/pull/31)
 - **OpenGL fallback for non-Metal Macs.** Keyclash detects whether a Metal device is available and automatically falls back to OpenGL (`glow`) on older non-Metal Macs so the main window, Settings, and Peek still open. Use `--renderer glow` or `KEYCLASH_RENDERER=glow` to force OpenGL directly. [Issue #26](https://github.com/hitpoint-hi/keyclash/issues/26), [#30](https://github.com/hitpoint-hi/keyclash/pull/30)
 - **Security and site metadata.** Patched `serde_json` and `url` advisories and added `llms.txt` site metadata and PR CI checks. [#27](https://github.com/hitpoint-hi/keyclash/pull/27), [#29](https://github.com/hitpoint-hi/keyclash/pull/29)
 
@@ -169,7 +173,7 @@ cargo run -- --bundle dist                  # make dist/Keyclash.app, for a down
 cargo run -- --screenshot shots/now.png     # draw the window to a PNG and exit
 cargo run -- --screenshot x.png --tab lookup --lookup "cmd shift t"   # a tab, with lookup text
 cargo run -- --screenshot x.png --tab apps --app bobko.aerospace        # By app with one app selected
-cargo run -- --lang zh                      # run with Simplified Chinese UI (auto, en, or zh)
+cargo run -- --lang zh-Hant                 # use Traditional Chinese for this run
 cargo run -- --renderer glow                # force the OpenGL fallback renderer (auto, wgpu, or glow)
 ```
 

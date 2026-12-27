@@ -78,9 +78,15 @@ pub struct Settings {
     pub dismissed_update: Option<String>,
     #[serde(default)]
     pub last_update_check_unix: Option<u64>,
-    /// UI language preference: follow macOS (`auto`), English (`en`), or Simplified Chinese (`zh_hans`).
-    #[serde(default)]
+    /// Missing languages and codes saved by newer versions follow macOS.
+    #[serde(default, deserialize_with = "deserialize_language")]
     pub language: crate::i18n::LanguagePref,
+}
+
+fn deserialize_language<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<crate::i18n::LanguagePref, D::Error> {
+    let code = String::deserialize(deserializer)?;
+    let value = serde::de::value::StrDeserializer::<D::Error>::new(&code);
+    Ok(crate::i18n::LanguagePref::deserialize(value).unwrap_or_default())
 }
 
 /// Default text size: 13 points.
@@ -169,6 +175,31 @@ mod tests {
         assert!(s.dismissed_update.is_none());
         assert_eq!(s.last_update_check_unix, None);
         assert_eq!(s.language, crate::i18n::LanguagePref::Auto);
+    }
+
+    #[test]
+    fn unknown_language_preserves_the_settings_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let json = r#"{
+            "welcomed": true, "count_keys": true, "panel_key": "option", "panel_font": 16.5,
+            "highlight_mode": 2, "panel_pos": [100, 200], "panel_size": [560, 720],
+            "automatic_update_checks": false, "dismissed_update": "0.1.7",
+            "last_update_check_unix": 1234, "language": "pt_br"
+        }"#;
+        std::fs::write(&path, json).unwrap();
+        let settings: Settings = crate::sources::read_json(&path).unwrap();
+        assert_eq!(settings.language, crate::i18n::LanguagePref::Auto);
+        assert!(settings.welcomed && settings.count_keys);
+        assert_eq!(settings.panel_key, PanelKey::Option);
+        assert_eq!(settings.panel_font, 16.5);
+        assert!(!settings.automatic_update_checks);
+        assert_eq!(settings.highlight_mode, 2);
+        assert_eq!(settings.panel_pos, Some([100., 200.]));
+        assert_eq!(settings.panel_size, Some([560., 720.]));
+        assert_eq!(settings.dismissed_update.as_deref(), Some("0.1.7"));
+        assert_eq!(settings.last_update_check_unix, Some(1234));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), json);
     }
 
     #[test]
