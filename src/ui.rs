@@ -7,7 +7,7 @@ use crate::model::*;
 use crate::scan::{self, ScanResult};
 use crate::theme::{self, callout, cap, card, chip, dot, medium, num, overline, pill, segmented, semi, tab, th};
 use eframe::egui::{self, Color32, RichText};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -177,6 +177,15 @@ enum Msg {
     Deep(ScanResult),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ConflictSig {
+    kind: Kind,
+    trigger: Trigger,
+    /// Sorted, deduplicated `(owner_lower, action)` pairs so independent InsideApp conflicts
+    /// on the same trigger stay distinct.
+    members: Vec<(String, String)>,
+}
+
 pub struct AtlasApp {
     quick: ScanResult,
     /// The last result of the slow sources. None until the first deep scan ends.
@@ -270,11 +279,14 @@ pub struct AtlasApp {
     /// Cached counts for the header and clean-slate summary, refreshed in `reindex()`.
     scanned_apps: usize,
     enabled_shortcuts: usize,
-    /// Non-Shared conflicts from the last completed scan with complete menu evidence:
-    /// `(kind, trigger) -> Vec<(owner, action)>`, used to attribute verified resolutions honestly.
-    prev_real_conflicts: HashMap<(Kind, Trigger), Vec<(String, String)>>,
+    /// Non-Shared conflicts from the last completed scan with complete menu evidence, used to
+    /// attribute verified resolutions honestly without collapsing independent same-trigger groups.
+    prev_real_conflicts: HashSet<ConflictSig>,
+    /// Exact enabled trigger sets per `(owner_lower, action)` at the last completed scan, so
+    /// deletion/disabling or unchanged pre-existing alternative bindings never count as a move.
+    prev_member_triggers: HashMap<(String, String), BTreeSet<Trigger>>,
     /// Conflict signatures verified as resolved during this session (cleared if a conflict returns).
-    session_resolved: HashSet<(Kind, Trigger)>,
+    session_resolved: HashSet<ConflictSig>,
     /// The app icon, for the header.
     logo: Option<egui::TextureHandle>,
     /// The welcome page is open (first start, or from Settings).
@@ -368,7 +380,8 @@ impl AtlasApp {
             scan_gen: 0,
             scanned_apps: 0,
             enabled_shortcuts: 0,
-            prev_real_conflicts: HashMap::new(),
+            prev_real_conflicts: HashSet::new(),
+            prev_member_triggers: HashMap::new(),
             session_resolved: HashSet::new(),
             show_welcome: false,
             welcome_count: false,
@@ -544,7 +557,7 @@ impl AtlasApp {
         self.used = crate::fix::used_triggers(&self.data.shortcuts);
         self.not_running = self.data.not_running();
         self.live_conflicts = conflicts::for_view(&self.data.shortcuts, false, &self.not_running, false);
-        let apps: HashSet<String> = self.data.shortcuts.iter().map(|s| s.owner()).collect();
+        let apps: HashSet<String> = self.data.shortcuts.iter().filter(|s| s.enabled).map(|s| s.owner()).collect();
         self.scanned_apps = apps.len();
         self.enabled_shortcuts = self.data.shortcuts.iter().filter(|s| s.enabled).count();
         self.conflict_filters = None;
@@ -556,52 +569,59 @@ impl AtlasApp {
 
     fn has_incomplete_menus(&self) -> bool {
         self.data.shortcuts.iter().any(|s| s.enabled && s.retained_menu)
+            || !self.data.incomplete_live_bundles.is_empty()
     }
 
     fn record_completed_conflicts(&mut self) {
         if self.has_incomplete_menus() || self.enabled_shortcuts == 0 {
             return;
         }
-        let mut current: HashMap<(Kind, Trigger), Vec<(String, String)>> = HashMap::new();
+        let mut current_triggers: HashMap<(String, String), BTreeSet<Trigger>> = HashMap::new();
+        for s in self.data.shortcuts.iter().filter(|s| s.enabled && !s.retained_menu) {
+            current_triggers
+                .entry((s.owner().to_ascii_lowercase(), s.action.clone()))
+                .or_default()
+                .insert(s.trigger.clone());
+        }
+
+        let mut current: HashSet<ConflictSig> = HashSet::new();
         for c in self.conflicts.iter().filter(|c| c.kind != Kind::Shared) {
-            let members: Vec<(String, String)> = c
+            let mut members: Vec<(String, String)> = c
                 .members
                 .iter()
                 .filter_map(|&i| self.data.shortcuts.get(i))
                 .map(|s| (s.owner().to_ascii_lowercase(), s.action.clone()))
                 .collect();
-            current.insert((c.kind, c.trigger.clone()), members);
+            members.sort();
+            members.dedup();
+            current.insert(ConflictSig { kind: c.kind, trigger: c.trigger.clone(), members });
         }
 
         // If any previously resolved conflict returned (e.g. after Undo), drop it from resolved set.
-        self.session_resolved.retain(|sig| !current.contains_key(sig));
+        self.session_resolved.retain(|sig| !current.contains(sig));
 
-        // Attribute a disappearance as a verified resolution ONLY when all participating apps/actions
-        // remain present as enabled, complete shortcuts and at least one moved off the clashing trigger.
-        for (sig, prev_members) in &self.prev_real_conflicts {
-            if current.contains_key(sig) {
+        // Attribute a disappearance as a verified resolution ONLY when every participating action
+        // remains enabled and at least one lost the clashing trigger AND gained a brand-new trigger
+        // it did not previously hold (so deletion, disabling, or unchanged alternatives never count).
+        for prev_sig in &self.prev_real_conflicts {
+            if current.contains(prev_sig) {
                 continue;
             }
-            let all_owners_present = prev_members.iter().all(|(owner, _)| {
-                self.data
-                    .shortcuts
-                    .iter()
-                    .any(|s| s.enabled && !s.retained_menu && s.owner().eq_ignore_ascii_case(owner))
+            let all_actions_still_enabled = prev_sig
+                .members
+                .iter()
+                .all(|key| current_triggers.get(key).is_some_and(|set| !set.is_empty()));
+            let any_genuinely_moved = prev_sig.members.iter().any(|key| {
+                let Some(now_set) = current_triggers.get(key) else { return false };
+                let Some(prev_set) = self.prev_member_triggers.get(key) else { return false };
+                !now_set.contains(&prev_sig.trigger) && now_set.difference(prev_set).next().is_some()
             });
-            let any_moved = prev_members.iter().any(|(owner, action)| {
-                self.data.shortcuts.iter().any(|s| {
-                    s.enabled
-                        && !s.retained_menu
-                        && s.owner().eq_ignore_ascii_case(owner)
-                        && s.action == *action
-                        && s.trigger != sig.1
-                })
-            });
-            if all_owners_present && any_moved {
-                self.session_resolved.insert(sig.clone());
+            if all_actions_still_enabled && any_genuinely_moved {
+                self.session_resolved.insert(prev_sig.clone());
             }
         }
         self.prev_real_conflicts = current;
+        self.prev_member_triggers = current_triggers;
     }
 
     fn is_unfiltered_real_view(&self) -> bool {
@@ -3755,7 +3775,8 @@ mod tests {
             scan_gen: 0,
             scanned_apps: 0,
             enabled_shortcuts: 0,
-            prev_real_conflicts: HashMap::new(),
+            prev_real_conflicts: HashSet::new(),
+            prev_member_triggers: HashMap::new(),
             session_resolved: HashSet::new(),
             show_welcome: false,
             welcome_count: false,
@@ -4301,5 +4322,107 @@ mod tests {
         let nodes3 = out3.platform_output.accesskit_update.unwrap().nodes;
         assert!(nodes3.iter().any(|(_, n)| node_text(n) == Some("Checking for conflicts…")));
         assert!(!nodes3.iter().any(|(_, n)| node_text(n).is_some_and(|l| l.contains("conflicts remaining"))));
+
+        // 5. First partial read and partial reread with ZERO retained rows (tracked via `incomplete_live_bundles`)
+        //    must still block "All clear".
+        let one_row = Shortcut::new("PartialApp", "Only Seen", Trigger::combo(CMD, "P"), Scope::App, Origin::LiveMenu)
+            .bundle(Some("com.example.partial"));
+        let mut deep_app = test_app(vec![], dir.path().join("agent-deep-partial"));
+        deep_app.quick.ax_trusted = true;
+        deep_app.deep = Some(ScanResult { ax_trusted: true, ..Default::default() });
+        let (tx2, rx2) = mpsc::channel();
+        deep_app.learn_rx = Some(rx2);
+        // First partial read (0 retained rows, bundle recorded in `incomplete_live_bundles`).
+        tx2.send(crate::learn::LearnMsg::Learned {
+            name: "PartialApp".into(),
+            bundle: "com.example.partial".into(),
+            shortcuts: vec![one_row.clone()],
+            complete: false,
+            titles: None,
+        })
+        .unwrap();
+        deep_app.poll_learn();
+        let mut out_dp1 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            deep_app.draw_main_ui(ui);
+        });
+        out_dp1.textures_delta.clear();
+        let nodes_dp1 = out_dp1.platform_output.accesskit_update.unwrap().nodes;
+        assert!(nodes_dp1.iter().any(|(_, n)| node_text(n) == Some("Some app menus were only partially read.")));
+        assert!(!nodes_dp1.iter().any(|(_, n)| node_text(n) == Some("All clear")));
+
+        // Complete read clears incomplete flag -> now "All clear".
+        tx2.send(crate::learn::LearnMsg::Learned {
+            name: "PartialApp".into(),
+            bundle: "com.example.partial".into(),
+            shortcuts: vec![one_row.clone()],
+            complete: true,
+            titles: None,
+        })
+        .unwrap();
+        deep_app.poll_learn();
+        // Partial reread observing the same shortcut (0 retained rows) must block "All clear" again.
+        tx2.send(crate::learn::LearnMsg::Learned {
+            name: "PartialApp".into(),
+            bundle: "com.example.partial".into(),
+            shortcuts: vec![one_row],
+            complete: false,
+            titles: None,
+        })
+        .unwrap();
+        deep_app.poll_learn();
+        let mut out_dp2 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            deep_app.draw_main_ui(ui);
+        });
+        out_dp2.textures_delta.clear();
+        let nodes_dp2 = out_dp2.platform_output.accesskit_update.unwrap().nodes;
+        assert!(nodes_dp2.iter().any(|(_, n)| node_text(n) == Some("Some app menus were only partially read.")));
+        assert!(!nodes_dp2.iter().any(|(_, n)| node_text(n) == Some("All clear")));
+
+        // 6. Deleting or disabling a conflicting action (even with an unchanged alternative binding on the
+        //    other action) must NOT claim "1 conflict resolved", and mixed disabled apps don't inflate app count.
+        let a_h = Shortcut::new("AppA", "Run", Trigger::combo(CMD, "H"), Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.example.a"));
+        let a_j = Shortcut::new("AppA", "Run", Trigger::combo(CMD, "J"), Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.example.a"));
+        let mut b_h = Shortcut::new("AppB", "Hide", Trigger::combo(CMD, "H"), Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.example.b"));
+        let b_k = Shortcut::new("AppB", "Help", Trigger::combo(CMD, "K"), Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.example.b"));
+        let mut del_app = test_app(vec![a_h.clone(), a_j.clone(), b_h.clone(), b_k.clone()], dir.path().join("agent-del"));
+        del_app.quick.ax_trusted = true;
+        assert_eq!(del_app.prev_real_conflicts.len(), 1);
+        // Disable b_h without moving any shortcut.
+        b_h.enabled = false;
+        del_app.quick.shortcuts = vec![a_h, a_j, b_h, b_k];
+        del_app.apply();
+        assert_eq!(del_app.session_resolved.len(), 0, "Disabling a conflicting action must not count as a verified move");
+
+        // Disabled-only second app must not inflate scanned app count ("1 shortcut across 1 app").
+        let mut disabled_only = Shortcut::new("OffApp", "Off", Trigger::combo(CMD, "L"), Scope::App, Origin::AppSettings)
+            .bundle(Some("com.example.off"));
+        disabled_only.enabled = false;
+        let enabled_only = Shortcut::new("OnApp", "On", Trigger::combo(CMD, "M"), Scope::App, Origin::AppSettings)
+            .bundle(Some("com.example.on"));
+        let mix_app = test_app(vec![enabled_only, disabled_only], dir.path().join("agent-mix"));
+        assert_eq!(mix_app.enabled_shortcuts, 1);
+        assert_eq!(mix_app.scanned_apps, 1);
+
+        // 7. Two independent InsideApp conflicts sharing ⌘H must track as 2 separate resolutions,
+        //    and returning one (Undo) must drop the count to 1.
+        let x1 = Shortcut::new("AppX", "Act1", Trigger::combo(CMD, "H"), Scope::App, Origin::LiveMenu).bundle(Some("com.example.x"));
+        let x2 = Shortcut::new("AppX", "Act2", Trigger::combo(CMD, "H"), Scope::App, Origin::LiveMenu).bundle(Some("com.example.x"));
+        let y1 = Shortcut::new("AppY", "Act1", Trigger::combo(CMD, "H"), Scope::App, Origin::LiveMenu).bundle(Some("com.example.y"));
+        let y2 = Shortcut::new("AppY", "Act2", Trigger::combo(CMD, "H"), Scope::App, Origin::LiveMenu).bundle(Some("com.example.y"));
+        let mut multi = test_app(vec![x1.clone(), x2.clone(), y1.clone(), y2.clone()], dir.path().join("agent-multi"));
+        assert_eq!(multi.prev_real_conflicts.len(), 2);
+        let x1_moved = Shortcut::new("AppX", "Act1", Trigger::combo(CMD, "J"), Scope::App, Origin::LiveMenu).bundle(Some("com.example.x"));
+        let y1_moved = Shortcut::new("AppY", "Act1", Trigger::combo(CMD, "K"), Scope::App, Origin::LiveMenu).bundle(Some("com.example.y"));
+        multi.quick.shortcuts = vec![x1_moved, x2.clone(), y1_moved.clone(), y2.clone()];
+        multi.apply();
+        assert_eq!(multi.session_resolved.len(), 2);
+        // Undo AppX back to ⌘H -> resolved drops from 2 to 1.
+        multi.quick.shortcuts = vec![x1, x2, y1_moved, y2];
+        multi.apply();
+        assert_eq!(multi.session_resolved.len(), 1);
     }
 }
