@@ -270,9 +270,11 @@ pub struct AtlasApp {
     /// Cached counts for the header and clean-slate summary, refreshed in `reindex()`.
     scanned_apps: usize,
     enabled_shortcuts: usize,
-    /// Highest total non-Shared conflict count observed across completed scans this session,
-    /// used to compute an honest resolved count (closing a tool without fixing its binding never counts).
-    peak_real_conflicts: usize,
+    /// Non-Shared conflicts from the last completed scan with complete menu evidence:
+    /// `(kind, trigger) -> Vec<(owner, action)>`, used to attribute verified resolutions honestly.
+    prev_real_conflicts: HashMap<(Kind, Trigger), Vec<(String, String)>>,
+    /// Conflict signatures verified as resolved during this session (cleared if a conflict returns).
+    session_resolved: HashSet<(Kind, Trigger)>,
     /// The app icon, for the header.
     logo: Option<egui::TextureHandle>,
     /// The welcome page is open (first start, or from Settings).
@@ -366,7 +368,8 @@ impl AtlasApp {
             scan_gen: 0,
             scanned_apps: 0,
             enabled_shortcuts: 0,
-            peak_real_conflicts: 0,
+            prev_real_conflicts: HashMap::new(),
+            session_resolved: HashSet::new(),
             show_welcome: false,
             welcome_count: false,
             logo: crate::bundle::decode_png(crate::bundle::LOGO_PNG).map(|(rgba, w, h)| {
@@ -551,19 +554,68 @@ impl AtlasApp {
         list.iter().filter(|c| c.kind != Kind::Shared).count()
     }
 
+    fn has_incomplete_menus(&self) -> bool {
+        self.data.shortcuts.iter().any(|s| s.enabled && s.retained_menu)
+    }
+
     fn record_completed_conflicts(&mut self) {
-        let total = Self::real_conflict_count(&self.conflicts);
-        self.peak_real_conflicts = self.peak_real_conflicts.max(total);
+        if self.has_incomplete_menus() || self.enabled_shortcuts == 0 {
+            return;
+        }
+        let mut current: HashMap<(Kind, Trigger), Vec<(String, String)>> = HashMap::new();
+        for c in self.conflicts.iter().filter(|c| c.kind != Kind::Shared) {
+            let members: Vec<(String, String)> = c
+                .members
+                .iter()
+                .filter_map(|&i| self.data.shortcuts.get(i))
+                .map(|s| (s.owner().to_ascii_lowercase(), s.action.clone()))
+                .collect();
+            current.insert((c.kind, c.trigger.clone()), members);
+        }
+
+        // If any previously resolved conflict returned (e.g. after Undo), drop it from resolved set.
+        self.session_resolved.retain(|sig| !current.contains_key(sig));
+
+        // Attribute a disappearance as a verified resolution ONLY when all participating apps/actions
+        // remain present as enabled, complete shortcuts and at least one moved off the clashing trigger.
+        for (sig, prev_members) in &self.prev_real_conflicts {
+            if current.contains_key(sig) {
+                continue;
+            }
+            let all_owners_present = prev_members.iter().all(|(owner, _)| {
+                self.data
+                    .shortcuts
+                    .iter()
+                    .any(|s| s.enabled && !s.retained_menu && s.owner().eq_ignore_ascii_case(owner))
+            });
+            let any_moved = prev_members.iter().any(|(owner, action)| {
+                self.data.shortcuts.iter().any(|s| {
+                    s.enabled
+                        && !s.retained_menu
+                        && s.owner().eq_ignore_ascii_case(owner)
+                        && s.action == *action
+                        && s.trigger != sig.1
+                })
+            });
+            if all_owners_present && any_moved {
+                self.session_resolved.insert(sig.clone());
+            }
+        }
+        self.prev_real_conflicts = current;
+    }
+
+    fn is_unfiltered_real_view(&self) -> bool {
+        self.loaded
+            && !self.scanning
+            && !self.custom_only
+            && self.search.trim().is_empty()
+            && [Kind::Clash, Kind::Blocks, Kind::SameModifier, Kind::InsideApp]
+                .iter()
+                .all(|k| self.show_kind.get(k).copied().unwrap_or(false))
     }
 
     fn is_clean_slate_conflicts(&self) -> bool {
-        if !self.loaded || self.scanning || self.custom_only || !self.search.trim().is_empty() {
-            return false;
-        }
-        let all_real_kinds_shown = [Kind::Clash, Kind::Blocks, Kind::SameModifier, Kind::InsideApp]
-            .iter()
-            .all(|k| self.show_kind.get(k).copied().unwrap_or(false));
-        if !all_real_kinds_shown {
+        if !self.is_unfiltered_real_view() || self.enabled_shortcuts == 0 || self.scanned_apps == 0 || self.has_incomplete_menus() {
             return false;
         }
         if self.include_inactive {
@@ -906,9 +958,27 @@ impl AtlasApp {
                         pick("Checking for conflicts…", "正在检查冲突…"),
                         pick("Keyclash is still reading app code and live menus.", "Keyclash 仍在读取应用代码和实时菜单。"),
                     );
+                } else if self.enabled_shortcuts == 0 && self.is_unfiltered_real_view() {
+                    empty(
+                        ui,
+                        pick("No enabled shortcuts found.", "未找到已启用的快捷键。"),
+                        pick(
+                            "Check Accessibility or Full Disk Access under Where we looked, then click Scan again.",
+                            "请在“扫描来源”中检查辅助功能或完全磁盘访问权限，然后点击“重新扫描”。",
+                        ),
+                    );
+                } else if self.has_incomplete_menus() && self.is_unfiltered_real_view() {
+                    empty(
+                        ui,
+                        pick("Some app menus were only partially read.", "部分应用菜单仅完成部分读取。"),
+                        pick(
+                            "Focus those apps or click Scan again so Keyclash can verify all menu shortcuts.",
+                            "请切换到相关应用或点击“重新扫描”，以便 Keyclash 验证全部菜单快捷键。",
+                        ),
+                    );
                 } else if self.is_clean_slate_conflicts() {
                     let total_real = Self::real_conflict_count(&self.conflicts);
-                    let resolved = self.peak_real_conflicts.saturating_sub(total_real);
+                    let resolved = self.session_resolved.len();
                     let inactive_only = if self.include_inactive {
                         0
                     } else {
@@ -1842,7 +1912,7 @@ fn conflicts_victory_state(
     let card_w = ui.available_width().min(520.0);
     let side_pad = ((ui.available_width() - card_w) * 0.5).max(0.0);
 
-    ui.add_space(8.0);
+    ui.add_space(4.0);
     ui.horizontal(|ui| {
         if side_pad > 0.0 {
             ui.add_space(side_pad);
@@ -1851,42 +1921,44 @@ fn conflicts_victory_state(
             egui::vec2(card_w, 0.0),
             egui::Layout::top_down(egui::Align::Center),
             |ui| {
-                card().inner_margin(egui::Margin::symmetric(22, 14)).show(ui, |ui| {
+                card().inner_margin(egui::Margin::symmetric(20, 12)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.vertical_centered(|ui| {
                         // Crisp vector checkmark emblem in theme `good` palette (works in light & dark).
-                        let (emblem, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
+                        let (emblem, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
                         let p = ui.painter();
                         p.circle(
                             emblem.center(),
-                            15.0,
+                            13.0,
                             t.tint(t.good, 0.14),
                             egui::Stroke::new(1.5, t.good),
                         );
                         let c = emblem.center();
                         let check = [
-                            egui::pos2(c.x - 5.5, c.y + 0.5),
-                            egui::pos2(c.x - 1.2, c.y + 4.8),
-                            egui::pos2(c.x + 6.5, c.y - 4.0),
+                            egui::pos2(c.x - 4.8, c.y + 0.4),
+                            egui::pos2(c.x - 1.0, c.y + 4.2),
+                            egui::pos2(c.x + 5.6, c.y - 3.4),
                         ];
                         p.line_segment([check[0], check[1]], egui::Stroke::new(2.0, t.good));
                         p.line_segment([check[1], check[2]], egui::Stroke::new(2.0, t.good));
 
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                         pill(ui, pick("All clear", "全部无冲突"), t.good);
-                        ui.add_space(3.0);
+                        ui.add_space(2.0);
 
                         let headline = if inactive_only == 0 {
                             pick("0 conflicts remaining", "剩余 0 个冲突")
                         } else {
                             pick("0 active conflicts remaining", "当前剩余 0 个生效冲突")
                         };
-                        let heading_resp = ui.label(semi(headline).size(18.0).color(t.text));
+                        let heading_resp = ui.label(semi(headline).size(17.0).color(t.text));
                         ui.ctx().accesskit_node_builder(heading_resp.id, |n| {
                             n.set_live(egui::accesskit::Live::Polite);
                         });
 
-                        ui.add_space(4.0);
+                        ui.add_space(2.0);
+                        let s_word = if shortcuts == 1 { "shortcut" } else { "shortcuts" };
+                        let a_word = if apps == 1 { "app" } else { "apps" };
                         let summary = if resolved > 0 {
                             if is_zh() {
                                 format!(
@@ -1897,39 +1969,32 @@ fn conflicts_victory_state(
                                 )
                             } else {
                                 format!(
-                                    "{} conflict{} resolved · {} shortcuts across {} {} checked",
+                                    "{} conflict{} resolved · {} {s_word} across {} {a_word} checked",
                                     num(resolved),
                                     if resolved == 1 { "" } else { "s" },
                                     num(shortcuts),
-                                    num(apps),
-                                    if apps == 1 { "app" } else { "apps" }
+                                    num(apps)
                                 )
                             }
                         } else if inactive_only == 0 {
                             if is_zh() {
                                 format!("已检查 {} 个应用的 {} 个快捷键，未发现冲突。", num(apps), num(shortcuts))
                             } else {
-                                format!(
-                                    "{} shortcuts across {} {} checked — no clashes found.",
-                                    num(shortcuts),
-                                    num(apps),
-                                    if apps == 1 { "app" } else { "apps" }
-                                )
+                                format!("{} {s_word} across {} {a_word} checked — no clashes found.", num(shortcuts), num(apps))
                             }
                         } else if is_zh() {
                             format!("已检查 {} 个应用的 {} 个快捷键，未发现当前生效冲突。", num(apps), num(shortcuts))
                         } else {
                             format!(
-                                "{} shortcuts across {} {} checked — no active clashes found.",
+                                "{} {s_word} across {} {a_word} checked — no active clashes found.",
                                 num(shortcuts),
-                                num(apps),
-                                if apps == 1 { "app" } else { "apps" }
+                                num(apps)
                             )
                         };
-                        ui.add(egui::Label::new(RichText::new(summary).size(13.0).color(t.text2)).wrap());
+                        ui.add(egui::Label::new(RichText::new(summary).size(12.5).color(t.text2)).wrap());
 
                         if inactive_only > 0 {
-                            ui.add_space(4.0);
+                            ui.add_space(2.0);
                             let caveat = if is_zh() {
                                 format!("未运行工具中存在 {} 个潜在冲突 — 勾选上方“包含未运行工具的潜在冲突”可查看。", num(inactive_only))
                             } else {
@@ -1939,12 +2004,19 @@ fn conflicts_victory_state(
                                     if inactive_only == 1 { "" } else { "s" }
                                 )
                             };
-                            ui.add(egui::Label::new(RichText::new(caveat).size(12.0).color(t.muted)).wrap());
+                            ui.add(egui::Label::new(RichText::new(caveat).size(11.5).color(t.muted)).wrap());
                         }
 
-                        ui.add_space(12.0);
-                        let btn = egui::Button::new(medium(pick("Explore Keyboard map", "查看键盘热图")).size(13.0));
+                        ui.add_space(8.0);
+                        let btn = egui::Button::new(medium(pick("Explore Keyboard map", "查看键盘视图")).size(12.5));
                         let resp = ui.add(btn);
+                        if resp.gained_focus() {
+                            ui.scroll_to_rect_animation(
+                                resp.rect.expand(8.0),
+                                None,
+                                egui::style::ScrollAnimation::none(),
+                            );
+                        }
                         theme::focus_ring(ui, &resp, 7);
                         if resp.clicked() {
                             explore_clicked = true;
@@ -3683,7 +3755,8 @@ mod tests {
             scan_gen: 0,
             scanned_apps: 0,
             enabled_shortcuts: 0,
-            peak_real_conflicts: 0,
+            prev_real_conflicts: HashMap::new(),
+            session_resolved: HashSet::new(),
             show_welcome: false,
             welcome_count: false,
             logo: None,
@@ -4007,22 +4080,34 @@ mod tests {
 
         let storage = dir.path().join("agent");
         let mut app = test_app(vec![aero.clone(), other.clone()], storage.clone());
-        assert_eq!(app.peak_real_conflicts, 1);
+        assert_eq!(app.prev_real_conflicts.len(), 1);
+        assert_eq!(app.session_resolved.len(), 0);
 
         // Seed an applied remap in isolated test storage so the Undo bar renders alongside the victory state.
         let menus = crate::remap::MenuAccess::new(&[]);
         let plan = crate::remap::propose(&aero, &crate::agent::shortcut_id(&aero), &Trigger::combo(OPT, "J"), &menus).unwrap();
         crate::remap::apply_in(&storage, &plan).unwrap();
 
-        // Simulate rescan after resolving the last remaining conflict (⌥H -> ⌥J).
+        // Simulate rescan after resolving the last remaining conflict (⌥H -> ⌥J), plus an inactive caveat
+        // so we test the tightest real-world 900x560 layout with production theme::setup.
         let aero_moved = Shortcut::new("AeroSpace", "focus left", Trigger::combo(OPT, "J"), Scope::Global, Origin::ConfigFile)
             .bundle(Some(crate::remap::AEROSPACE))
             .detail(format!("{} · [mode.main.binding] alt-j", cfg.display()));
-        app.quick.shortcuts = vec![aero_moved, other];
+        let closed_a = Shortcut::new("ClosedA", "Run", Trigger::combo(OPT, "K"), Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.example.closeda"));
+        let closed_b = Shortcut::new("ClosedB", "Run", Trigger::combo(OPT, "K"), Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.example.closedb"));
+        app.quick.ax_trusted = true;
+        app.quick.apps = vec![
+            AppInfo { name: "ClosedA".into(), bundle: Some("com.example.closeda".into()), path: "/Applications/ClosedA.app".into(), running: false, has_menu_file: false, has_electron: false, background_only: false },
+            AppInfo { name: "ClosedB".into(), bundle: Some("com.example.closedb".into()), path: "/Applications/ClosedB.app".into(), running: true, has_menu_file: false, has_electron: false, background_only: false },
+        ];
+        app.quick.shortcuts = vec![aero_moved, other, closed_a, closed_b];
         app.apply();
-        assert_eq!(app.peak_real_conflicts, 1);
+        assert_eq!(app.session_resolved.len(), 1);
 
         let ctx = egui::Context::default();
+        theme::setup(&ctx, Some(theme::Pref::Light));
         ctx.enable_accesskit();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 560.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -4034,11 +4119,11 @@ mod tests {
         fn node_text(n: &egui::accesskit::Node) -> Option<&str> { n.label().or_else(|| n.value()) }
         let (_, heading) = nodes
             .iter()
-            .find(|(_, n)| node_text(n) == Some("0 conflicts remaining"))
+            .find(|(_, n)| node_text(n) == Some("0 active conflicts remaining"))
             .expect("Clean-slate victory heading");
         assert_eq!(heading.live(), Some(egui::accesskit::Live::Polite));
         assert!(
-            nodes.iter().any(|(_, n)| node_text(n).is_some_and(|l| l.contains("1 conflict resolved") && l.contains("2 shortcuts across 2 apps"))),
+            nodes.iter().any(|(_, n)| node_text(n).is_some_and(|l| l.contains("1 conflict resolved") && l.contains("4 shortcuts across 4 apps"))),
             "Exact resolved and scanned summary missing"
         );
 
@@ -4047,9 +4132,54 @@ mod tests {
             .find(|(_, n)| node_text(n) == Some("Explore Keyboard map"))
             .expect("Explore Keyboard map button");
         let b = btn_node.bounds().unwrap();
-        assert!(b.y0 >= 0.0 && b.y1 <= 560.0, "Victory CTA clipped at 900x560 with Undo bar: y0={} y1={}", b.y0, b.y1);
+        // Account for 14pt bottom CentralPanel margin (scroll clip bottom = 546).
+        assert!(b.y0 >= 0.0 && b.y1 <= 546.0, "Victory CTA clipped by scroll viewport at 900x560: y0={} y1={}", b.y0, b.y1);
 
-        // Clicking the single secondary CTA navigates cleanly to Keyboard map.
+        // With the Accessibility permission banner visible, focusing the CTA scrolls it into view (<= 546).
+        app.quick.ax_trusted = false;
+        app.apply();
+        let mut out_perm = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            app.draw_main_ui(ui);
+        });
+        out_perm.textures_delta.clear();
+        let perm_nodes = out_perm.platform_output.accesskit_update.unwrap().nodes;
+        let (perm_btn_id, _) = perm_nodes
+            .iter()
+            .find(|(_, n)| node_text(n) == Some("Explore Keyboard map"))
+            .expect("Explore Keyboard map button with permission banner");
+        let focus_req = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Focus,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: *perm_btn_id,
+            data: None,
+        };
+        // Frame 1 delivers AccessKit Focus -> Frame 2 fires gained_focus() + scroll_to_rect -> Frame 3 paints scrolled.
+        let mut out_f1 = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), events: vec![egui::Event::AccessKitActionRequest(focus_req)], ..Default::default() },
+            |ui| {
+                app.draw_main_ui(ui);
+            },
+        );
+        out_f1.textures_delta.clear();
+        let mut out_f2 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            app.draw_main_ui(ui);
+        });
+        out_f2.textures_delta.clear();
+        let mut out_f3 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            app.draw_main_ui(ui);
+        });
+        out_f3.textures_delta.clear();
+        let f_nodes = out_f3.platform_output.accesskit_update.unwrap().nodes;
+        let (_, f_btn) = f_nodes
+            .iter()
+            .find(|(_, n)| node_text(n) == Some("Explore Keyboard map"))
+            .expect("Focused Explore Keyboard map button");
+        let fb = f_btn.bounds().unwrap();
+        assert!(fb.y0 >= 0.0 && fb.y1 <= 546.0, "Focused Victory CTA did not scroll into 546pt clip rect: y0={} y1={}", fb.y0, fb.y1);
+
+        // Restore trusted state and click the single secondary CTA to navigate cleanly to Keyboard map.
+        app.quick.ax_trusted = true;
+        app.apply();
         let click = egui::accesskit::ActionRequest {
             action: egui::accesskit::Action::Click,
             target_tree: egui::accesskit::TreeId::ROOT,
@@ -4067,20 +4197,78 @@ mod tests {
     }
 
     #[test]
-    fn filtered_empty_scanning_and_inactive_caveats_stay_honest() {
+    fn partial_menu_read_empty_inventory_and_filtered_empty_never_falsely_claim_victory() {
         let dir = tempfile::tempdir().unwrap();
-        let s1 = Shortcut::new("ToolA", "Run", Trigger::combo(OPT, "H"), Scope::Global, Origin::AppSettings)
-            .bundle(Some("com.example.toola"));
-        let s2 = Shortcut::new("ToolB", "Run", Trigger::combo(OPT, "H"), Scope::Global, Origin::AppSettings)
-            .bundle(Some("com.example.toolb"));
-
-        let mut app = test_app(vec![s1.clone(), s2.clone()], dir.path().join("agent"));
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 560.0));
         fn node_text(n: &egui::accesskit::Node) -> Option<&str> { n.label().or_else(|| n.value()) }
 
-        // 1. Active conflicts hidden by search must show filtered empty state, never victory state.
+        // 1. Empty inventory (0 shortcuts) must show empty-inventory guidance, NEVER "All clear".
+        let mut empty_app = test_app(vec![], dir.path().join("agent-empty"));
+        let mut out_e = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            empty_app.draw_main_ui(ui);
+        });
+        out_e.textures_delta.clear();
+        let nodes_e = out_e.platform_output.accesskit_update.unwrap().nodes;
+        assert!(nodes_e.iter().any(|(_, n)| node_text(n) == Some("No enabled shortcuts found.")));
+        assert!(!nodes_e.iter().any(|(_, n)| node_text(n) == Some("All clear")));
+
+        // 2. Partial menu read via LearnMsg::Learned (`complete: true` -> `complete: false`) drops an
+        //    InsideApp duplicate into `retained_menu`: must NOT claim victory or "1 conflict resolved".
+        let m1 = Shortcut::new("DemoApp", "Action One", Trigger::combo(CMD, "G"), Scope::App, Origin::LiveMenu)
+            .bundle(Some("com.example.demo"));
+        let m2 = Shortcut::new("DemoApp", "Action Two", Trigger::combo(CMD, "G"), Scope::App, Origin::LiveMenu)
+            .bundle(Some("com.example.demo"));
+        let mut partial_app = test_app(vec![], dir.path().join("agent-partial"));
+        partial_app.quick.ax_trusted = true;
+        let (tx, rx) = mpsc::channel();
+        partial_app.learn_rx = Some(rx);
+        tx.send(crate::learn::LearnMsg::Learned {
+            name: "DemoApp".into(),
+            bundle: "com.example.demo".into(),
+            shortcuts: vec![m1.clone(), m2],
+            complete: true,
+            titles: None,
+        })
+        .unwrap();
+        partial_app.poll_learn();
+        assert_eq!(partial_app.prev_real_conflicts.len(), 1);
+        tx.send(crate::learn::LearnMsg::Learned {
+            name: "DemoApp".into(),
+            bundle: "com.example.demo".into(),
+            shortcuts: vec![m1],
+            complete: false,
+            titles: None,
+        })
+        .unwrap();
+        partial_app.poll_learn();
+        let mut out_p = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            partial_app.draw_main_ui(ui);
+        });
+        out_p.textures_delta.clear();
+        let nodes_p = out_p.platform_output.accesskit_update.unwrap().nodes;
+        assert!(nodes_p.iter().any(|(_, n)| node_text(n) == Some("Some app menus were only partially read.")));
+        assert!(!nodes_p.iter().any(|(_, n)| node_text(n) == Some("All clear")));
+        assert_eq!(partial_app.session_resolved.len(), 0);
+
+        // 3. Singular grammar for 1 shortcut across 1 app.
+        let single = Shortcut::new("Notes", "New Note", Trigger::combo(CMD, "N"), Scope::App, Origin::LiveMenu)
+            .bundle(Some("com.apple.Notes"));
+        let mut single_app = test_app(vec![single], dir.path().join("agent-single"));
+        let mut out_s = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            single_app.draw_main_ui(ui);
+        });
+        out_s.textures_delta.clear();
+        let nodes_s = out_s.platform_output.accesskit_update.unwrap().nodes;
+        assert!(nodes_s.iter().any(|(_, n)| node_text(n).is_some_and(|l| l.contains("1 shortcut across 1 app checked"))));
+
+        // 4. Active conflicts hidden by search, closed tools, and mid-scan stay honest.
+        let s1 = Shortcut::new("ToolA", "Run", Trigger::combo(OPT, "H"), Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.example.toola"));
+        let s2 = Shortcut::new("ToolB", "Run", Trigger::combo(OPT, "H"), Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.example.toolb"));
+        let mut app = test_app(vec![s1, s2], dir.path().join("agent"));
         app.search = "nonexistent-filter".into();
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             app.draw_main_ui(ui);
@@ -4090,7 +4278,6 @@ mod tests {
         assert!(nodes.iter().any(|(_, n)| node_text(n) == Some("No conflicts match these filters.")));
         assert!(!nodes.iter().any(|(_, n)| node_text(n).is_some_and(|l| l.contains("conflicts remaining"))));
 
-        // 2. Zero active conflicts with 1 closed-tool conflict must report "0 active conflicts remaining" + caveat.
         app.search.clear();
         app.quick.apps = vec![
             AppInfo { name: "ToolA".into(), bundle: Some("com.example.toola".into()), path: "/Applications/ToolA.app".into(), running: false, has_menu_file: false, has_electron: false, background_only: false },
@@ -4104,12 +4291,8 @@ mod tests {
         let nodes2 = out2.platform_output.accesskit_update.unwrap().nodes;
         assert!(nodes2.iter().any(|(_, n)| node_text(n) == Some("0 active conflicts remaining")));
         assert!(nodes2.iter().any(|(_, n)| node_text(n).is_some_and(|l| l.contains("1 potential conflict in closed tools"))));
-        assert!(
-            !nodes2.iter().any(|(_, n)| node_text(n).is_some_and(|l| l.contains("resolved"))),
-            "Closing an app without fixing its binding must not claim the conflict was resolved"
-        );
+        assert!(!nodes2.iter().any(|(_, n)| node_text(n).is_some_and(|l| l.contains("resolved"))));
 
-        // 3. Mid-scan state must never flash the victory state prematurely.
         app.scanning = true;
         let mut out3 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             app.draw_main_ui(ui);

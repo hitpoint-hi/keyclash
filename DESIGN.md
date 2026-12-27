@@ -176,7 +176,7 @@ Tests in `keyboard.rs` and `use_tab.rs` check these ratios in both themes.
 
 Keep the action, app, scope, source, and uncertainty readable together.
 Show active conflicts first. Inactive conflicts remain available through the explicit filter.
-When a completed unfiltered scan has zero remaining conflicts, show a calm clean-slate card with a vector checkmark paired with an "All clear" badge, exact resolved/scanned counts, any closed-tool caveat, and a single secondary action to explore the Keyboard map; keep the filtered empty state whenever active filters hide existing conflicts.
+When a completed, unfiltered scan has scanned shortcuts, no incomplete menu reads, and zero remaining conflicts, show a calm clean-slate card with a vector checkmark paired with an "All clear" badge (keeping 4.5:1 contrast in both themes), exact scanned and verified resolved counts, any closed-tool caveat, and a single secondary action to explore the Keyboard map (scrolling into view when focused). Show distinct honest states for empty inventories, incomplete menu reads, and filtered-out conflicts.
 Blocked-shortcut cards name the blocking app beside the keys. Their explanation states when its global shortcut takes priority and how to use the affected action.
 Use "May be blocked by" when the blocker is estimated or not running. Wrap this explanation so it remains visible.
 Key combinations expose one complete spoken label rather than isolated painted symbols.
