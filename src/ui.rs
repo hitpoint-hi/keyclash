@@ -183,6 +183,8 @@ pub struct AtlasApp {
     deep: Option<ScanResult>,
     data: ScanResult,
     conflicts: Vec<Conflict>,
+    /// Live active conflicts across all shortcuts (independent of Conflicts tab filters), used by Keyboard map.
+    live_conflicts: Vec<Conflict>,
     filtered_conflicts: Vec<Conflict>,
     conflict_filters: Option<(bool, bool)>,
     rx: Option<mpsc::Receiver<Msg>>,
@@ -248,6 +250,8 @@ pub struct AtlasApp {
     /// Installed apps that are not open now (bundle ids).
     not_running: HashSet<String>,
     export_msg: Option<String>,
+    remap_ui: crate::remap_ui::RemapUi,
+    rescan_pending: bool,
     // Menus learned in the background when an app starts.
     learn_rx: Option<mpsc::Receiver<crate::learn::LearnMsg>>,
     /// What was learned last, and when, for a short note in the header.
@@ -290,6 +294,7 @@ impl AtlasApp {
             deep: None,
             data,
             conflicts,
+            live_conflicts: Vec::new(),
             filtered_conflicts: Vec::new(),
             conflict_filters: None,
             rx: None,
@@ -342,6 +347,8 @@ impl AtlasApp {
             used: HashSet::new(),
             not_running: HashSet::new(),
             export_msg: None,
+            remap_ui: Default::default(),
+            rescan_pending: false,
             learn_rx: None,
             learned: None,
             last_layout_check: std::time::Instant::now(),
@@ -448,6 +455,15 @@ impl AtlasApp {
         self.data = scan::merge(&self.quick, self.deep.as_ref());
         self.conflicts = conflicts::find(&self.data.shortcuts);
         self.reindex();
+        self.remap_ui.sync_with_scan(&self.data.shortcuts, &self.data.apps, &self.used);
+    }
+
+    fn request_rescan(&mut self, ctx: &egui::Context) {
+        if self.scanning {
+            self.rescan_pending = true;
+        } else {
+            self.start_scan(ctx);
+        }
     }
 
     /// Follow the macOS keyboard layout. Runs on the main thread, as macOS needs for these calls.
@@ -511,6 +527,7 @@ impl AtlasApp {
         crate::icons::set_apps(&self.data.apps);
         self.used = crate::fix::used_triggers(&self.data.shortcuts);
         self.not_running = self.data.not_running();
+        self.live_conflicts = conflicts::for_view(&self.data.shortcuts, false, &self.not_running, false);
         self.conflict_filters = None;
     }
 
@@ -858,19 +875,28 @@ impl AtlasApp {
             }
         });
         ui.add_space(8.0);
-        let list = &self.data.shortcuts;
-        let visible = self.visible_conflicts();
-        if visible.is_empty() {
-            empty(
-                ui,
-                pick("No conflicts match these filters.", "没有符合当前筛选条件的冲突。"),
-                pick("Include inactive conflicts to inspect closed tools, choose another kind, or clear the filter box.", "可勾选“包含未运行工具的潜在冲突”、切换其他类型，或清空筛选框。"),
-            );
-            return;
-        }
+        let mut remap_changed = false;
         let mut toggle = None;
         let mut action = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let mut open_remap: Option<(Shortcut, Vec<Shortcut>, Option<Trigger>)> = None;
+        let mut scroll = egui::ScrollArea::vertical().id_salt("conflicts-scroll").auto_shrink([false, false]);
+        if self.remap_ui.take_scroll_request() {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        scroll.show(ui, |ui| {
+            if self.remap_ui.show(ui, &self.data.shortcuts, &self.data.apps, &self.used, self.scan_gen, self.scanning) {
+                remap_changed = true;
+            }
+            let list = &self.data.shortcuts;
+            let visible = self.visible_conflicts();
+            if visible.is_empty() {
+                empty(
+                    ui,
+                    pick("No conflicts match these filters.", "没有符合当前筛选条件的冲突。"),
+                    pick("Include inactive conflicts to inspect closed tools, choose another kind, or clear the filter box.", "可勾选“包含未运行工具的潜在冲突”、切换其他类型，或清空筛选框。"),
+                );
+                return;
+            }
             for c in visible {
                 let color = t.kind(c.kind);
                 let blocker = if c.kind == Kind::Blocks {
@@ -926,9 +952,22 @@ impl AtlasApp {
                     let limit = if open { usize::MAX } else { 8 };
                     let mut members: Vec<usize> = c.members.clone();
                     members.sort_by_key(|&i| (list[i].scope != Scope::Global, list[i].app.to_lowercase()));
+                    let remappable_members: Vec<Shortcut> = members
+                        .iter()
+                        .map(|&i| &list[i])
+                        .filter(|s| self.remap_ui.can_remap(s, &self.data.apps))
+                        .cloned()
+                        .collect();
                     egui::Grid::new(&key).num_columns(6).spacing([MEMBER_GAP, 2.0]).show(ui, |ui| {
                         for &i in members.iter().take(limit) {
-                            if let Some(a) = member_row(ui, &list[i], c.kind == Kind::SameModifier, self.is_idle(&list[i]), action_w) { action = Some(a); }
+                            let can_remap = self.remap_ui.can_remap(&list[i], &self.data.apps);
+                            if let Some(a) = member_row(ui, &list[i], c.kind == Kind::SameModifier, self.is_idle(&list[i]), action_w, can_remap) {
+                                if let RowAct::Remap(target) = a {
+                                    open_remap = Some((target, remappable_members.clone(), None));
+                                } else {
+                                    action = Some(a);
+                                }
+                            }
                             ui.end_row();
                         }
                     });
@@ -936,15 +975,50 @@ impl AtlasApp {
                     if matches!(c.kind, Kind::Clash | Kind::Blocks) {
                         let free = crate::fix::free_keys_near(&c.trigger, &self.used, 5);
                         if !free.is_empty() {
+                            let targets: Vec<Option<&Shortcut>> = free
+                                .iter()
+                                .map(|f| {
+                                    remappable_members
+                                        .iter()
+                                        .find(|s| self.remap_ui.supports_trigger(s, f, &self.data.apps))
+                                })
+                                .collect();
+                            let any_clickable = targets.iter().any(Option::is_some);
                             ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(pick("Free with the same modifier keys", "相同修饰键下的空闲按键")).color(t.muted).size(12.0))
-                                    .on_hover_text(pick(
-                                        "No app or tool we could read uses these. Move one side of the clash to one of them with its \"change\" link.",
-                                        "已扫描的应用和工具均未使用这些组合键。可通过右侧链接将冲突中的一项改绑到这些按键。",
-                                    ));
-                                for f in &free {
-                                    keycaps(ui, f, 11.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let (label, hover) = if any_clickable {
+                                    (
+                                        pick("Click a free key to preview remap:", "点击空闲按键预览改绑："),
+                                        pick(
+                                            "No app or tool we could read uses these. Click one to preview moving a conflicting shortcut here.",
+                                            "已扫描的应用和工具均未使用这些组合键。点击即可预览将冲突项改绑到此按键。",
+                                        ),
+                                    )
+                                } else {
+                                    (
+                                        pick("Free with the same modifier keys", "相同修饰键下的空闲按键"),
+                                        pick(
+                                            "No app or tool we could read uses these.",
+                                            "已扫描的应用和工具均未使用这些组合键。",
+                                        ),
+                                    )
+                                };
+                                ui.label(RichText::new(label).color(t.muted).size(12.0)).on_hover_text(hover);
+                                for (f, target_opt) in free.iter().zip(targets) {
+                                    if let Some(target) = target_opt {
+                                        if crate::remap_ui::keycap_choice_button_for(
+                                            ui,
+                                            f,
+                                            false,
+                                            Some((&target.app, &target.action)),
+                                        )
+                                        .clicked()
+                                        {
+                                            open_remap = Some((target.clone(), remappable_members.clone(), Some(f.clone())));
+                                        }
+                                    } else {
+                                        keycaps(ui, f, 11.0);
+                                    }
                                 }
                             });
                         }
@@ -965,6 +1039,12 @@ impl AtlasApp {
                 ui.add_space(4.0);
             }
         });
+        if remap_changed {
+            self.request_rescan(ui.ctx());
+        }
+        if let Some((target, alts, cand)) = open_remap {
+            self.remap_ui.open(target, alts, cand, &self.data.apps, &self.used);
+        }
         if let Some(a) = action { self.row_act(a, ui.ctx()); }
         if let Some(k) = toggle {
             if !self.expanded.remove(&k) {
@@ -1294,6 +1374,9 @@ impl AtlasApp {
             RowAct::LookUp(tr) => {
                 self.apply_lookup(Some(typed_text(&tr)));
                 self.tab = Tab::Lookup;
+            }
+            RowAct::Remap(target) => {
+                self.remap_ui.open(target.clone(), vec![target], None, &self.data.apps, &self.used);
             }
         }
     }
@@ -1845,7 +1928,7 @@ fn scope_tag(ui: &mut egui::Ui, s: &Shortcut) {
     }
 }
 
-fn member_row(ui: &mut egui::Ui, s: &Shortcut, show_keys: bool, idle: bool, action_w: f32) -> Option<RowAct> {
+fn member_row(ui: &mut egui::Ui, s: &Shortcut, show_keys: bool, idle: bool, action_w: f32, can_remap: bool) -> Option<RowAct> {
     let t = th();
     let fg = if s.enabled { t.text } else { t.muted };
     fixed(ui, 170.0, |ui| {
@@ -1874,14 +1957,35 @@ fn member_row(ui: &mut egui::Ui, s: &Shortcut, show_keys: bool, idle: bool, acti
                 .on_hover_text(pick("This app is not open now. Its keys only work while it runs.", "此应用目前未运行，其快捷键仅在运行时生效。"));
         }
     });
-    // Where to change it.
+    // Where to change it (safe in-app Remap button when supported, else manual fallback link).
     let fix = crate::fix::fix_for(s);
-    if fix.action == crate::fix::FixAction::Nothing {
-        ui.label("");
-    } else if ui.link(RichText::new(format!("{} ›", fix.label)).color(t.accent).size(12.0)).on_hover_text(&fix.how).clicked() {
-        return Some(RowAct::Fix(fix.action));
-    }
-    None
+    let mut act = None;
+    ui.horizontal(|ui| {
+        if can_remap {
+            let remap_btn = ui
+                .small_button(pick("Remap…", "改绑…"))
+                .on_hover_text(pick(
+                    "Preview exact change, apply safely with backup, and undo anytime",
+                    "预览确切变更，安全写入并保留备份，随时可撤销",
+                ));
+            let spoken = if is_zh() {
+                format!("改绑 {} 的 {}", s.app, s.action)
+            } else {
+                format!("Remap {}: {}", s.app, s.action)
+            };
+            ui.ctx().accesskit_node_builder(remap_btn.id, |n| {
+                n.set_label(spoken);
+            });
+            if remap_btn.clicked() {
+                act = Some(RowAct::Remap(s.clone()));
+            }
+        } else if fix.action == crate::fix::FixAction::Nothing {
+            ui.label("");
+        } else if ui.link(RichText::new(format!("{} ›", fix.label)).color(t.accent).size(12.0)).on_hover_text(&fix.how).clicked() {
+            act = Some(RowAct::Fix(fix.action));
+        }
+    });
+    act
 }
 
 /// A left-aligned cell of a fixed width.
@@ -2055,6 +2159,7 @@ enum RowAct {
     Fix(crate::fix::FixAction),
     ShowApp(String),
     LookUp(Trigger),
+    Remap(Shortcut),
 }
 
 /// Columns of a shortcut list, with their widths. None leaves the column out.
@@ -2624,6 +2729,10 @@ impl AtlasApp {
 
 impl AtlasApp {
     fn main_ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw_main_ui(ui);
+    }
+
+    fn draw_main_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let t = th();
         // Background results.
@@ -2634,6 +2743,7 @@ impl AtlasApp {
                     self.quick = q;
                     self.loaded = true;
                     self.deep = None;
+                    self.remap_ui.invalidate_sandbox_cache();
                     self.apply();
                 }
                 Msg::Deep(d) => {
@@ -2729,11 +2839,67 @@ impl AtlasApp {
                         ctx.request_repaint_after(std::time::Duration::from_secs(1));
                     }
                     Tab::Keyboard => {
-                        let conflicts = &self.conflicts;
-                        let list = &self.data.shortcuts;
-                        // The press counts are read only for the Use colors.
-                        let used = if self.keyboard.heat { self.use_view.report(list, self.scan_gen).0 } else { Default::default() };
-                        self.keyboard.show(ui, list, conflicts, &mut self.use_view, &used);
+                        if self.remap_ui.is_open() {
+                            // Give the resolver the full scrollable tab while open (key capture is
+                            // paused anyway) so Apply, Cancel, and the diff preview never clip at 900x560.
+                            let mut scroll = egui::ScrollArea::vertical()
+                                .id_salt("keyboard-remap-full")
+                                .auto_shrink([false, false]);
+                            if self.remap_ui.take_scroll_request() {
+                                scroll = scroll.vertical_scroll_offset(0.0);
+                            }
+                            let mut remap_changed = false;
+                            scroll.show(ui, |ui| {
+                                remap_changed = self.remap_ui.show(
+                                    ui,
+                                    &self.data.shortcuts,
+                                    &self.data.apps,
+                                    &self.used,
+                                    self.scan_gen,
+                                    self.scanning,
+                                );
+                            });
+                            if remap_changed {
+                                self.request_rescan(ui.ctx());
+                            }
+                        } else {
+                            if self.remap_ui.show(
+                                ui,
+                                &self.data.shortcuts,
+                                &self.data.apps,
+                                &self.used,
+                                self.scan_gen,
+                                self.scanning,
+                            ) {
+                                self.request_rescan(ui.ctx());
+                            }
+                            let conflicts = &self.conflicts;
+                            let active_conflicts = &self.live_conflicts;
+                            let list = &self.data.shortcuts;
+                            // The press counts are read only for the Use colors.
+                            let used = if self.keyboard.heat { self.use_view.report(list, self.scan_gen).0 } else { Default::default() };
+                            let kb_act = self.keyboard.show_with_remap(
+                                ui,
+                                list,
+                                conflicts,
+                                active_conflicts,
+                                &self.data.apps,
+                                self.remap_ui.sandbox_cache(),
+                                self.scan_gen,
+                                &mut self.use_view,
+                                &used,
+                            );
+                            if let Some(act) = kb_act {
+                                match act {
+                                    crate::keyboard::KeyboardAction::Remap(s) => {
+                                        self.remap_ui.open(s.clone(), vec![s], None, &self.data.apps, &self.used);
+                                    }
+                                    crate::keyboard::KeyboardAction::RemapToFree { target, candidate } => {
+                                        self.remap_ui.open(target.clone(), vec![target], Some(candidate), &self.data.apps, &self.used);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             });
@@ -2869,7 +3035,7 @@ impl eframe::App for AtlasApp {
             }
             true
         });
-        if input.viewport_id == egui::ViewportId::ROOT && self.tab == Tab::Keyboard && self.panel.is_none() && !self.show_welcome {
+        if input.viewport_id == egui::ViewportId::ROOT && self.tab == Tab::Keyboard && self.panel.is_none() && !self.show_welcome && !self.remap_ui.is_open() {
             self.keyboard.handle_input(input, crate::hotkey::current_mods());
         }
     }
@@ -2887,6 +3053,10 @@ impl eframe::App for AtlasApp {
         self.poll_learn();
         self.poll_hotkey(ctx);
         self.updates.receive();
+        if self.rescan_pending && !self.scanning {
+            self.rescan_pending = false;
+            self.start_scan(ctx);
+        }
         if self.updates.take_relaunch() {
             self.settings_open = false;
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
@@ -3349,5 +3519,235 @@ mod tests {
         assert_eq!(browse_count(5, true), "5 个自定义快捷键");
         assert_eq!(Kind::Clash.title(), "冲突");
         assert_eq!(Origin::LiveMenu.label(), "实时菜单");
+    }
+
+    fn test_app(shortcuts: Vec<Shortcut>, storage: PathBuf) -> AtlasApp {
+        let mut show_kind = HashMap::new();
+        for k in KINDS {
+            show_kind.insert(k, k != Kind::Shared);
+        }
+        let quick = ScanResult { shortcuts, ..Default::default() };
+        let mut app = AtlasApp {
+            quick,
+            deep: None,
+            data: ScanResult::default(),
+            conflicts: Vec::new(),
+            live_conflicts: Vec::new(),
+            filtered_conflicts: Vec::new(),
+            conflict_filters: None,
+            rx: None,
+            loaded: true,
+            scanning: false,
+            tab: Tab::Conflicts,
+            settings_open: false,
+            updates: Default::default(),
+            search: String::new(),
+            show_kind,
+            hide_standard: true,
+            include_inactive: false,
+            lookup: String::new(),
+            lookup_edit: std::time::Instant::now(),
+            lookup_spoken: String::new(),
+            lookup_sel: None,
+            lookup_sel_key: None,
+            recording: false,
+            lookup_recorder: LookupRecorder::default(),
+            #[cfg(target_os = "macos")]
+            lookup_modifier_events: None,
+            scope_filter: ScopeFilter::All,
+            sort_col: SortCol::Keys,
+            sort_desc: false,
+            only_mine: false,
+            custom_only: false,
+            all_sel: None,
+            all_sel_key: None,
+            focus_search: false,
+            expanded: HashSet::new(),
+            screenshot: None,
+            frames: 0,
+            shot: Arc::new(Mutex::new(None)),
+            shot_asked: false,
+            started: std::time::Instant::now(),
+            last_trust_check: std::time::Instant::now(),
+            install_msg: None,
+            keyboard: Default::default(),
+            selected_app: None,
+            app_filter: String::new(),
+            app_sort: AppSort::Name,
+            app_reveal: false,
+            pane_filter: String::new(),
+            pane_for: None,
+            uses_month: HashMap::new(),
+            uses_read: None,
+            hk_rx: None,
+            panel_open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            panel: None,
+            used: HashSet::new(),
+            not_running: HashSet::new(),
+            export_msg: None,
+            remap_ui: crate::remap_ui::RemapUi::with_test_storage(storage),
+            rescan_pending: false,
+            learn_rx: None,
+            learned: None,
+            last_layout_check: std::time::Instant::now(),
+            layout_changed: false,
+            layout_fixed: true,
+            use_view: Default::default(),
+            scan_gen: 0,
+            show_welcome: false,
+            welcome_count: false,
+            logo: None,
+        };
+        app.apply();
+        app
+    }
+
+    #[test]
+    fn conflicts_resolver_scrolls_into_view_at_900x560_when_opened_from_scrolled_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("aerospace.toml");
+        let keys = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "K", "L", "M", "N", "O", "P"];
+        let mut toml = String::from("[mode.main.binding]\n");
+        let mut shortcuts = Vec::new();
+        for (idx, k) in keys.iter().enumerate() {
+            let low = k.to_lowercase();
+            let act = format!("act {idx:02}");
+            toml.push_str(&format!("alt-{low} = '{act}'\n"));
+            shortcuts.push(
+                Shortcut::new("AeroSpace", &act, Trigger::combo(OPT, *k), Scope::Global, Origin::ConfigFile)
+                    .bundle(Some(crate::remap::AEROSPACE))
+                    .detail(format!("{} · [mode.main.binding] alt-{low}", cfg.display())),
+            );
+            shortcuts.push(
+                Shortcut::new("OtherTool", &act, Trigger::combo(OPT, *k), Scope::Global, Origin::AppSettings)
+                    .bundle(Some("com.example.other")),
+            );
+        }
+        std::fs::write(&cfg, &toml).unwrap();
+
+        let mut app = test_app(shortcuts, dir.path().join("agent"));
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 560.0));
+
+        let run = |app: &mut AtlasApp, events| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                app.draw_main_ui(ui);
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        // Render and scroll deep into the 15-conflict list.
+        run(&mut app, vec![]);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -2400.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(&mut app, vec![egui::Event::PointerMoved(egui::pos2(450.0, 350.0)), wheel]);
+        let scrolled = run(&mut app, vec![]);
+        let nodes = scrolled.platform_output.accesskit_update.unwrap().nodes;
+        let (btn_id, _) = nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Remap AeroSpace: act 14"))
+            .expect("Bottom conflict Remap button");
+
+        // Click the bottom row's Remap button via AccessKit and verify resolver snaps cleanly into [0, 560].
+        let click = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: *btn_id,
+            data: None,
+        };
+        run(&mut app, vec![egui::Event::AccessKitActionRequest(click)]);
+        let opened = run(&mut app, vec![]);
+        let open_nodes = opened.platform_output.accesskit_update.unwrap().nodes;
+        for wanted in ["Apply change", "Cancel"] {
+            let (_, node) = open_nodes.iter().find(|(_, n)| n.label() == Some(wanted)).unwrap_or_else(|| panic!("Missing {wanted}"));
+            let b = node.bounds().unwrap_or_else(|| panic!("Missing bounds for {wanted}"));
+            assert!(b.y0 >= 0.0 && b.y1 <= 560.0, "{wanted} out of 900x560 viewport: y0={} y1={}", b.y0, b.y1);
+        }
+    }
+
+    #[test]
+    fn keyboard_tab_resolver_stays_unclipped_at_900x560_and_1240x800_and_restores_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("aerospace.toml");
+        std::fs::write(&cfg, "[mode.main.binding]\nalt-h = 'focus left'\n").unwrap();
+        let aero = Shortcut::new("AeroSpace", "focus left", Trigger::combo(OPT, "H"), Scope::Global, Origin::ConfigFile)
+            .bundle(Some(crate::remap::AEROSPACE))
+            .detail(format!("{} · [mode.main.binding] alt-h", cfg.display()));
+        let other = Shortcut::new("OtherTool", "Hide", Trigger::combo(OPT, "H"), Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.example.other"));
+
+        let mut app = test_app(vec![aero.clone(), other], dir.path().join("agent"));
+        app.tab = Tab::Keyboard;
+        app.keyboard.locked = OPT;
+        app.keyboard.selected = Some("J".into());
+        app.remap_ui.open(aero.clone(), vec![aero.clone()], Some(Trigger::combo(OPT, "J")), &app.data.apps, &app.used);
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+
+        for (w, h) in [(900.0, 560.0), (1240.0, 800.0)] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                app.draw_main_ui(ui);
+            });
+            out.textures_delta.clear();
+            let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+            for wanted in ["Apply change", "Cancel"] {
+                let (_, node) = nodes.iter().find(|(_, n)| n.label() == Some(wanted)).unwrap_or_else(|| panic!("Missing {wanted} at {w}x{h}"));
+                let b = node.bounds().unwrap();
+                assert!(b.y0 >= 0.0 && b.y1 <= f64::from(h), "{wanted} clipped at {w}x{h}: y0={} y1={}", b.y0, b.y1);
+            }
+        }
+
+        // Seed an applied remap in isolated test storage so the Undo bar is visible once the
+        // resolver closes, then close via Cancel (without triggering a live macOS background scan).
+        let menus = crate::remap::MenuAccess::new(&[]);
+        let seed_plan = crate::remap::propose(&aero, &crate::agent::shortcut_id(&aero), &Trigger::combo(OPT, "K"), &menus).unwrap();
+        let storage = dir.path().join("agent");
+        crate::remap::apply_in(&storage, &seed_plan).unwrap();
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 560.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            app.draw_main_ui(ui);
+        });
+        out.textures_delta.clear();
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        let (cancel_id, _) = nodes.iter().find(|(_, n)| n.label() == Some("Cancel")).unwrap();
+        let click = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: *cancel_id,
+            data: None,
+        };
+        let mut out2 = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), events: vec![egui::Event::AccessKitActionRequest(click)], ..Default::default() },
+            |ui| {
+                app.draw_main_ui(ui);
+            },
+        );
+        out2.textures_delta.clear();
+        assert!(!app.remap_ui.is_open());
+        app.remap_ui.sync_with_scan(&app.data.shortcuts, &app.data.apps, &app.used);
+
+        // Render Keyboard map at 900x560 WITH the Undo bar present; both Undo bar and space bar must fit!
+        let mut out3 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            app.draw_main_ui(ui);
+        });
+        out3.textures_delta.clear();
+        let map_nodes = out3.platform_output.accesskit_update.unwrap().nodes;
+        assert!(map_nodes.iter().any(|(_, n)| n.label() == Some("Undo last remap")));
+        let (_, space_node) = map_nodes
+            .iter()
+            .find(|(_, n)| n.label().is_some_and(|l| l.starts_with("opt option alt space:")))
+            .expect("Space key on restored Keyboard map");
+        let sb = space_node.bounds().unwrap();
+        assert!(sb.y0 >= 0.0 && sb.y1 <= 560.0, "Space bar clipped at 900x560 with Undo bar: y0={} y1={}", sb.y0, sb.y1);
     }
 }

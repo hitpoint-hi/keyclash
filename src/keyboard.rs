@@ -4,12 +4,19 @@
 
 use crate::conflicts::{Conflict, Kind};
 use crate::i18n::{is_zh, pick};
-use crate::keys::{key_symbol, mod_symbols};
+use crate::keys::{key_symbol, mod_symbols, trigger_text};
 use crate::model::*;
-use crate::theme::{card, chip, medium, overline, semi, th, Theme};
+use crate::theme::{card, chip, medium, overline, pill, semi, th, Theme};
 use crate::ui::keycaps;
 use eframe::egui::{self, Color32, RichText, Stroke};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Action requested from the Keyboard Map shortcut pane.
+pub enum KeyboardAction {
+    Remap(Shortcut),
+    RemapToFree { target: Shortcut, candidate: Trigger },
+}
 
 #[derive(Default)]
 pub struct KeyboardMap {
@@ -21,6 +28,8 @@ pub struct KeyboardMap {
     pub heat: bool,
     /// Last physical modifier state, used to distinguish a new press from release.
     held_modifiers: u8,
+    /// Per-scan cache of remappable active conflicts for the selected free key (`(scan_gen, trigger, results)`).
+    free_remap_cache: Option<(u64, Trigger, Vec<(Shortcut, Kind)>)>,
 }
 
 /// What a key is used for with the current modifier keys; it picks the key's colors.
@@ -155,7 +164,25 @@ impl KeyboardMap {
         });
     }
 
+    #[cfg(test)]
     pub fn show(&mut self, ui: &mut egui::Ui, list: &[Shortcut], conflicts: &[Conflict], usev: &mut crate::use_tab::UseView, used: &crate::usage::Report) {
+        let cache = RefCell::new(HashMap::new());
+        let _ = self.show_with_remap(ui, list, conflicts, conflicts, &[], &cache, 0, usev, used);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_with_remap(
+        &mut self,
+        ui: &mut egui::Ui,
+        list: &[Shortcut],
+        conflicts: &[Conflict],
+        active_conflicts: &[Conflict],
+        apps: &[AppInfo],
+        sandbox_cache: &RefCell<HashMap<String, bool>>,
+        scan_gen: u64,
+        usev: &mut crate::use_tab::UseView,
+        used: &crate::usage::Report,
+    ) -> Option<KeyboardAction> {
         let t = th();
         let held = crate::hotkey::current_mods() | input_modifiers(ui.input(|i| i.modifiers));
         let mods = self.locked | held;
@@ -182,16 +209,24 @@ impl KeyboardMap {
                 *e = c.kind;
             }
         }
-        // Shortcuts on each key for exactly these modifiers.
+        // Shortcuts on each key for exactly these modifiers (including optional-modifier chords).
         let mut on_key: HashMap<String, Vec<&Shortcut>> = HashMap::new();
         for s in list.iter().filter(|s| s.enabled && s.scope != Scope::Mode) {
             if self.starred_only && !crate::favorites::is_starred(s) {
                 continue;
             }
-            if let Trigger::Combo { mods: m, key } = &s.trigger {
-                if *m == mods {
-                    on_key.entry(key.clone()).or_default().push(s);
+            if (s.modifiers.optional_left | s.modifiers.optional_right) != 0 {
+                for chord in s.modifiers.chords(&s.trigger) {
+                    if let Trigger::Combo { mods: m, key } = chord
+                        && m == mods
+                    {
+                        on_key.entry(key).or_default().push(s);
+                    }
                 }
+            } else if let Trigger::Combo { mods: m, key } = &s.trigger
+                && *m == mods
+            {
+                on_key.entry(key.clone()).or_default().push(s);
             }
         }
 
@@ -303,8 +338,8 @@ impl KeyboardMap {
                     let unit = (ui.available_width() / ROW_UNITS).min(60.0);
                     let pad = ((ui.available_width() - unit * ROW_UNITS) / 2.0).max(0.0);
                     let row_gaps = 5.0 * ui.spacing().item_spacing.y;
-                    let room = height - (ui.cursor().top() - left.top()) - 12.0 - row_gaps;
-                    let key_h = (unit * 0.9).round().max(36.0).min((room / 6.0).floor().max(28.0));
+                    let room = height - (ui.cursor().top() - left.top()) - 14.0 - row_gaps;
+                    let key_h = (unit * 0.9).round().max(36.0).min((room / 6.0).floor().max(22.0));
                     let compact = unit < 36.0 || key_h < 36.0;
                     for &row in ANSI_ROWS {
                         ui.horizontal(|ui| {
@@ -507,15 +542,30 @@ impl KeyboardMap {
                 });
             });
         });
+        let mut action = None;
         ui.scope_builder(egui::UiBuilder::new().id_salt("shortcut-pane").max_rect(right), |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(right));
-            self.show_matches(ui, mods, &on_key);
+            action = self.show_matches(ui, mods, &on_key, list, active_conflicts, apps, sandbox_cache, scan_gen);
         });
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(if held != 0 { 60 } else { 250 }));
+        action
     }
 
-    fn show_matches(&mut self, ui: &mut egui::Ui, mods: u8, on_key: &HashMap<String, Vec<&Shortcut>>) {
+    #[allow(clippy::too_many_arguments)]
+    fn show_matches(
+        &mut self,
+        ui: &mut egui::Ui,
+        mods: u8,
+        on_key: &HashMap<String, Vec<&Shortcut>>,
+        list: &[Shortcut],
+        conflicts: &[Conflict],
+        apps: &[AppInfo],
+        sandbox_cache: &RefCell<HashMap<String, bool>>,
+        scan_gen: u64,
+    ) -> Option<KeyboardAction> {
         let t = th();
+        let mut action = None;
+        let menus = crate::remap::MenuAccess::with_cache(apps, sandbox_cache);
         // The matching shortcuts, by app.
         let mut by_app: BTreeMap<String, Vec<&Shortcut>> = BTreeMap::new();
         for (k, v) in on_key {
@@ -570,13 +620,92 @@ impl KeyboardMap {
                 .max_height(ui.available_height())
                 .show(ui, |ui| {
                     if by_app.is_empty() {
-                        ui.label(
-                            RichText::new(pick(
-                                "No matching shortcuts. Hold or click a modifier, select another key, or turn off Starred only.",
-                                "没有匹配的快捷键。请按住或点击修饰键、选择其他按键，或关闭“仅显示已收藏”。",
-                            ))
-                            .color(t.muted),
-                        );
+                        if let Some(sel) = self.selected.clone()
+                            && mods != 0
+                            && !self.starred_only
+                        {
+                            let candidate = Trigger::combo(mods, sel);
+                            let safe_destination = crate::remap_ui::is_safe_remap_trigger(&candidate).is_ok();
+                            if safe_destination {
+                                ui.horizontal_wrapped(|ui| {
+                                    pill(ui, pick("Free across all scanned apps", "全部已扫描应用中空闲"), t.good);
+                                    keycaps(ui, &candidate, 11.5);
+                                });
+                                ui.add_space(4.0);
+                            }
+                            let targets: Vec<(Shortcut, Kind)> = if safe_destination {
+                                match &self.free_remap_cache {
+                                    Some((g, trig, cached)) if *g == scan_gen && trig == &candidate => cached.clone(),
+                                    _ => {
+                                        let computed = crate::remap_ui::active_remappable_conflicts(
+                                            conflicts,
+                                            list,
+                                            apps,
+                                            sandbox_cache,
+                                            &candidate,
+                                            5,
+                                        );
+                                        self.free_remap_cache = Some((scan_gen, candidate.clone(), computed.clone()));
+                                        computed
+                                    }
+                                }
+                            } else {
+                                Vec::new()
+                            };
+                            if !targets.is_empty() {
+                                let heading = if is_zh() {
+                                    format!("用 {} 解决当前冲突", trigger_text(&candidate))
+                                } else {
+                                    format!("Resolve an active conflict with {}", trigger_text(&candidate))
+                                };
+                                ui.label(semi(heading).size(13.0).color(t.text));
+                                ui.add_space(4.0);
+                                for (s, ckind) in targets {
+                                    ui.horizontal_wrapped(|ui| {
+                                        pill(ui, ckind.title(), t.kind(ckind));
+                                        ui.label(medium(&s.app).size(12.5).color(t.text));
+                                        ui.label(RichText::new(&s.action).size(12.5).color(t.text2));
+                                        let remap_btn = ui
+                                            .small_button(pick("Remap here ›", "改绑到此键 ›"))
+                                            .on_hover_text(pick(
+                                                "Preview moving this conflicting shortcut onto this free key",
+                                                "预览将此冲突快捷键改绑到当前空闲按键",
+                                            ));
+                                        let spoken = if is_zh() {
+                                            format!("将 {} 的 {} 改绑到 {}", s.app, s.action, trigger_text(&candidate))
+                                        } else {
+                                            format!("Remap {}: {} to {}", s.app, s.action, trigger_text(&candidate))
+                                        };
+                                        ui.ctx().accesskit_node_builder(remap_btn.id, |n| {
+                                            n.set_label(spoken);
+                                        });
+                                        if remap_btn.clicked() {
+                                            action = Some(KeyboardAction::RemapToFree {
+                                                target: s.clone(),
+                                                candidate: candidate.clone(),
+                                            });
+                                        }
+                                    });
+                                    ui.add_space(2.0);
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new(pick(
+                                        "No app or tool we read uses this combination.",
+                                        "已扫描的应用和工具均未使用此组合键。",
+                                    ))
+                                    .color(t.muted),
+                                );
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new(pick(
+                                    "No matching shortcuts. Hold or click a modifier, select another key, or turn off Starred only.",
+                                    "没有匹配的快捷键。请按住或点击修饰键、选择其他按键，或关闭“仅显示已收藏”。",
+                                ))
+                                .color(t.muted),
+                            );
+                        }
                     }
                     for (app, mut items) in by_app {
                         items.sort_by(|a, b| a.trigger.cmp(&b.trigger).then_with(|| a.action.cmp(&b.action)));
@@ -585,19 +714,39 @@ impl KeyboardMap {
                             ui.label(overline(&app));
                         });
                         for s in items {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 crate::panel::star_button(ui, s);
                                 keycaps(ui, &s.trigger, 11.0);
                                 let global = s.scope == Scope::Global;
                                 let text = if global { medium(&s.action).color(t.blocks) } else { RichText::new(&s.action).color(t.text) };
                                 ui.add(egui::Label::new(text.size(13.0)).wrap())
                                     .on_hover_text(format!("{} · {}", if global { "System-wide" } else { "Only in this app" }, s.detail));
+                                if crate::remap::writer_for(s, &menus).is_ok() {
+                                    let remap_btn = ui
+                                        .small_button(pick("Remap…", "改绑…"))
+                                        .on_hover_text(pick(
+                                            "Preview and apply a safe remap with undo",
+                                            "预览并应用可撤销的安全改绑",
+                                        ));
+                                    let spoken = if is_zh() {
+                                        format!("改绑 {} 的 {}", s.app, s.action)
+                                    } else {
+                                        format!("Remap {}: {}", s.app, s.action)
+                                    };
+                                    ui.ctx().accesskit_node_builder(remap_btn.id, |n| {
+                                        n.set_label(spoken);
+                                    });
+                                    if remap_btn.clicked() {
+                                        action = Some(KeyboardAction::Remap(s.clone()));
+                                    }
+                                }
                             });
                         }
                         ui.add_space(12.0);
                     }
                 });
         });
+        action
     }
 }
 
@@ -942,5 +1091,91 @@ mod tests {
                 assert_eq!(ctx.zoom_factor(), 1.0);
             }
         }
+    }
+
+    #[test]
+    fn free_key_selection_offers_one_click_remap_for_active_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("aerospace.toml");
+        std::fs::write(&cfg, "[mode.main.binding]\nalt-h = 'focus left'\n").unwrap();
+
+        let aero = Shortcut::new("AeroSpace", "focus left", Trigger::combo(OPT, "H"), Scope::Global, Origin::ConfigFile)
+            .bundle(Some(crate::remap::AEROSPACE))
+            .detail(format!("{} · [mode.main.binding] alt-h", cfg.display()));
+        let other = Shortcut::new("Raycast", "Hide", Trigger::combo(OPT, "H"), Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.raycast.macos"));
+        let list = [aero, other];
+        let conflicts = crate::conflicts::for_view(&list, false, &std::collections::HashSet::new(), false);
+        let cache = RefCell::new(HashMap::new());
+        let mut map = KeyboardMap { locked: OPT, selected: Some("J".into()), ..Default::default() };
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1240.0, 620.0));
+
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = map.show_with_remap(ui, &list, &conflicts, &conflicts, &[], &cache, 1, &mut Default::default(), &Default::default());
+            });
+        });
+        out.textures_delta.clear();
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        let (btn_id, _) = nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Remap AeroSpace: focus left to ⌥J"))
+            .expect("Accessible Remap here button for free key");
+
+        let click = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: *btn_id,
+            data: None,
+        };
+        let mut got = None;
+        let mut out2 = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), events: vec![egui::Event::AccessKitActionRequest(click)], ..Default::default() },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    got = map.show_with_remap(ui, &list, &conflicts, &conflicts, &[], &cache, 1, &mut Default::default(), &Default::default());
+                });
+            },
+        );
+        out2.textures_delta.clear();
+        match got {
+            Some(KeyboardAction::RemapToFree { target, candidate }) => {
+                assert_eq!(target.app, "AeroSpace");
+                assert_eq!(target.action, "focus left");
+                assert_eq!(candidate, Trigger::combo(OPT, "J"));
+            }
+            other => panic!("Expected RemapToFree action, got {:?}", other.map(|_| "other")),
+        }
+
+        // Shift-only typing keys (⇧J) must NOT offer one-click remapping.
+        let mut shift_map = KeyboardMap { locked: SHIFT, selected: Some("J".into()), ..Default::default() };
+        let mut out3 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = shift_map.show_with_remap(ui, &list, &conflicts, &conflicts, &[], &cache, 1, &mut Default::default(), &Default::default());
+            });
+        });
+        out3.textures_delta.clear();
+        let shift_nodes = out3.platform_output.accesskit_update.unwrap().nodes;
+        assert!(
+            !shift_nodes.iter().any(|(_, n)| n.label().is_some_and(|l| l.starts_with("Remap AeroSpace:"))),
+            "Shift-only typing key must never offer one-click remap"
+        );
+
+        // Optional-modifier Karabiner rows must occupy expanded chords on the Keyboard map (not show as free).
+        let mut opt_mod = Shortcut::new("Karabiner", "Move Window", Trigger::combo(OPT, "J"), Scope::Global, Origin::ConfigFile);
+        opt_mod.modifiers.optional_left = SHIFT;
+        opt_mod.modifiers.optional_right = SHIFT;
+        let opt_list = [opt_mod];
+        let mut opt_map = KeyboardMap { locked: OPT | SHIFT, selected: Some("J".into()), ..Default::default() };
+        let mut out4 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = opt_map.show_with_remap(ui, &opt_list, &[], &[], &[], &cache, 1, &mut Default::default(), &Default::default());
+            });
+        });
+        out4.textures_delta.clear();
+        text_rect(&out4, "Move Window");
     }
 }

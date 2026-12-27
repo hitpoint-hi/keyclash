@@ -14,8 +14,8 @@ Keyclash is a free, MIT-licensed Mac utility for Apple Silicon and Intel. It is 
 
 ## What it does
 
-- **Conflicts.** Find system-wide shortcuts that share the same keys or block an app menu shortcut. See where to change the keys and which alternatives are free.
-- **Keyboard map and lookup.** Hold or select modifiers to see which combinations are free, used, or blocked. Type or record a shortcut to see what uses it.
+- **Conflicts & safe in-app remapping.** Find system-wide shortcuts that share the same keys or block an app menu shortcut. Click **Remap…** or a suggested free key to preview the exact diff, check for clashes in real time, apply safely with an automatic backup, and undo in one click for supported targets (macOS App Shortcuts via `NSUserKeyEquivalents`, AeroSpace, OmniWM, and `skhd`).
+- **Keyboard map and lookup.** Hold or select modifiers to see which combinations are free, used, or blocked. Click any free key to remap an active conflict directly onto it, or type and record a shortcut to see what uses it.
 - **All shortcuts and By app.** Browse scanned shortcuts, filter by scope, or see what Keyclash found for a specific app. Export the filtered All shortcuts list as Markdown or CSV.
 - **Peek.** Press Command twice to see shortcuts for the app in front. Search the list, star a shortcut, or press Return to run the selected shortcut.
 - **Use.** Turn on counting to see shortcut presses by app and day. A press count alone cannot tell you whether the action ran.
