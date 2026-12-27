@@ -8,6 +8,7 @@
 //!
 //! Everything else (macOS system hotkeys, Karabiner, settings inside apps) gets the manual steps instead.
 
+use crate::i18n::messages as tr;
 use crate::keys::{trigger_text, typed_text};
 use crate::sources::{parse_user_key_equivalent, parse_dash_binding as parse_dash, parse_dash_position, parse_plus_binding as parse_plus};
 use crate::model::*;
@@ -87,7 +88,7 @@ fn sandbox_entitlement(path: &str) -> bool {
 
 pub(crate) fn check_omniwm_toml(path: &Path) -> Result<(), String> {
     if path.with_file_name("settings.luau").exists() {
-        return Err("OmniWM uses settings.luau and ignores settings.toml. Edit the binding in settings.luau.".into());
+        return Err(tr::omni_luau().into());
     }
     Ok(())
 }
@@ -95,10 +96,10 @@ pub(crate) fn check_omniwm_toml(path: &Path) -> Result<(), String> {
 /// The writer for a shortcut, or the reason that Keyclash cannot change it.
 pub fn writer_for(s: &Shortcut, menus: &MenuAccess<'_>) -> Result<Writer, String> {
     if s.retained_menu {
-        return Err("Verify this menu binding in the app and scan again before changing it.".into());
+        return Err(tr::verify_before_remap().into());
     }
     if !s.enabled || s.estimated {
-        return Err("Check the actual binding before changing a disabled or estimated shortcut.".into());
+        return Err(tr::verify_binding().into());
     }
     let bundle = s.bundle.as_deref().unwrap_or("");
     let (file, rest) = s.detail.split_once(" · ").unwrap_or((s.detail.as_str(), ""));
@@ -109,7 +110,7 @@ pub fn writer_for(s: &Shortcut, menus: &MenuAccess<'_>) -> Result<Writer, String
                 Some((mode, key)) if file.starts_with('/') => {
                     Ok(Writer::Aerospace { path: file.into(), mode: mode.to_string(), key: key.to_string() })
                 }
-                _ => Err("Keyclash cannot find this binding in the AeroSpace file.".into()),
+                _ => Err(tr::aerospace_missing().into()),
             }
         }
         (Origin::ConfigFile, OMNIWM) => match rest.split_once(" = ") {
@@ -117,11 +118,11 @@ pub fn writer_for(s: &Shortcut, menus: &MenuAccess<'_>) -> Result<Writer, String
                 check_omniwm_toml(Path::new(file))?;
                 Ok(Writer::Omniwm { path: file.into(), id: id.to_string() })
             }
-            _ => Err("Keyclash cannot find this hotkey in the OmniWM file.".into()),
+            _ => Err(tr::omni_missing().into()),
         },
         (Origin::ConfigFile, SKHD) if file.starts_with('/') => {
             if rest.split(" · ").any(|part| matches!(part, "skhd mode switch" | "skhd pass-through")) {
-                return Err(format!("Edit this mode switch or pass-through binding in {file}, then scan again."));
+                return Err(tr::manual_binding(&file));
             }
             Ok(Writer::Skhd { path: file.into() })
         }
@@ -131,19 +132,19 @@ pub fn writer_for(s: &Shortcut, menus: &MenuAccess<'_>) -> Result<Writer, String
         (Origin::AppSettings, b) if s.detail.starts_with("Custom menu shortcut") && !b.is_empty() => {
             menu_writer(s, if b == "*" { "NSGlobalDomain" } else { b }, menus)
         }
-        _ => Err(format!("Keyclash cannot change this shortcut itself. {}", crate::fix::fix_for(s).how)),
+        _ => Err(tr::cannot_remap(&crate::fix::fix_for(s).how)),
     }
 }
 
 fn menu_writer(s: &Shortcut, domain: &str, menus: &MenuAccess<'_>) -> Result<Writer, String> {
     if menus.sandboxed(domain) {
-        return Err("This app has sandboxed preferences. Change its App Shortcuts in System Settings, then scan again.".into());
+        return Err(tr::sandboxed_remap().into());
     }
     // An app can supply Globe-F for full screen even though App Shortcuts cannot write fn.
     if !matches!(&s.trigger, Trigger::Combo { mods, key }
         if mods & (CMD | OPT | CTRL) != 0 || (*mods == FN && key == "F"))
     {
-        return Err("A menu shortcut needs ⌘, ⌥ or ⌃.".into());
+        return Err(tr::menu_modifier().into());
     }
     Ok(Writer::MenuKeys { domain: domain.to_string(), title: s.action.clone() })
 }
@@ -153,7 +154,7 @@ fn menu_writer(s: &Shortcut, domain: &str, menus: &MenuAccess<'_>) -> Result<Wri
 fn combo(t: &Trigger) -> Result<(u8, &str), String> {
     match t {
         Trigger::Combo { mods, key } => Ok((*mods, key.as_str())),
-        _ => Err("This tool needs a key with modifier keys, not a modifier key by itself.".into()),
+        _ => Err(tr::needs_modifier().into()),
     }
 }
 
@@ -172,11 +173,11 @@ fn known_key(key: &str) -> bool {
 pub fn aerospace_binding(t: &Trigger, by_position: bool) -> Result<String, String> {
     let (mods, key) = combo(t)?;
     if mods & FN != 0 {
-        return Err("AeroSpace has no fn modifier.".into());
+        return Err(tr::aerospace_fn().into());
     }
     let key = if by_position { crate::layout::with_active(|l| crate::layout::us_position_of(key, l)) } else { key.to_string() };
     if !known_key(&key) {
-        return Err("Keyclash cannot write this key name for AeroSpace. Pick a standard key.".into());
+        return Err(tr::aerospace_key().into());
     }
     let name = match key.as_str() {
         "-" => "minus".into(),
@@ -206,10 +207,10 @@ pub fn aerospace_binding(t: &Trigger, by_position: bool) -> Result<String, Strin
 pub fn omniwm_binding(t: &Trigger) -> Result<String, String> {
     let (mods, key) = combo(t)?;
     if mods & FN != 0 {
-        return Err("OmniWM bindings have no fn modifier.".into());
+        return Err(tr::omni_fn().into());
     }
     if !known_key(key) {
-        return Err("Keyclash cannot write this key name for OmniWM. Pick a standard key.".into());
+        return Err(tr::omni_key().into());
     }
     let name = match key {
         "Left" | "Right" | "Up" | "Down" => format!("{key} Arrow"),
@@ -224,10 +225,10 @@ pub fn omniwm_binding(t: &Trigger) -> Result<String, String> {
 pub fn skhd_binding(t: &Trigger, sides: ModifierConstraints) -> Result<String, String> {
     let (mods, key) = combo(t)?;
     if !known_key(key) {
-        return Err("Keyclash cannot write this key name for skhd. Pick a standard key.".into());
+        return Err(tr::skhd_key().into());
     }
     if key.chars().count() == 1 && !key.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return Err("skhd names punctuation keys by key code. Pick a letter, digit, or named key.".into());
+        return Err(tr::skhd_punctuation().into());
     }
     let name = match key {
         "Page Up" => "pageup".into(),
@@ -249,10 +250,10 @@ pub fn skhd_binding(t: &Trigger, sides: ModifierConstraints) -> Result<String, S
 pub fn menu_equivalent(t: &Trigger) -> Result<String, String> {
     let (mods, key) = combo(t)?;
     if mods & FN != 0 {
-        return Err("App Shortcuts cannot use fn.".into());
+        return Err(tr::app_fn().into());
     }
     if mods & (CMD | OPT | CTRL) == 0 {
-        return Err("A menu shortcut needs ⌘, ⌥ or ⌃.".into());
+        return Err(tr::menu_modifier().into());
     }
     let ch: String = match key {
         "Up" => "\u{F700}".into(),
@@ -265,14 +266,14 @@ pub fn menu_equivalent(t: &Trigger) -> Result<String, String> {
         "Page Down" => "\u{F72D}".into(),
         "Forward Delete" => "\u{F728}".into(),
         k if k.starts_with('F') && k.len() > 1 && k[1..].chars().all(|c| c.is_ascii_digit()) => {
-            let n: u32 = k[1..].parse().map_err(|_| "Unknown function key.".to_string())?;
+            let n: u32 = k[1..].parse().map_err(|_| tr::unknown_function_key().to_string())?;
             if !(1..=20).contains(&n) {
-                return Err("Unknown function key.".into());
+                return Err(tr::unknown_function_key().into());
             }
-            char::from_u32(0xF704 + n - 1).map(String::from).ok_or("Unknown function key.")?
+            char::from_u32(0xF704 + n - 1).map(String::from).ok_or(tr::unknown_function_key())?
         }
         k if k.chars().count() == 1 => k.to_lowercase(),
-        _ => return Err(format!("App Shortcuts cannot use the {key} key.")),
+        _ => return Err(tr::unsupported_app_key(&key)),
     };
     let mut out = String::new();
     for (bit, c) in [(CTRL, '^'), (OPT, '~'), (SHIFT, '$'), (CMD, '@')] {
@@ -282,7 +283,7 @@ pub fn menu_equivalent(t: &Trigger) -> Result<String, String> {
     }
     out.push_str(&ch);
     if parse_user_key_equivalent(&out).as_ref() != Some(t) {
-        return Err("Keyclash cannot write these keys as an App Shortcut.".into());
+        return Err(tr::invalid_app_shortcut().into());
     }
     Ok(out)
 }
@@ -318,14 +319,14 @@ pub fn edit_aerospace(text: &str, mode: &str, old_key: &str, new_key: &str) -> R
             hits.push((i, k.to_string()));
         }
         if bare == new_key {
-            return Err(format!("AeroSpace already has {new_key} in mode \"{mode}\". Change or remove that binding first."));
+            return Err(tr::aerospace_duplicate(&new_key, &mode));
         }
     }
     let [(i, written)] = hits.as_slice() else {
-        return Err(format!("Keyclash found {} lines for {old_key} under {header}. It changes a file only when it finds exactly one. Is the binding written as a dotted key or an inline table?", hits.len()));
+        return Err(tr::aerospace_lines(&hits.len(), &old_key, &header));
     };
     let quoted = if new_key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { new_key.to_string() } else { format!("\"{new_key}\"") };
-    let pos = lines[*i].find(written.as_str()).ok_or("The binding line changed while Keyclash read it.")?;
+    let pos = lines[*i].find(written.as_str()).ok_or(tr::binding_changed())?;
     let mut out = String::with_capacity(text.len() + 8);
     for (j, line) in lines.iter().enumerate() {
         if j == *i {
@@ -341,18 +342,18 @@ pub fn edit_aerospace(text: &str, mode: &str, old_key: &str, new_key: &str) -> R
 
 /// Proof for an AeroSpace edit: the new file equals the old file with only this key renamed.
 pub fn check_aerospace(before: &str, after: &str, mode: &str, old_key: &str, new_key: &str) -> Result<(), String> {
-    let mut want: toml::Table = before.parse().map_err(|e| format!("The AeroSpace file does not parse now: {e}"))?;
-    let got: toml::Table = after.parse().map_err(|e| format!("The changed AeroSpace file does not parse: {e}"))?;
+    let mut want: toml::Table = before.parse().map_err(|e| tr::aerospace_parse(&e))?;
+    let got: toml::Table = after.parse().map_err(|e| tr::aerospace_changed_parse(&e))?;
     let b = want
         .get_mut("mode")
         .and_then(|m| m.get_mut(mode))
         .and_then(|m| m.get_mut("binding"))
         .and_then(|b| b.as_table_mut())
-        .ok_or("The mode is missing in the AeroSpace file.")?;
-    let v = b.remove(old_key).ok_or("The binding is missing in the AeroSpace file.")?;
+        .ok_or(tr::aerospace_missing_mode())?;
+    let v = b.remove(old_key).ok_or(tr::aerospace_missing_binding())?;
     b.insert(new_key.to_string(), v);
     if want != got {
-        return Err("The changed AeroSpace file differs in more than this binding. Keyclash did not write it.".into());
+        return Err(tr::aerospace_other_changes().into());
     }
     Ok(())
 }
@@ -377,7 +378,7 @@ pub fn edit_omniwm(text: &str, id: &str, old: &str, new: &str) -> Result<String,
         if binding.is_match(line) {
             // An inline table: the id and the binding are on one line. Only one binding may be there.
             if binding.find_iter(line).count() != 1 || line.matches("id").count() > 1 {
-                return Err("This OmniWM file keeps several hotkeys on one line. Keyclash does not change such a line.".into());
+                return Err(tr::omni_multiline().into());
             }
             target = Some(i);
             break;
@@ -390,7 +391,7 @@ pub fn edit_omniwm(text: &str, id: &str, old: &str, new: &str) -> Result<String,
             break;
         }
     }
-    let i = target.ok_or_else(|| format!("Keyclash cannot find binding = \"{old}\" for the OmniWM hotkey {id}."))?;
+    let i = target.ok_or_else(|| tr::omni_missing_hotkey(&old, &id))?;
     let mut out = String::new();
     for (j, line) in lines.iter().enumerate() {
         if j == i {
@@ -404,9 +405,9 @@ pub fn edit_omniwm(text: &str, id: &str, old: &str, new: &str) -> Result<String,
 
 /// Proof for an OmniWM edit: the new file equals the old file with only this hotkey's binding changed.
 pub fn check_omniwm(before: &str, after: &str, id: &str, new: &str) -> Result<(), String> {
-    let mut want: toml::Table = before.parse().map_err(|e| format!("The OmniWM file does not parse now: {e}"))?;
-    let got: toml::Table = after.parse().map_err(|e| format!("The changed OmniWM file does not parse: {e}"))?;
-    let list = want.get_mut("hotkeys").and_then(|h| h.as_array_mut()).ok_or("The OmniWM file has no hotkeys.")?;
+    let mut want: toml::Table = before.parse().map_err(|e| tr::omni_parse(&e))?;
+    let got: toml::Table = after.parse().map_err(|e| tr::omni_changed_parse(&e))?;
+    let list = want.get_mut("hotkeys").and_then(|h| h.as_array_mut()).ok_or(tr::omni_no_hotkeys())?;
     let mut n = 0;
     for h in list.iter_mut() {
         if h.get("id").and_then(|x| x.as_str()) == Some(id)
@@ -416,7 +417,7 @@ pub fn check_omniwm(before: &str, after: &str, id: &str, new: &str) -> Result<()
         }
     }
     if n != 1 || want != got {
-        return Err("The changed OmniWM file differs in more than this hotkey. Keyclash did not write it.".into());
+        return Err(tr::omni_other_changes().into());
     }
     Ok(())
 }
@@ -446,9 +447,9 @@ fn skhd_trigger(lhs: &str) -> Option<Trigger> {
 /// Change the keys of the one skhd line with these keys and this command.
 pub fn edit_skhd(text: &str, old: &Trigger, sides: ModifierConstraints, command: &str, new_lhs: &str) -> Result<String, String> {
     if text.lines().any(|line| line.trim_end().ends_with('\\')) {
-        return Err("This skhd file uses line continuations. Edit it manually and scan again.".into());
+        return Err(tr::skhd_continuations().into());
     }
-    let new_trigger = skhd_trigger(new_lhs).ok_or("Cannot parse the new skhd binding.")?;
+    let new_trigger = skhd_trigger(new_lhs).ok_or(tr::skhd_parse())?;
     let new_sides = crate::sources::skhd_sides(new_lhs);
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let mut hits = Vec::new();
@@ -460,7 +461,7 @@ pub fn edit_skhd(text: &str, old: &Trigger, sides: ModifierConstraints, command:
             && [CMD, CTRL, OPT, SHIFT].iter().all(|&bit| (0..=3).any(|state|
                 line_sides.accepts_side(new_trigger.mods(), bit, state) && new_sides.accepts_side(new_trigger.mods(), bit, state)))
         {
-            return Err("skhd already uses these keys. Change that binding first.".into());
+            return Err(tr::skhd_duplicate().into());
         }
         if trigger.as_ref() == Some(old) && line_sides == sides
             && line.as_bytes()[delimiter] == b':'
@@ -471,7 +472,7 @@ pub fn edit_skhd(text: &str, old: &Trigger, sides: ModifierConstraints, command:
         }
     }
     let [(i, s, e)] = hits.as_slice() else {
-        return Err(format!("Keyclash found {} skhd lines with these keys and command. It changes a file only when it finds exactly one.", hits.len()));
+        return Err(tr::skhd_lines(&hits.len()));
     };
     let mut out = String::new();
     for (j, line) in lines.iter().enumerate() {
@@ -525,7 +526,7 @@ impl Plan {
                 out
             }
             Change::MenuKeys { domain, title, before, after } => {
-                let old = before.as_ref().and_then(|d| d.get(title)).map(|s| format!("\"{title}\" = \"{}\"", s.escape_unicode())).unwrap_or_else(|| format!("(no App Shortcut for \"{title}\")"));
+                let old = before.as_ref().and_then(|d| d.get(title)).map(|s| format!("\"{title}\" = \"{}\"", s.escape_unicode())).unwrap_or_else(|| tr::no_app_shortcut(title));
                 format!("defaults {domain} NSUserKeyEquivalents\n- {old}\n+ \"{title}\" = \"{}\"\n", after.get(title).map(|s| s.escape_unicode().to_string()).unwrap_or_default())
             }
         }
@@ -549,22 +550,22 @@ pub fn short_id(prefix: &str, text: &str) -> String {
 /// Make a plan. Nothing is written.
 pub fn propose(s: &Shortcut, shortcut_id: &str, new: &Trigger, menus: &MenuAccess<'_>) -> Result<Plan, String> {
     if !s.enabled || s.estimated {
-        return Err("This shortcut is disabled or estimated. Check the actual binding before changing it.".into());
+        return Err(tr::disabled_remap().into());
     }
     if &s.trigger == new {
-        return Err("The new keys are the same as the old keys.".into());
+        return Err(tr::unchanged_keys().into());
     }
     let w = writer_for(s, menus)?;
     let (change, after_apply) = match &w {
         Writer::Aerospace { path, mode, key } => {
             let before = read_text(path)?;
             let by_position = aerospace_by_position(&before);
-            let parsed: toml::Table = before.parse().map_err(|e| format!("Cannot parse the AeroSpace file: {e}"))?;
+            let parsed: toml::Table = before.parse().map_err(|e| tr::parse_aerospace(&e))?;
             if !by_position {
-                return Err("This AeroSpace file uses a non-QWERTY preset. Edit it manually and scan again.".into());
+                return Err(tr::aerospace_layout().into());
             }
             if parsed.get("key-mapping").and_then(|v| v.get("key-notation-to-key-code" )).is_some() {
-                return Err("This AeroSpace file has custom key mappings. Edit it manually and scan again.".into());
+                return Err(tr::aerospace_custom_mapping().into());
             }
             let action = parsed.get("mode").and_then(|v| v.get(mode)).and_then(|v| v.get("binding")).and_then(|v| v.get(key));
             let action = action.and_then(|v| match v {
@@ -573,53 +574,53 @@ pub fn propose(s: &Shortcut, shortcut_id: &str, new: &Trigger, menus: &MenuAcces
                 _ => None,
             });
             if action.as_deref() != Some(s.action.as_str()) || read_aerospace(key, by_position).as_ref() != Some(&s.trigger) {
-                return Err("The AeroSpace binding changed since the scan. Scan again before proposing a change.".into());
+                return Err(tr::aerospace_changed().into());
             }
             let new_key = aerospace_binding(new, by_position)?;
             if read_aerospace(&new_key, by_position).as_ref() != Some(new) {
-                return Err(format!("Keyclash cannot write these keys for AeroSpace (it wrote \"{new_key}\", which reads back as other keys)."));
+                return Err(tr::aerospace_roundtrip(&new_key));
             }
             if let Some(dup) = aerospace_keys(&before, mode).into_iter().find(|k| k != key && read_aerospace(k, by_position).as_ref() == Some(new)) {
-                return Err(format!("AeroSpace already has {dup} in mode \"{mode}\", which is the same keys. Change or remove that binding first."));
+                return Err(tr::aerospace_equivalent(&dup, &mode));
             }
             let after = edit_aerospace(&before, mode, key, &new_key)?;
             check_aerospace(&before, &after, mode, key, &new_key)?;
-            (Change::File { path: path.display().to_string(), before, after }, "Run `aerospace reload-config` so AeroSpace uses the new keys.".to_string())
+            (Change::File { path: path.display().to_string(), before, after }, tr::reload_aerospace().to_string())
         }
         Writer::Omniwm { path, id } => {
             let before = read_text(path)?;
-            let old = s.detail.split_once(" = \"").map(|(_, v)| v.trim_end_matches('"')).ok_or("Keyclash cannot read the old OmniWM binding.")?;
+            let old = s.detail.split_once(" = \"").map(|(_, v)| v.trim_end_matches('"')).ok_or(tr::omni_old_binding())?;
             let new_b = omniwm_binding(new)?;
-            let parsed: toml::Table = before.parse().map_err(|e| format!("Cannot parse the OmniWM file: {e}"))?;
+            let parsed: toml::Table = before.parse().map_err(|e| tr::parse_omni(&e))?;
             if parsed.get("hotkeys").and_then(toml::Value::as_array).is_some_and(|rows| rows.iter().any(|h| {
                 h.get("id").and_then(toml::Value::as_str) != Some(id.as_str()) && h.get("binding").and_then(toml::Value::as_str).and_then(parse_plus).as_ref() == Some(new)
             })) {
-                return Err("OmniWM already uses these keys. Change that binding first.".into());
+                return Err(tr::omni_duplicate().into());
             }
             if parse_plus(&new_b).as_ref() != Some(new) {
-                return Err(format!("Keyclash cannot write these keys for OmniWM (\"{new_b}\" reads back as other keys)."));
+                return Err(tr::omni_roundtrip(&new_b));
             }
             let after = edit_omniwm(&before, id, old, &new_b)?;
             check_omniwm(&before, &after, id, &new_b)?;
-            (Change::File { path: path.display().to_string(), before, after }, "OmniWM reads its settings file again when it changes. If the old keys still work, quit and open OmniWM.".to_string())
+            (Change::File { path: path.display().to_string(), before, after }, tr::reload_omni().to_string())
         }
         Writer::Skhd { path } => {
             let before = read_text(path)?;
             let lhs = skhd_binding(new, s.modifiers)?;
             if skhd_trigger(&lhs).as_ref() != Some(new) {
-                return Err(format!("Keyclash cannot write these keys for skhd (\"{lhs}\" reads back as other keys)."));
+                return Err(tr::skhd_roundtrip(&lhs));
             }
             let after = edit_skhd(&before, &s.trigger, s.modifiers, &s.action, &lhs)?;
-            (Change::File { path: path.display().to_string(), before, after }, "Run `skhd --reload` (or restart skhd) so it uses the new keys.".to_string())
+            (Change::File { path: path.display().to_string(), before, after }, tr::reload_skhd().to_string())
         }
         Writer::MenuKeys { domain, title } => {
             let equiv = menu_equivalent(new)?;
             let before = read_menu_keys(domain)?;
             let after = changed_menu_keys(before.as_ref(), title, equiv)?;
-            let app = if domain == "NSGlobalDomain" { "each app".to_string() } else { s.app.clone() };
+            let app = if domain == "NSGlobalDomain" { tr::each_app().to_string() } else { s.app.clone() };
             (
                 Change::MenuKeys { domain: domain.clone(), title: title.clone(), before, after },
-                format!("Quit and open {app} again. macOS applies App Shortcuts when an app starts. The menu title must match exactly; if two menus have an item named \"{title}\", both get the new keys."),
+                tr::reload_app(&app, &title),
             )
         }
     };
@@ -640,7 +641,7 @@ pub fn propose(s: &Shortcut, shortcut_id: &str, new: &Trigger, menus: &MenuAcces
 }
 
 fn read_text(p: &Path) -> Result<String, String> {
-    std::fs::read_to_string(p).map_err(|e| format!("Keyclash cannot read {}: {e}", p.display()))
+    std::fs::read_to_string(p).map_err(|e| tr::file_unreadable(&p.display(), &e))
 }
 
 /// The binding keys of one AeroSpace mode, as written.
@@ -662,7 +663,7 @@ fn aerospace_by_position(text: &str) -> bool {
 
 fn changed_menu_keys(before: Option<&BTreeMap<String, String>>, title: &str, equiv: String) -> Result<BTreeMap<String, String>, String> {
     if title.contains('\u{1b}') || before.is_some_and(|d| d.keys().any(|k| k.contains('\u{1b}'))) {
-        return Err("These App Shortcuts use a stored menu path. Change them in System Settings to preserve that path.".into());
+        return Err(tr::stored_menu_path().into());
     }
     let mut after = before.cloned().unwrap_or_default();
     after.insert(title.to_string(), equiv);
@@ -671,7 +672,7 @@ fn changed_menu_keys(before: Option<&BTreeMap<String, String>>, title: &str, equ
 
 /// `defaults` and its domain argument (NSGlobalDomain is `-g`).
 fn defaults(args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new("/usr/bin/defaults").args(args).output().map_err(|e| format!("cannot run defaults: {e}"))
+    Command::new("/usr/bin/defaults").args(args).output().map_err(|e| tr::defaults_missing(&e))
 }
 
 /// The App Shortcuts of one domain now. None when the domain has none.
@@ -682,13 +683,13 @@ pub fn read_menu_keys(domain: &str) -> Result<Option<BTreeMap<String, String>>, 
         if message.contains("does not exist") || message.contains("not found") {
             return Ok(None);
         }
-        return Err(format!("Cannot read the settings of {domain}: {}", message.trim()));
+        return Err(tr::domain_unreadable(&message.trim(), &domain));
     }
-    let v = plist::Value::from_reader(std::io::Cursor::new(out.stdout)).map_err(|e| format!("cannot read the settings of {domain}: {e}"))?;
-    let root = v.as_dictionary().ok_or("The preferences root is not a dictionary.")?;
+    let v = plist::Value::from_reader(std::io::Cursor::new(out.stdout)).map_err(|e| tr::preferences_unreadable(&domain, &e))?;
+    let root = v.as_dictionary().ok_or(tr::invalid_root())?;
     let Some(value) = root.get("NSUserKeyEquivalents") else { return Ok(None) };
-    let d = value.as_dictionary().ok_or("App Shortcuts are not a dictionary. Keyclash did not change them.")?;
-    d.iter().map(|(k, v)| v.as_string().map(|s| (k.clone(), s.to_string())).ok_or_else(|| "App Shortcuts contain a value that is not text. Keyclash did not change them.".to_string())).collect::<Result<BTreeMap<_, _>, _>>().map(Some)
+    let d = value.as_dictionary().ok_or(tr::invalid_shortcuts())?;
+    d.iter().map(|(k, v)| v.as_string().map(|s| (k.clone(), s.to_string())).ok_or_else(|| tr::nontext_shortcuts().to_string())).collect::<Result<BTreeMap<_, _>, _>>().map(Some)
 }
 
 /// Old-style plist text for a dictionary of strings, for `defaults write`.
@@ -711,12 +712,12 @@ fn write_menu_keys(domain: &str, d: Option<&BTreeMap<String, String>>) -> Result
         }
     };
     if !out.status.success() {
-        return Err(format!("defaults could not write {domain}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(tr::defaults_failed(&String::from_utf8_lossy(&out.stderr).trim(), &domain));
     }
     let now = read_menu_keys(domain)?;
     let want = d.filter(|d| !d.is_empty()).cloned();
     if now != want {
-        return Err(format!("macOS did not keep the change in {domain}. A sandboxed app can need Full Disk Access for this. Use System Settings › Keyboard › Keyboard Shortcuts › App Shortcuts instead."));
+        return Err(tr::domain_unchanged(&domain));
     }
     Ok(())
 }
@@ -744,19 +745,19 @@ impl Storage {
 
     fn lock(&self) -> Result<std::fs::File, String> {
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.dir)
-            .map_err(|e| format!("Cannot create the agent folder: {e}"))?;
+            .map_err(|e| tr::agent_folder_failed(&e))?;
         let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
             .mode(0o600).open(self.dir.join("agent.lock")).map_err(|e| e.to_string())?;
-        lock.try_lock().map_err(|e| format!("Another Keyclash agent operation holds the lock. Retry after it finishes: {e}"))?;
+        lock.try_lock().map_err(|e| tr::agent_busy(&e))?;
         Ok(lock)
     }
 
     fn load<T: for<'de> Deserialize<'de>>(&self, name: &str) -> Result<Vec<T>, String> {
         let path = self.dir.join(name);
         match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("Cannot read {}: {e}. Preserve this file for recovery.", path.display())),
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| tr::history_read_failed(&path.display(), &e)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(format!("Cannot read {}: {e}", path.display())),
+            Err(e) => Err(tr::read_failed(&path.display(), &e)),
         }
     }
 
@@ -779,7 +780,7 @@ impl Storage {
         let _lock = self.lock()?;
         let mut log: Vec<Applied> = self.load("applied.json")?;
         if log.last().is_some_and(|a| a.pending) {
-            return Err("A previous write needs recovery. Call undo_last before applying another plan.".into());
+            return Err(tr::recovery_required().into());
         }
         let backup = match &plan.change {
             Change::File { path, before, .. } => {
@@ -787,7 +788,7 @@ impl Storage {
                     check_omniwm_toml(Path::new(path))?;
                 }
                 if read_text(Path::new(path))? != *before {
-                    return Err(format!("{path} changed after the proposal. Propose the change again."));
+                    return Err(tr::proposal_stale(&path));
                 }
                 let dir = self.dir.join("backups");
                 std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).map_err(|e| e.to_string())?;
@@ -797,7 +798,7 @@ impl Storage {
             }
             Change::MenuKeys { domain, before, .. } => {
                 if read_menu_keys(domain)? != *before {
-                    return Err(format!("The App Shortcuts of {domain} changed after the proposal. Propose the change again."));
+                    return Err(tr::domain_stale(&domain));
                 }
                 None
             }
@@ -810,11 +811,11 @@ impl Storage {
             match &plan.change {
                 Change::File { path, before, after } => {
                     if read_text(Path::new(path))? != *before {
-                        return Err("The file changed during apply.".into());
+                        return Err(tr::changed_during_apply().into());
                     }
                     write_file(Path::new(path), after)?;
                     if read_text(Path::new(path))? != *after {
-                        return Err("The file differs from the planned result. Preserve the backup and inspect the file.".into());
+                        return Err(tr::unexpected_change().into());
                     }
                 }
                 Change::MenuKeys { domain, after, .. } => write_menu_keys(domain, Some(after))?,
@@ -826,15 +827,15 @@ impl Storage {
             if unchanged(&plan.change) {
                 log.pop();
                 return match self.store("applied.json", &log) {
-                    Ok(()) => Err(format!("{e} Keyclash wrote nothing.")),
-                    Err(s) => Err(format!("{e} Keyclash wrote nothing, but could not clear the recovery record ({s}). Call undo_last to clear it.")),
+                    Ok(()) => Err(tr::nothing_written(&e)),
+                    Err(s) => Err(tr::cleanup_failed(&e, &s)),
                 };
             }
-            return Err(format!("{e} Call undo_last to recover."));
+            return Err(tr::undo_to_recover(&e));
         }
         done.pending = false;
         *log.last_mut().expect("recovery record") = done.clone();
-        self.store("applied.json", &log).map_err(|e| format!("The change was written, but history finalization failed. Call undo_last to recover. {e}"))?;
+        self.store("applied.json", &log).map_err(|e| tr::history_failed(&e))?;
         Ok(done)
     }
 
@@ -856,10 +857,10 @@ impl Storage {
         if let Some((want_id, want_at)) = expected {
             let matches = log.last().is_some_and(|last| last.plan.plan_id == want_id && last.applied_at == want_at);
             if !matches {
-                return Err("Another remap changed the undo history. Keyclash refreshed the undo bar without undoing.".into());
+                return Err(tr::undo_stale().into());
             }
         }
-        let last = log.pop().ok_or("Keyclash has no change to undo.")?;
+        let last = log.pop().ok_or(tr::nothing_to_undo())?;
         if last.pending && !written_after(&last.plan.change)? {
             // The write never landed, or the person edited the target since. Keyclash has nothing of its own to restore.
             self.store("applied.json", &log)?;
@@ -871,7 +872,7 @@ impl Storage {
                 if now == *after {
                     write_file(Path::new(path), before)?;
                 } else if now != *before {
-                    return Err(format!("{path} changed after Keyclash wrote it, so Keyclash did not undo. The backup is at {}.", last.backup.as_deref().unwrap_or("(no backup)")));
+                    return Err(tr::file_undo_changed(&path, &last.backup.as_deref().unwrap_or(tr::no_backup())));
                 }
             }
             Change::MenuKeys { domain, before, after, .. } => {
@@ -879,7 +880,7 @@ impl Storage {
                 if now.as_ref() == Some(after) {
                     write_menu_keys(domain, before.as_ref())?;
                 } else if now != *before {
-                    return Err(format!("The App Shortcuts of {domain} changed after Keyclash wrote them, so Keyclash did not undo."));
+                    return Err(tr::domain_undo_changed(&domain));
                 }
             }
         }
@@ -931,7 +932,7 @@ fn write_file(path: &Path, text: &str) -> Result<(), String> {
         Ok(())
     })();
     if result.is_err() { let _ = std::fs::remove_file(&tmp); }
-    result.map_err(|e| format!("Cannot write {}: {e}", target.display()))
+    result.map_err(|e| tr::file_write_failed(&target.display(), &e))
 }
 
 pub fn apply(plan: &Plan) -> Result<Applied, String> { Storage::current().apply(plan) }

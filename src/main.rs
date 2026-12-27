@@ -1,5 +1,6 @@
 //! Keyclash: every keyboard shortcut on this Mac, across all apps, and where they clash.
 
+use crate::i18n::messages as tr;
 mod agent;
 mod ax;
 mod bundle;
@@ -42,7 +43,7 @@ fn write_stdout(write: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Result<()>) {
         if error.kind() == io::ErrorKind::BrokenPipe {
             std::process::exit(0);
         }
-        eprintln!("Could not write CLI output: {error}");
+        eprintln!("{}", tr::output_failed(&error));
         std::process::exit(1);
     }
 }
@@ -68,11 +69,16 @@ fn main() -> eframe::Result {
         sources::move_old_data();
     }
 
+    // Reports and agent protocols retain their canonical English output.
+    if !args.iter().any(|a| matches!(a.as_str(), "--report" | "--mcp" | "--tool")) {
+        i18n::init(forced_lang, settings::get().language);
+    }
+
     // `--bundle <folder>`: make Keyclash.app in that folder from this program (for a download).
     if let Some(dir) = args.iter().position(|a| a == "--bundle").and_then(|i| args.get(i + 1)) {
         let app = PathBuf::from(dir).join(format!("{}.app", bundle::APP_NAME));
         match bundle::make_bundle(&app) {
-            Ok(()) => write_stdout(|out| writeln!(out, "Made {}", app.display())),
+            Ok(()) => write_stdout(|out| writeln!(out, "{}", tr::made(&app.display()))),
             Err(e) => {
                 eprintln!("{e}");
                 std::process::exit(1);
@@ -84,9 +90,9 @@ fn main() -> eframe::Result {
     // `--install`: make ~/Applications/Keyclash.app from this program and open it.
     if args.iter().any(|a| a == "--install") {
         match bundle::install_and_open() {
-            Ok(p) => write_stdout(|out| writeln!(out, "Installed and opened {}", p.display())),
+            Ok(p) => write_stdout(|out| writeln!(out, "{}", tr::installed_and_opened(&p.display()))),
             Err(e) => {
-                eprintln!("Install failed: {e}");
+                eprintln!("{}", tr::install_failed(&e));
                 std::process::exit(1);
             }
         }
@@ -109,7 +115,7 @@ fn main() -> eframe::Result {
                 }
                 Ok(())
             }),
-            None => eprintln!("no such keyboard layout"),
+            None => eprintln!("{}", tr::layout_missing()),
         }
         return Ok(());
     }
@@ -168,14 +174,11 @@ fn main() -> eframe::Result {
         let r = agent::run_scan(deep);
         let md = report::markdown(&r, custom_only);
         match std::fs::write(path, md) {
-            Ok(()) => write_stdout(|out| writeln!(out, "Wrote {path}")),
-            Err(e) => eprintln!("cannot write {path}: {e}"),
+            Ok(()) => write_stdout(|out| writeln!(out, "{}", tr::wrote(&path))),
+            Err(e) => eprintln!("{}", tr::write_failed(&path, &e)),
         }
         return Ok(());
     }
-
-    // Language follows the saved setting unless `--lang` or `KEYCLASH_LANG` overrides it.
-    i18n::init(forced_lang, settings::get().language);
 
     let renderer_choice = match window::renderer_choice_from_args(
         &args,
@@ -208,7 +211,7 @@ fn main() -> eframe::Result {
         ) {
             Ok(()) => return Ok(()),
             Err(err) if idx + 1 < plan.len() && window::should_fallback_to_glow(&err) => {
-                eprintln!("Metal/WGPU renderer unavailable ({err}); falling back to OpenGL.");
+                eprintln!("{}", tr::metal_unavailable(&err));
                 last_err = Some(err);
             }
             Err(err) => return Err(err),

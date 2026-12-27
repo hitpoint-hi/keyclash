@@ -5,8 +5,8 @@
 //! A double press that is held shows it only while the key is held, without focus.
 //! The same grouped view is used for one app in the Apps tab.
 
+use crate::i18n::messages as tr;
 use crate::hotkey::FrontApp;
-use crate::i18n::{is_zh, pick};
 use crate::keys::{mod_symbols, trigger_text, trigger_words};
 use crate::model::*;
 use crate::theme::{medium, mix, overline, segmented, semi, th};
@@ -45,9 +45,9 @@ pub enum HighlightMode {
 impl HighlightMode {
     pub fn name(self) -> &'static str {
         match self {
-            HighlightMode::Exact => pick("Exact keys", "精确匹配"),
-            HighlightMode::Includes => pick("Includes keys", "包含所按修饰键"),
-            HighlightMode::Any => pick("Any key", "任一修饰键"),
+            HighlightMode::Exact => tr::exact_keys(),
+            HighlightMode::Includes => tr::includes_keys(),
+            HighlightMode::Any => tr::any_key(),
         }
     }
 
@@ -105,30 +105,26 @@ pub fn mode_picker(ui: &mut egui::Ui) {
     let t = th();
     let mut m = mode();
     let choices = [
-        (HighlightMode::Exact, pick("Exact keys", "精确匹配"), pick("Only shortcuts that use exactly the keys you hold", "仅高亮与按住修饰键完全一致的快捷键")),
-        (HighlightMode::Includes, pick("Includes keys", "包含所按修饰键"), pick("Shortcuts that use all the keys you hold, plus maybe more", "高亮包含所有已按住修饰键的快捷键")),
-        (HighlightMode::Any, pick("Any key", "任一修饰键"), pick("Shortcuts that use any of the keys you hold", "高亮包含任一已按住修饰键的快捷键")),
+        (HighlightMode::Exact, tr::exact_keys(), tr::exact_hint()),
+        (HighlightMode::Includes, tr::includes_keys(), tr::includes_hint()),
+        (HighlightMode::Any, tr::any_key(), tr::any_hint()),
     ];
     // In a right-to-left row the label is added last, so it still reads first.
     let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
     if !rtl {
-        ui.label(RichText::new(pick("Highlight", "高亮方式")).color(t.muted).size(12.0));
+        ui.label(RichText::new(tr::highlight()).color(t.muted).size(12.0));
     }
     if segmented(ui, &mut m, &choices) {
         set_mode(m);
     }
     if rtl {
-        ui.label(RichText::new(pick("Highlight", "高亮方式")).color(t.muted).size(12.0));
+        ui.label(RichText::new(tr::highlight()).color(t.muted).size(12.0));
     }
 }
 
 /// "1 match", "3 matches".
 pub fn matches_text(n: usize) -> String {
-    if is_zh() {
-        format!("{n} 个匹配")
-    } else {
-        format!("{n} {}", if n == 1 { "match" } else { "matches" })
-    }
+    if n == 1 { tr::one_match(&n) } else { tr::matches(&n) }
 }
 
 /// The modifier keys that are not held yet, for the "Add … to narrow" hint.
@@ -159,7 +155,7 @@ fn mode_name(s: &Shortcut) -> String {
         .filter(|m| !m.is_empty())
         .map(|m| {
             let mut c = m.chars();
-            format!("{}{} mode", c.next().map(|f| f.to_uppercase().to_string()).unwrap_or_default(), c.as_str())
+            tr::mode_name(format!("{}{}", c.next().map(|f| f.to_uppercase().to_string()).unwrap_or_default(), c.as_str()))
         })
         .unwrap_or_else(|| "In a mode".into())
 }
@@ -218,7 +214,7 @@ pub fn taken_by(all: &[Shortcut], bundle: &str, not_running: &HashSet<String>) -
         for chord in s.modifiers.chords(&s.trigger) {
             m.entry(chord).or_insert_with(Vec::new).push(Taker {
                 app: s.app.clone(),
-                text: format!("{}: {}", s.app, s.action),
+                text: format!("{}: {}", s.app, s.display_action()),
                 macos_action: (s.bundle.as_deref() == Some(crate::sources::MACOS)).then(|| s.action.to_lowercase()),
             });
         }
@@ -304,8 +300,10 @@ fn entries_with<'a>(
             return true;
         }
         let hay = format!(
-            "{} {} {} {} {} {} {} {}",
+            "{} {} {} {} {} {} {} {} {} {}",
             s.action,
+            s.display_action(),
+            crate::keys::spoken_trigger(&s.trigger),
             orig_group,
             group_display(orig_group),
             final_group,
@@ -465,16 +463,13 @@ pub struct RowsView<'a> {
 }
 
 fn group_display(g: &str) -> &str {
-    if !is_zh() {
-        return g;
-    }
     match g {
-        STARRED => "★ 已收藏",
-        ALSO_ACTIVE => "在此也生效",
-        HIDDEN => "已隐藏",
-        "System-wide" => "全局",
-        "Menu" => "菜单",
-        "In a mode" => "模式内",
+        STARRED => tr::starred(),
+        ALSO_ACTIVE => tr::also_active_here(),
+        HIDDEN => tr::hidden(),
+        "System-wide" => tr::system_wide(),
+        "Menu" => tr::menu(),
+        "In a mode" => tr::in_a_mode(),
         _ => g,
     }
 }
@@ -511,7 +506,7 @@ pub fn draw_rows(ui: &mut egui::Ui, v: &RowsView) -> Option<RowEvent> {
                                 if !g.is_empty() {
                                     ui.add_space(5.0);
                                     ui.label(overline(group_display(g)));
-                                    ui.label(RichText::new(pick("continued", "续")).size(11.0).color(t.muted));
+                                    ui.label(RichText::new(tr::continued()).size(11.0).color(t.muted));
                                 }
                             });
                             ui.add_space(1.0);
@@ -555,28 +550,20 @@ fn row(ui: &mut egui::Ui, v: &RowsView, i: usize, row_h: f32, cap_size: f32) -> 
         t.text
     };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::click());
-    let action = if e.other_tool { format!("{} — {}", s.app, s.action) } else { s.action.clone() };
+    let action = if e.other_tool { format!("{} — {}", s.app, s.display_action()) } else { s.display_action().to_owned() };
     let spoken = {
-        let mut w = format!("{action}, {}", trigger_words(&s.trigger));
+        let mut w = format!("{action}, {}", crate::keys::spoken_trigger(&s.trigger));
         if let Some(k) = taker {
-            if is_zh() {
-                w.push_str(&format!("，被 {} 拦截", k.app));
-            } else {
-                w.push_str(&format!(", blocked by {}", k.app));
-            }
+            w.push_str(&tr::row_blocked(&k.app));
         }
         if uses > 0 {
-            if is_zh() {
-                w.push_str(&format!("，30 天内按过 {uses} 次"));
-            } else {
-                w.push_str(&format!(", pressed {uses} times in 30 days"));
-            }
+            w.push_str(&tr::row_uses(&uses));
         }
         if s.estimated && !e.other_tool {
-            w.push_str(pick(", guess", "，推测"));
+            w.push_str(tr::row_guess());
         }
         if crate::favorites::is_starred(s) {
-            w.push_str(pick(", starred", "，已收藏"));
+            w.push_str(tr::row_starred());
         }
         w
     };
@@ -646,29 +633,18 @@ fn row(ui: &mut egui::Ui, v: &RowsView, i: usize, row_h: f32, cap_size: f32) -> 
             ui.label(RichText::new(format!("{}×", crate::theme::num(uses as usize))).size(v.font - 2.5).color(t.muted));
         }
     });
-    let mut tip = format!("{} · {}", trigger_text(&s.trigger), if s.detail.is_empty() { s.origin.label() } else { &s.detail });
+    let mut tip = format!("{} · {}", trigger_text(&s.trigger), if s.detail.is_empty() { std::borrow::Cow::Borrowed(s.origin.label()) } else { s.display_detail() });
     if s.retained_menu {
-        tip.push_str(pick(
-            "\nThis scan did not verify the menu shortcut. Open the app to check it.",
-            "\n本次扫描未验证该菜单快捷键，请打开对应应用进行确认。",
-        ));
+        tip.push_str(tr::unverified_tip());
     }
     if let Some(k) = taker {
-        if is_zh() {
-            tip.push_str(&format!("\n优先被 {} 截获。该工具运行时，此菜单项只能通过菜单点击触发。", k.text));
-        } else {
-            tip.push_str(&format!("\nTaken first by {}. While it runs, this menu item works only from the menu.", k.text));
-        }
+        tip.push_str(&tr::blocked_tip(&k.text));
     }
     if uses > 0 {
-        if is_zh() {
-            tip.push_str(&format!("\n过去 30 天内按过 {uses} 次。"));
-        } else {
-            tip.push_str(&format!("\nPressed {uses} times in the last 30 days."));
-        }
+        tip.push_str(&tr::pressed_tip(&uses));
     }
     if v.runnable {
-        tip.push_str(pick("\nClick to run. Right-click for more.", "\n点击运行，右键查看更多选项。"));
+        tip.push_str(tr::run_tip());
     }
     let resp = resp.on_hover_text(tip);
     let mut out = None;
@@ -676,16 +652,16 @@ fn row(ui: &mut egui::Ui, v: &RowsView, i: usize, row_h: f32, cap_size: f32) -> 
         out = Some(if v.runnable { RowEvent::Run(i) } else { RowEvent::Select(i) });
     }
     resp.context_menu(|ui| {
-        if v.runnable && ui.button(pick("Run", "运行")).clicked() {
+        if v.runnable && ui.button(tr::run()).clicked() {
             out = Some(RowEvent::Run(i));
             ui.close();
         }
-        if ui.button(if starred { pick("Unstar", "取消收藏") } else { pick("Star", "收藏") }).clicked() {
+        if ui.button(if starred { tr::unstar() } else { tr::star() }).clicked() {
             crate::favorites::toggle(s);
             ui.close();
         }
         let hidden = crate::favorites::is_hidden(s);
-        if ui.button(if hidden { pick("Show again", "重新显示") } else { pick("Hide", "隐藏") }).clicked() {
+        if ui.button(if hidden { tr::show_again() } else { tr::hide() }).clicked() {
             crate::favorites::toggle_hidden(s);
             ui.close();
         }
@@ -713,13 +689,9 @@ pub fn draw_groups(ui: &mut egui::Ui, items: &[Shortcut], taken: &HashMap<Trigge
     if list.is_empty() {
         ui.add_space(40.0);
         ui.vertical_centered(|ui| {
-            let empty_msg = if is_zh() {
-                format!("没有匹配“{query}”的快捷键。")
-            } else {
-                format!("No shortcut matches \"{query}\".")
-            };
+            let empty_msg = tr::no_shortcut_matches(&query);
             ui.label(medium(empty_msg).size(16.0).color(t.text2));
-            ui.label(RichText::new(pick("Clear this search to see more shortcuts.", "清空搜索词以查看更多快捷键。")).color(t.muted));
+            ui.label(RichText::new(tr::clear_search()).color(t.muted));
         });
         return;
     }
@@ -736,19 +708,15 @@ pub fn star_button(ui: &mut egui::Ui, s: &Shortcut) {
     let on = crate::favorites::is_starred(s);
     let (txt, col) = if on { ("★", t.star) } else { ("☆", mix(t.card, t.muted, 0.75)) };
     let r = ui.add(egui::Button::new(RichText::new(txt).color(col).size(14.0)).frame(false).small());
-    let label = if is_zh() {
-        format!("{}：{}（{}）", if on { "取消收藏" } else { "收藏" }, s.action, s.app)
-    } else {
-        format!("{}: {} in {}", if on { "Unstar" } else { "Star" }, s.action, s.app)
-    };
+    let label = tr::star_action(if on { tr::unstar() } else { tr::star() }, s.display_action(), &s.app);
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, &label));
     if r.clicked() {
         crate::favorites::toggle(s);
     }
     r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if on {
-        pick("Starred: you use this one. Click to unstar.", "已收藏：常用快捷键，点击取消收藏。")
+        tr::unstar_tip()
     } else {
-        pick("Star the shortcuts you actually want to use", "收藏你常用的快捷键")
+        tr::star_tip()
     });
 }
 
@@ -864,6 +832,22 @@ pub enum Outcome {
     Pass(Trigger),
 }
 
+enum PanelSource {
+    Origin(Origin),
+    Partial,
+    Empty,
+}
+
+impl PanelSource {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Origin(origin) => origin.label(),
+            Self::Partial => tr::partial_live_menu(),
+            Self::Empty => tr::nothing_read(),
+        }
+    }
+}
+
 pub struct Panel {
     pub app: FrontApp,
     /// The app that had focus before Peek opened, independent of the shortcuts shown.
@@ -871,7 +855,7 @@ pub struct Panel {
     pub items: Vec<Shortcut>,
     /// System-wide hotkeys of other open tools.
     pub extra: Vec<Shortcut>,
-    pub source: String,
+    source: PanelSource,
     pub taken_by: HashMap<Trigger, Vec<Taker>>,
     pub live_rx: Option<mpsc::Receiver<(Vec<Shortcut>, bool, Option<crate::ax::MenuTitles>)>>,
     pub first_frame: bool,
@@ -915,7 +899,7 @@ impl Panel {
         let items = app_items(all, &app.bundle);
         let extra = also_active(all, &app.bundle, not_running);
         let source = items.iter().find(|s| s.bundle.as_deref() == Some(&app.bundle)).or_else(|| items.first())
-            .map(|s| s.origin.label().to_string()).unwrap_or_else(|| pick("nothing read yet", "尚未读取到快捷键").into());
+            .map(|s| PanelSource::Origin(s.origin)).unwrap_or(PanelSource::Empty);
         let taken_by = taken_by(all, &app.bundle, not_running);
         if let Some(p) = &app.path {
             crate::icons::register(&app.bundle, p);
@@ -996,7 +980,7 @@ impl Panel {
                     crate::scan::reconcile_menus(&mut self.items, &observed, complete, crate::scan::is_app_menu);
                     self.used.extend(live.iter().map(|s| s.trigger.clone()));
                     self.items.extend(live);
-                    self.source = if complete { pick("Live menu", "实时菜单") } else { pick("Partial live menu", "部分实时菜单") }.into();
+                    self.source = if complete { PanelSource::Origin(Origin::LiveMenu) } else { PanelSource::Partial };
                     (self.size_hint, self.columns) = self.wanted_size();
                     self.selected = None;
                     self.selected_key = None;
@@ -1229,29 +1213,22 @@ impl Panel {
                     ui.label(semi(title).size(21.0).color(t.text));
                     ui.add_space(2.0);
                     let count = if self.query.is_empty() {
-                        if is_zh() { format!("{} 个快捷键", items.len()) } else { format!("{} shortcuts", items.len()) }
-                    } else if is_zh() {
-                        format!("{} / {} 个快捷键", list.iter().filter(|e| !e.other_tool).count(), items.len())
-                    } else {
-                        format!("{} of {} shortcuts", list.iter().filter(|e| !e.other_tool).count(), items.len())
-                    };
-                    ui.label(RichText::new(format!("{count} · {}", self.source)).color(t.muted));
+                        tr::shortcuts(&items.len())
+                    } else { tr::filtered_count(&list.iter().filter(|e| !e.other_tool).count(), &items.len()) };
+                    ui.label(RichText::new(format!("{count} · {}", self.source.label())).color(t.muted));
                     if self.live_rx.is_some() {
                         ui.spinner();
-                        ui.label(RichText::new(pick("reading live menus…", "正在读取实时菜单…")).color(t.muted));
+                        ui.label(RichText::new(tr::reading_live_menus()).color(t.muted));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(medium(pick("Close", "关闭"))).on_hover_text("Esc").clicked() {
+                        if ui.button(medium(tr::close())).on_hover_text("Esc").clicked() {
                             crate::hotkey::log("peek: Close button");
                             outcome = Outcome::Close;
                         }
-                        let pin = ui.add(egui::Button::new(medium(if self.pinned { pick("Kept open", "已固定") } else { pick("Keep open", "固定窗口") })).selected(self.pinned));
-                        pin.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, self.pinned, pick("Keep Peek open", "保持 Peek 打开")));
+                        let pin = ui.add(egui::Button::new(medium(if self.pinned { tr::kept_open() } else { tr::keep_open() })).selected(self.pinned));
+                        pin.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, self.pinned, tr::keep_peek_open()));
                         if pin
-                            .on_hover_text(pick(
-                                "Peek stays open while you work and shows the shortcuts of the app in front. Drag the top to move it, the corner to resize it. Esc, Close, or ⌘ ⌘ closes it.",
-                                "工作期间保持 Peek 打开并自动跟随当前前台应用显示快捷键。拖动顶部可移动，拖动边角可调整大小；按 Esc、点击关闭或双击 ⌘ 可关闭。",
-                            ))
+                            .on_hover_text(tr::pin_tip())
                             .clicked()
                         {
                             self.pinned = !self.pinned;
@@ -1259,7 +1236,7 @@ impl Panel {
                         ui.add_space(4.0);
                         let edit = egui::TextEdit::singleline(&mut self.query)
                             .id(search_id)
-                            .hint_text(pick("Type to filter", "输入关键词筛选"))
+                            .hint_text(tr::type_to_filter())
                             .desired_width(230.0)
                             .margin(egui::Margin::symmetric(8, 4));
                         let r = ui.add(edit);
@@ -1274,57 +1251,37 @@ impl Panel {
                     ui.set_min_height(22.0);
                     if held != 0 {
                         let syms = mod_symbols(held).join("");
-                        let hold_status = if is_zh() {
-                            format!("正按住 {syms} · {}", matches_text(hits))
-                        } else {
-                            format!("Holding {syms} · {}", matches_text(hits))
-                        };
+                        let hold_status = tr::holding_matches(&matches_text(hits), &syms);
                         let status = ui.label(semi(hold_status).color(t.accent));
                         // VoiceOver reads the count when it changes.
                         ui.ctx().accesskit_node_builder(status.id, |n| n.set_live(egui::accesskit::Live::Polite));
                         let m = ui.add(egui::Button::new(RichText::new(mode().name()).size(12.0).color(t.text2)).small());
-                        if m.on_hover_text(pick("How held keys pick rows. Click or press Tab to change.", "按住修饰键时的筛选方式。点击或按 Tab 切换。")).clicked() {
+                        if m.on_hover_text(tr::highlight_tip()).clicked() {
                             set_mode(mode().next());
                         }
                         let free = free_with(held, &self.used);
                         if !free.is_empty() {
                             ui.add_space(10.0);
-                            let free_label = if is_zh() { format!("搭配 {syms} 的空闲键：") } else { format!("Free with {syms}:") };
+                            let free_label = tr::free_with(&syms);
                             ui.label(RichText::new(free_label).size(12.0).color(t.muted));
                             let shown: Vec<&str> = free.iter().take(14).map(String::as_str).collect();
                             let more = free.len().saturating_sub(shown.len());
                             let text = if more > 0 { format!("{}  +{more}", shown.join(" ")) } else { shown.join(" ") };
-                            let free_tip = if is_zh() {
-                                format!("此应用及已扫描的全局快捷键均未使用 {syms} 与这些按键的组合。")
-                            } else {
-                                format!("No shortcut of this app and no system-wide hotkey uses these keys with {syms}.")
-                            };
+                            let free_tip = tr::free_with_tip(&syms);
                             ui.label(RichText::new(text).size(12.0).color(t.good).monospace()).on_hover_text(free_tip);
                         }
                     } else {
-                        let idle_hint = if is_zh() {
-                            format!("按住 ⌃ ⌥ ⇧ ⌘ 高亮匹配项 · {}", mode().name())
-                        } else {
-                            format!("Hold ⌃ ⌥ ⇧ ⌘ to highlight · {}", mode().name())
-                        };
+                        let idle_hint = tr::highlight_hint(&mode().name());
                         ui.label(RichText::new(idle_hint).size(12.0).color(t.muted));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let hint = if self.held {
                             let add = not_held(held);
                             if add.is_empty() {
-                                pick("Let go to close", "松开即关闭").to_string()
-                            } else if is_zh() {
-                                format!("加按 {add} 进一步缩小范围 · 松开关闭")
-                            } else {
-                                format!("Add {add} to narrow · let go to close")
-                            }
+                                tr::release_to_close().to_string()
+                            } else { tr::narrow_hint(&add) }
                         } else {
-                            pick(
-                                "↑↓←→ move · ↩ run · ⌥↩ star · ⇥ highlight · ⌘± size · esc close",
-                                "↑↓←→ 移动 · ↩ 运行 · ⌥↩ 收藏 · ⇥ 高亮 · ⌘± 字号 · esc 关闭",
-                            )
-                            .to_string()
+                            tr::peek_keyboard_help().to_string()
                         };
                         ui.add(egui::Label::new(RichText::new(hint).color(t.muted).size(12.0)).truncate());
                     });
@@ -1340,21 +1297,17 @@ impl Panel {
                     if items.is_empty() {
                         ui.add_space(40.0);
                         ui.vertical_centered(|ui| {
-                            ui.label(medium(pick("No shortcuts read for this app yet.", "尚未读取到此应用的快捷键。")).size(17.0).color(t.text2));
-                            ui.label(RichText::new(pick("Allow Accessibility for Keyclash to read the menus of any open app.", "请为 Keyclash 开启辅助功能权限，以读取任意运行中应用的菜单。")).color(t.muted));
+                            ui.label(medium(tr::no_app_shortcuts()).size(17.0).color(t.text2));
+                            ui.label(RichText::new(tr::allow_live_menus()).color(t.muted));
                         });
                         return;
                     }
                     if list.is_empty() {
                         ui.add_space(40.0);
                         ui.vertical_centered(|ui| {
-                            let none_msg = if is_zh() {
-                                format!("没有匹配“{}”的快捷键。", self.query)
-                            } else {
-                                format!("No shortcut matches \"{}\".", self.query)
-                            };
+                            let none_msg = tr::no_shortcut_matches(&self.query);
                             ui.label(medium(none_msg).size(17.0).color(t.text2));
-                            ui.label(RichText::new(pick("Esc clears the filter.", "按 Esc 清空筛选。")).color(t.muted));
+                            ui.label(RichText::new(tr::clear_with_esc()).color(t.muted));
                         });
                         return;
                     }
@@ -1392,21 +1345,13 @@ impl Panel {
                             v
                         };
                         let names = if tools.len() > 3 {
-                            if is_zh() {
-                                format!("{} 等共 {} 个工具", tools[..3].join("、"), tools.len())
-                            } else {
-                                format!("{} and {} more", tools[..3].join(", "), tools.len() - 3)
-                            }
+                            tr::and_more(&tools[..3].join(tr::list_separator()), &tools.len() - 3)
                         } else {
-                            tools.join(pick(", ", "、"))
+                            tools.join(tr::list_separator())
                         };
                         let arrow = if self.show_extra { "▾" } else { "▸" };
                         let also_label = group_display(ALSO_ACTIVE);
-                        let label = if is_zh() {
-                            format!("{arrow} {also_label}：来自 {names} 的 {} 个全局快捷键", extra.len())
-                        } else {
-                            format!("{arrow} {also_label}: {} system-wide hotkeys from {names}", extra.len())
-                        };
+                        let label = tr::other_hotkeys(&extra.len(), &arrow, &also_label, &names);
                         let b = ui.add(egui::Button::new(RichText::new(label).size(12.0).color(t.text2)).frame(false));
                         b.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, self.show_extra, also_label));
                         if b.clicked() {
@@ -1417,14 +1362,10 @@ impl Panel {
                     if hidden > 0 {
                         ui.add_space(12.0);
                         let arrow = if self.show_hidden { "▾" } else { "▸" };
-                        let label = if is_zh() {
-                            format!("{arrow} {hidden} 项已隐藏")
-                        } else {
-                            format!("{arrow} {hidden} hidden")
-                        };
+                        let label = tr::hidden_count(&arrow, &hidden);
                         let b = ui.add(egui::Button::new(RichText::new(label).size(12.0).color(t.text2)).frame(false));
-                        b.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, self.show_hidden, pick("Show hidden rows", "显示已隐藏行")));
-                        if b.on_hover_text(pick("Rows you hid with a right-click", "通过右键隐藏的行")).clicked() {
+                        b.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, self.show_hidden, tr::show_hidden_rows()));
+                        if b.on_hover_text(tr::hidden_rows_tip()).clicked() {
                             self.show_hidden = !self.show_hidden;
                         }
                     }

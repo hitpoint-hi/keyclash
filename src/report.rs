@@ -1,5 +1,6 @@
 //! Text and Markdown shortcut reports.
 
+use crate::i18n::messages as tr;
 use crate::conflicts::{self, Conflict, Kind};
 use crate::fix::{fix_for, free_keys_near, used_triggers};
 use crate::keys::trigger_text;
@@ -11,8 +12,8 @@ use std::fmt::Write;
 /// Rows shown per group before the rest is counted.
 const MAX_ROWS: usize = 12;
 
-fn inactive_note(conflict: &Conflict) -> &'static str {
-    if conflict.active_now { "" } else { " (not active now)" }
+fn inactive_note(conflict: &Conflict) -> String {
+    if conflict.active_now { String::new() } else { format!(" ({})",tr::inactive()) }
 }
 
 fn cell(s: &str) -> String {
@@ -21,11 +22,11 @@ fn cell(s: &str) -> String {
 
 fn works(s: &Shortcut) -> Cow<'static, str> {
     match (s.scope, &s.app_context) {
-        (Scope::Global, Some(AppContext::Except(bundles))) => format!("Except in {}", bundles.join(", ")).into(),
-        (Scope::App, Some(AppContext::Only(bundles))) => format!("Only in {}", bundles.join(", ")).into(),
-        (Scope::Global, _) => "System-wide".into(),
-        (Scope::App, _) => "In app".into(),
-        (Scope::Mode, _) => "In a mode".into(),
+        (Scope::Global, Some(AppContext::Except(bundles))) => tr::except_in(bundles.join(tr::list_separator())).into(),
+        (Scope::App, Some(AppContext::Only(bundles))) => tr::only_in(bundles.join(tr::list_separator())).into(),
+        (Scope::Global, _) => tr::system_wide().into(),
+        (Scope::App, _) => tr::in_app().into(),
+        (Scope::Mode, _) => tr::in_a_mode().into(),
     }
 }
 
@@ -77,15 +78,14 @@ fn markdown_with_layout(list: &[Shortcut], custom_only: bool, conflicts: &[&Conf
     let rows = || list.iter().filter(|s| !custom_only || s.is_custom());
     let apps: std::collections::HashSet<String> = rows().map(|s| s.owner()).collect();
     let mut out = String::new();
-    out.push_str("# Keyclash: keyboard shortcut clashes\n\n");
-    out.push_str(&format!("Keyboard layout: {name}"));
+    out.push_str(&format!("# {}\n\n{}", tr::report_title(), tr::report_layout(name)));
     if let Some(id) = id {
         out.push_str(&format!(" ({id})"));
     }
-    out.push_str("\n\n");
-    let scope = if custom_only { "custom " } else { "" };
-    out.push_str(&format!("{} {scope}shortcuts from {} apps and tools on this Mac.\n\n", rows().filter(|s| s.enabled).count(), apps.len()));
-    out.push_str("| Kind | Count | Meaning |\n|---|---|---|\n");
+    let count = rows().filter(|s| s.enabled).count();
+    let summary = if custom_only { tr::custom_inventory(count, apps.len()) } else { tr::inventory_summary(count, apps.len()) };
+    out.push_str(&format!("\n\n{summary}.\n\n"));
+    out.push_str(&format!("| {} | {} | {} |\n|---|---|---|\n", tr::kind(), tr::count(), tr::meaning()));
     for k in [Kind::Clash, Kind::Blocks, Kind::SameModifier, Kind::InsideApp, Kind::Shared] {
         let n = conflicts.iter().filter(|c| c.kind == k).count();
         out.push_str(&format!("| {} | {n} | {} |\n", k.title(), k.explain()));
@@ -97,29 +97,30 @@ fn markdown_with_layout(list: &[Shortcut], custom_only: bool, conflicts: &[&Conf
         }
         out.push_str(&format!("\n## {} ({})\n\n{}\n", k.title(), group.len(), k.explain()));
         for c in group {
-            out.push_str(&format!("\n### {}{}\n\n", c.label, inactive_note(c)));
-            out.push_str("| App | Action | Works | Found in | How to change |\n|---|---|---|---|---|\n");
+            let label = if k == Kind::SameModifier { tr::solo_modifier(crate::keys::mod_words(c.trigger.mods())) } else { c.label.clone() };
+            out.push_str(&format!("\n### {}{}\n\n", label, inactive_note(c)));
+            out.push_str(&format!("| {} | {} | {} | {} | {} |\n|---|---|---|---|---|\n", tr::app(), tr::action(), tr::works(), tr::found_in(), tr::how_to_change()));
             let mut members: Vec<&Shortcut> = c.members.iter().map(|&i| &list[i]).collect();
             members.sort_by_key(|s| (s.scope != Scope::Global, s.app.to_lowercase()));
             for s in members.iter().take(MAX_ROWS) {
                 let keys = if k == Kind::SameModifier { format!("{}: ", trigger_text(&s.trigger)) } else { String::new() };
-                let found = if s.estimated { format!("{} (guess)", s.source_label()) } else { s.source_label().to_string() };
+                let found = if s.estimated { format!("{} ({})", s.source_label(), tr::guess()) } else { s.source_label().to_string() };
                 out.push_str(&format!(
                     "| {} | {keys}{} | {} | {} | {} |\n",
                     cell(&s.app),
-                    cell(&s.action),
+                    cell(s.display_action()),
                     cell(&works(s)),
                     found,
                     cell(&fix_for(s).how)
                 ));
             }
             if members.len() > MAX_ROWS {
-                out.push_str(&format!("\nAnd {} more apps.\n", members.len() - MAX_ROWS));
+                out.push_str(&format!("\n{}\n",tr::more_apps(members.len() - MAX_ROWS)));
             }
             let free = free_keys_near(&c.trigger, &used, 5);
             if !free.is_empty() && matches!(k, Kind::Clash | Kind::Blocks) {
                 let keys: Vec<String> = free.iter().map(trigger_text).collect();
-                out.push_str(&format!("\nFree with the same modifier keys: {}\n", keys.join(", ")));
+                out.push_str(&format!("\n{} {}\n",tr::free_modifiers_heading(), keys.join(tr::list_separator())));
             }
         }
     }

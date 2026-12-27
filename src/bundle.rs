@@ -1,6 +1,7 @@
 //! Turn this program into a real Mac app ("Keyclash.app" in ~/Applications),
 //! so macOS can list it under Privacy & Security › Accessibility by its own name.
 
+use crate::i18n::messages as tr;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -81,7 +82,13 @@ fn info_plist() -> String {
     <key>CFBundleLocalizations</key>
     <array>
         <string>en</string>
-        <string>zh_CN</string>
+        <string>zh-Hans</string>
+        <string>zh-Hant</string>
+        <string>ja</string>
+        <string>ko</string>
+        <string>es</string>
+        <string>de</string>
+        <string>fr</string>
     </array>
     <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
 </dict>
@@ -102,7 +109,7 @@ pub fn install_and_open() -> Result<PathBuf, String> {
             let _ = std::fs::remove_dir_all(&old_app);
         }
     }
-    Command::new("/usr/bin/open").arg("-n").arg(&app).spawn().map_err(|e| format!("cannot open the app: {e}"))?;
+    Command::new("/usr/bin/open").arg("-n").arg(&app).spawn().map_err(|e| tr::open_app_failed(&e))?;
     Ok(app)
 }
 
@@ -110,7 +117,7 @@ pub fn install_and_open() -> Result<PathBuf, String> {
 /// The new bundle is built and signed beside the old one, then swapped in, so a failure leaves
 /// the old app working. This also holds when the running program is the old app's own file.
 pub fn make_bundle(app: &std::path::Path) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("cannot find this program: {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| tr::executable_missing(&e))?;
     let name = app.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| format!("{APP_NAME}.app"));
     let sibling = |tag: &str| app.with_file_name(format!(".{name}.{tag}-{}", std::process::id()));
     let (new, old) = (sibling("new"), sibling("old"));
@@ -125,7 +132,7 @@ pub fn make_bundle(app: &std::path::Path) -> Result<(), String> {
     if had_old {
         std::fs::rename(app, &old).map_err(|e| {
             let _ = std::fs::remove_dir_all(&new);
-            format!("cannot move the old app aside: {e}")
+            tr::move_old_failed(&e)
         })?;
     }
     if let Err(e) = std::fs::rename(&new, app) {
@@ -133,7 +140,7 @@ pub fn make_bundle(app: &std::path::Path) -> Result<(), String> {
             let _ = std::fs::rename(&old, app);
         }
         let _ = std::fs::remove_dir_all(&new);
-        return Err(format!("cannot put the new app in place: {e}"));
+        return Err(tr::move_new_failed(&e));
     }
     if had_old {
         let _ = std::fs::remove_dir_all(&old);
@@ -144,12 +151,12 @@ pub fn make_bundle(app: &std::path::Path) -> Result<(), String> {
 /// Write a complete, signed bundle at `app`, which must not exist yet.
 fn build_bundle(exe: &std::path::Path, app: &std::path::Path) -> Result<(), String> {
     let macos = app.join("Contents/MacOS");
-    std::fs::create_dir_all(&macos).map_err(|e| format!("cannot create {}: {e}", macos.display()))?;
-    std::fs::copy(exe, macos.join(PROGRAM)).map_err(|e| format!("cannot copy the program: {e}"))?;
-    std::fs::write(app.join("Contents/Info.plist"), info_plist()).map_err(|e| format!("cannot write Info.plist: {e}"))?;
+    std::fs::create_dir_all(&macos).map_err(|e| tr::create_failed(&macos.display(), &e))?;
+    std::fs::copy(exe, macos.join(PROGRAM)).map_err(|e| tr::copy_failed(&e))?;
+    std::fs::write(app.join("Contents/Info.plist"), info_plist()).map_err(|e| tr::plist_write_failed(&e))?;
     let resources = app.join("Contents/Resources");
-    std::fs::create_dir_all(&resources).map_err(|e| format!("cannot create {}: {e}", resources.display()))?;
-    std::fs::write(resources.join("AppIcon.icns"), APP_ICON).map_err(|e| format!("cannot write the icon: {e}"))?;
+    std::fs::create_dir_all(&resources).map_err(|e| tr::create_failed(&resources.display(), &e))?;
+    std::fs::write(resources.join("AppIcon.icns"), APP_ICON).map_err(|e| tr::icon_write_failed(&e))?;
     // Ad-hoc signature: enough for macOS to remember the permission on this Mac.
     let sign = Command::new("/usr/bin/codesign")
         .args(["--force", "--deep", "--sign", "-", "--identifier", BUNDLE_ID, "--requirements"])
@@ -157,9 +164,9 @@ fn build_bundle(exe: &std::path::Path, app: &std::path::Path) -> Result<(), Stri
         .arg(format!("=designated => identifier \"{BUNDLE_ID}\""))
         .arg(app)
         .output()
-        .map_err(|e| format!("cannot run codesign: {e}"))?;
+        .map_err(|e| tr::codesign_unavailable(&e))?;
     if !sign.status.success() {
-        return Err(format!("codesign failed: {}", String::from_utf8_lossy(&sign.stderr).trim()));
+        return Err(tr::codesign_failed(&String::from_utf8_lossy(&sign.stderr).trim()));
     }
     Ok(())
 }
@@ -177,17 +184,9 @@ pub fn repair_permission() -> String {
     crate::ax::request_trust();
     open_accessibility_settings();
     if ok {
-        crate::i18n::pick(
-            "Old permission cleared. Turn on \"Keyclash\" in the list that just opened.",
-            "已清除旧权限。请在刚打开的列表中开启“Keyclash”。",
-        )
-        .into()
+        tr::permission_reset().into()
     } else {
-        crate::i18n::pick(
-            "Could not clear the old entry. In the list, select Keyclash, press − to remove it, then press \"Ask macOS for permission\".",
-            "无法清除旧条目。请在列表中选中 Keyclash，按 − 将其移除，然后点击“向 macOS 请求权限”。",
-        )
-        .into()
+        tr::permission_reset_failed().into()
     }
 }
 

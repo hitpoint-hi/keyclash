@@ -1,5 +1,6 @@
 //! Native window placement in desktop coordinates.
 
+use crate::i18n::messages as tr;
 use eframe::egui::{self, Pos2, Rect, Vec2};
 
 #[cfg(target_os = "macos")]
@@ -113,7 +114,7 @@ pub fn parse_renderer_choice(value: &str) -> Result<RendererChoice, String> {
         "auto" => Ok(RendererChoice::Auto),
         "wgpu" | "metal" => Ok(RendererChoice::Wgpu),
         "glow" | "opengl" | "gl" => Ok(RendererChoice::Glow),
-        other => Err(format!("Unknown renderer {other:?}. Use auto, wgpu, or glow.")),
+        other => Err(tr::unknown_renderer(&format!("{other:?}"))),
     }
 }
 
@@ -121,7 +122,7 @@ pub fn renderer_choice_from_args(args: &[String], env_value: Option<&str>) -> Re
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--renderer" {
-            let value = args.get(i + 1).ok_or_else(|| "Use --renderer <auto|wgpu|glow>.".to_owned())?;
+            let value = args.get(i + 1).ok_or_else(|| tr::renderer_usage().to_owned())?;
             return parse_renderer_choice(value);
         }
         if let Some(value) = args[i].strip_prefix("--renderer=") {

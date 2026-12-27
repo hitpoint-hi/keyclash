@@ -78,7 +78,7 @@ pub struct Settings {
     pub dismissed_update: Option<String>,
     #[serde(default)]
     pub last_update_check_unix: Option<u64>,
-    /// UI language preference: follow macOS (`auto`), English (`en`), or Simplified Chinese (`zh_hans`).
+    /// UI language preference. Missing values follow macOS.
     #[serde(default)]
     pub language: crate::i18n::LanguagePref,
 }

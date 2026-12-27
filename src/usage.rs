@@ -4,6 +4,7 @@
 //! Plain typing never leaves the listener. The file holds counts only: no text, no key order.
 //! A press is matched to a shortcut when the list is shown, so old counts follow a better scan.
 
+use crate::i18n::messages as tr;
 use crate::keys::*;
 use crate::model::*;
 use serde::{Deserialize, Serialize};
@@ -111,7 +112,7 @@ pub fn standard_shortcut(t: &Trigger) -> Option<&'static str> {
     if let Trigger::Combo { mods, key } = t
         && key == "Tab" && mods & !SHIFT == CMD
     {
-        return Some("Switch app");
+        return Some(tr::switch_app());
     }
     text_editing_shortcut(t)
 }
@@ -127,16 +128,16 @@ fn text_editing_shortcut(t: &Trigger) -> Option<&'static str> {
     let no_shift = m & !SHIFT;
     let arrow = matches!(k, "Left" | "Right" | "Up" | "Down");
     if arrow && (no_shift == CMD || no_shift == OPT) {
-        return Some("Move or select in text");
+        return Some(tr::move_text());
     }
     if matches!(k, "Delete" | "Forward Delete") && (m == CMD || m == OPT || m == FN) {
-        return Some("Delete in text");
+        return Some(tr::delete_text());
     }
     if (m == CMD && matches!(k, "A" | "C" | "V" | "X" | "Z")) || (m == (CMD | SHIFT) && k == "Z") {
-        return Some("Text editing with Command");
+        return Some(tr::command_text());
     }
     if m == CTRL && matches!(k, "A" | "E" | "K" | "D" | "F" | "B" | "N" | "P" | "H" | "T" | "Y" | "O" | "W" | "U") {
-        return Some("Text keys with Control");
+        return Some(tr::control_text());
     }
     None
 }
@@ -145,7 +146,7 @@ fn option_character(t: &Trigger) -> Option<&'static str> {
     if let Trigger::Combo { mods, key } = t
         && mods & !SHIFT == OPT && key.chars().count() == 1
     {
-        return Some("Types a special character");
+        return Some(tr::special_character());
     }
     None
 }
@@ -245,10 +246,12 @@ pub fn day_words(key: &str) -> String {
     let mut p = key.split('-').filter_map(|x| x.parse::<usize>().ok());
     match (p.next(), p.next(), p.next()) {
         (Some(y), Some(m), Some(d)) if (1..=12).contains(&m) => {
-            if crate::i18n::is_zh() {
-                format!("{y}年{m}月{d}日")
-            } else {
-                format!("{d} {} {y}", MONTHS[m - 1])
+            match crate::i18n::lang() {
+                crate::i18n::Lang::En => format!("{d} {} {y}", MONTHS[m - 1]),
+                crate::i18n::Lang::ZhHans | crate::i18n::Lang::ZhHant | crate::i18n::Lang::Ja => format!("{y}年{m}月{d}日"),
+                crate::i18n::Lang::Ko => format!("{y}년 {m}월 {d}일"),
+                crate::i18n::Lang::De => format!("{d:02}.{m:02}.{y}"),
+                crate::i18n::Lang::Fr | crate::i18n::Lang::Es => format!("{d:02}/{m:02}/{y}"),
             }
         }
         _ => key.to_string(),
