@@ -59,13 +59,22 @@
   const kb = document.getElementById('kb'), list = document.getElementById('kmap-list');
   const title = document.getElementById('kmap-title'), sub = document.getElementById('kmap-sub');
   const more = document.getElementById('kmap-more'), back = document.getElementById('kmap-back');
-  const scroller = kb.parentElement;
+  const map = document.getElementById('kmap');
+  const scroller = kb?.closest('.kb-scroll');
+  const frame = scroller?.closest('.kb-frame');
+  const cue = frame?.querySelector('.kb-cue');
+  if (!map || !kb || !list || !title || !sub || !more || !back || !scroller) return;
   const summaryLimit = 8;
 
   function updateScrollCue() {
+    if (!frame || !cue) return;
     const overflow = scroller.scrollWidth - scroller.clientWidth;
-    scroller.parentElement.classList.toggle('can-swipe', overflow > 0);
-    scroller.parentElement.classList.toggle('at-end', scroller.scrollLeft >= overflow - 1);
+    const canScrollLeft = overflow > 0 && scroller.scrollLeft > 1;
+    const canScrollRight = overflow > 0 && scroller.scrollLeft < overflow - 1;
+    frame.classList.toggle('can-swipe-left', canScrollLeft);
+    frame.classList.toggle('can-swipe-right', canScrollRight);
+    const hint = canScrollLeft ? '← Swipe keyboard' : 'Swipe keyboard →';
+    if (cue.textContent !== hint) cue.textContent = hint;
   }
   scroller.addEventListener('scroll', updateScrollCue);
   new ResizeObserver(updateScrollCue).observe(scroller);
@@ -141,9 +150,9 @@
     sel = button.dataset.shortcut;
     render();
     // Pan just the keyboard. Scrolling the page would move the owners out of view.
-    const key = kb.querySelector('.is-sel').getBoundingClientRect();
-    const frame = scroller.getBoundingClientRect();
-    scroller.scrollLeft += key.left + key.width / 2 - frame.left - frame.width / 2;
+    const key = kb.querySelector('.is-sel')?.getBoundingClientRect();
+    const bounds = scroller.getBoundingClientRect();
+    if (key) scroller.scrollLeft += key.left + key.width / 2 - bounds.left - bounds.width / 2;
     back.focus({ preventScroll: true });
   });
   back.addEventListener('click', () => {
@@ -152,7 +161,7 @@
     render();
     const buttons = [...list.querySelectorAll('button')];
     const target = buttons.find(b => b.dataset.shortcut === previous) || buttons[0] || chips[0];
-    target.focus({ preventScroll: true });
+    target?.focus({ preventScroll: true });
   });
   const toggle = m => { mods.has(m) ? mods.delete(m) : mods.add(m); sel = null; render(); };
   chips.forEach(c => c.addEventListener('click', () => toggle(c.dataset.mod)));
@@ -164,7 +173,6 @@
   // physical modifier keys light up the map while held (the browser keeps ⌘ for itself on some keys)
   const KM = { Control: 'ctrl', Alt: 'opt', Shift: 'shift', Meta: 'cmd' };
   let held = null;
-  const map = document.getElementById('kmap');
   const onScreen = () => { const r = map.getBoundingClientRect(); return r.top < innerHeight && r.bottom > 0; };
   addEventListener('keydown', e => {
     const m = KM[e.key]; if (!m || !onScreen() || e.target.closest('.kmap__side, input, textarea')) return;
