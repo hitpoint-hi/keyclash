@@ -20,14 +20,8 @@
   }
 }
 .guide-page .mast {
-  justify-content: space-between;
-  gap: 12px 24px;
   border-color: var(--guide-line);
-}
-.guide-page .mast nav {
-  margin-left: auto;
-  display: flex;
-  gap: 22px;
+  background: var(--guide-background);
 }
 .guide-page .mast a:hover,
 .guide-page footer a:hover,
@@ -148,14 +142,14 @@
   border-bottom: 1px solid var(--guide-line);
   vertical-align: top;
 }
-.guide-cards {
+.guide .guide-cards {
   list-style: none;
   margin: 1.5rem 0 0;
   padding: 0;
   display: grid;
   gap: 14px;
 }
-.guide-card {
+.guide .guide-card {
   margin: 0;
 }
 .guide-card a {
