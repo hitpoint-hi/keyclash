@@ -24,9 +24,13 @@
   background: var(--guide-background);
 }
 .guide-page .mast a:hover,
+.guide-page .mast nav a[aria-current="page"],
 .guide-page footer a:hover,
 .guide-page main a:not(.button) {
   color: var(--guide-link);
+}
+.guide-page .mast nav a[aria-current="page"] {
+  text-decoration: underline 2px;
 }
 .guide-page .skip {
   color: var(--ink);

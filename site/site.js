@@ -5,7 +5,7 @@
     const checkHash = () => {
       if (location.hash === '#keyboard-layouts') showAnswer();
     };
-    document.querySelector('a[href="#keyboard-layouts"]').addEventListener('click', showAnswer);
+    document.querySelector('a[href="#keyboard-layouts"]')?.addEventListener('click', showAnswer);
     window.addEventListener('hashchange', checkHash);
     checkHash();
   }

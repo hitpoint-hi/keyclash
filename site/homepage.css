@@ -412,16 +412,18 @@ button {
 .kb-cue {
   display: none;
 }
-.can-swipe .kb-cue {
+.can-swipe-right .kb-cue,
+.can-swipe-left .kb-cue {
   display: block;
   margin-top: 8px;
   text-align: right;
   font: 12px/1.5 var(--mono);
 }
-.can-swipe.at-end .kb-cue {
-  visibility: hidden;
+.can-swipe-left .kb-cue {
+  text-align: left;
 }
-.can-swipe:not(.at-end)::after {
+.can-swipe-left::before,
+.can-swipe-right::after {
   content: "";
   position: absolute;
   inset: 0 0 26px auto;
@@ -429,9 +431,13 @@ button {
   background: linear-gradient(to right, transparent, var(--night-raised));
   pointer-events: none;
 }
+.can-swipe-left::before {
+  inset-inline: 0 auto;
+  transform: scaleX(-1);
+}
 .kb-scroll {
   overflow-x: auto;
-  scroll-padding-right: 42px;
+  scroll-padding-inline: 42px;
   padding: 3px;
   scrollbar-color: #8e95a3 #262b38;
 }
@@ -644,8 +650,8 @@ video + details {
 }
 .command-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
   gap: 10px 14px;
   margin-block: 8px 10px;
   padding: 10px 12px 10px 14px;
@@ -655,11 +661,12 @@ video + details {
 }
 .command-row code {
   margin: 0;
-  min-width: 0;
-  white-space: nowrap;
-  overflow-x: auto;
+  flex: 1 1 min-content;
   color: var(--ink);
   font: 13px/1.55 var(--mono);
+}
+.command-row code span {
+  white-space: nowrap;
 }
 .copy-btn {
   flex: 0 0 auto;
