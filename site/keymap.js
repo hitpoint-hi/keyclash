@@ -54,9 +54,22 @@
     'opt+shift+cmd': { V: ['shared', A('Most apps','Paste and Match Style')], esc: ['blocks', A('macOS','Force quit front app', SW)] },
   };
   const LABEL = { free: 'free', app: 'used inside one app', shared: 'used by several apps', blocks: 'a system-wide tool takes it', clash: 'clash' };
+  const summaryStatus = { app: 'One app', shared: 'Shared', blocks: 'System-wide', clash: 'Clash' };
   const mods = new Set(['ctrl']); let sel = 'Space';
   const kb = document.getElementById('kb'), list = document.getElementById('kmap-list');
   const title = document.getElementById('kmap-title'), sub = document.getElementById('kmap-sub');
+  const more = document.getElementById('kmap-more'), back = document.getElementById('kmap-back');
+  const scroller = kb.parentElement;
+  const summaryLimit = 8;
+
+  function updateScrollCue() {
+    const overflow = scroller.scrollWidth - scroller.clientWidth;
+    scroller.parentElement.classList.toggle('can-swipe', overflow > 0);
+    scroller.parentElement.classList.toggle('at-end', scroller.scrollLeft >= overflow - 1);
+  }
+  scroller.addEventListener('scroll', updateScrollCue);
+  new ResizeObserver(updateScrollCue).observe(scroller);
+
   const chips = [...document.querySelectorAll('.kmap__mods button')];
   const keyOf = () => ORDER.filter(m => mods.has(m)).join('+');
   const symOf = () => ORDER.filter(m => mods.has(m)).map(m => SYM[m]).join('');
@@ -85,12 +98,15 @@
       const k = b.dataset.key, e = mods.size ? entry(k) : null, s = e ? e[0] : 'free';
       if (e) used++;
       b.dataset.s = s; b.classList.toggle('is-sel', sel === k);
+      b.setAttribute('aria-pressed', sel === k);
       b.setAttribute('aria-label', `${sym}${k}: ${LABEL[s]}`);
     });
+    list.replaceChildren();
+    more.hidden = true;
+    back.hidden = !sel || !mods.size;
     if (sel && mods.size) {
       const e = entry(sel); title.textContent = `${sym} ${sel}`;
       sub.textContent = e ? LABEL[e[0]][0].toUpperCase() + LABEL[e[0]].slice(1) : 'Free with these modifier keys';
-      list.innerHTML = '';
       for (const [app, act, w] of (e ? e.slice(1) : [])) {
         const li = document.createElement('li');
         li.innerHTML = `<b></b><span></span>`; li.querySelector('b').textContent = act; li.querySelector('span').textContent = `${app} · ${w}`;
@@ -98,17 +114,46 @@
       }
     } else {
       title.textContent = mods.size ? `${sym} + key: ${used} keys in use` : 'Pick a modifier key';
-      sub.textContent = mods.size ? 'Click a key to see its apps' : 'Hold or click ⌃ ⌥ ⇧ ⌘';
-      list.innerHTML = '';
+      sub.textContent = mods.size ? 'Select a key to see its apps' : 'Hold or click ⌃ ⌥ ⇧ ⌘';
       const t = mods.size ? D[keyOf()] || {} : {};
       const rank = { clash: 0, blocks: 1, shared: 2, app: 3 };
-      Object.entries(t).sort((a, b) => rank[a[1][0]] - rank[b[1][0]]).slice(0, 8).forEach(([k, e]) => {
+      Object.entries(t).sort((a, b) => rank[a[1][0]] - rank[b[1][0]]).slice(0, summaryLimit).forEach(([k, e]) => {
         const li = document.createElement('li');
-        li.innerHTML = `<b></b><span></span>`; li.querySelector('b').textContent = `${sym}${k}  ${e[1][1]}`; li.querySelector('span').textContent = `${e[1][0]}${e.length > 2 ? ` and ${e.length - 2} more` : ''} · ${LABEL[e[0]]}`;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.dataset.shortcut = k;
+        const action = document.createElement('b'), owner = document.createElement('span');
+        action.textContent = `${sym}${k}  ${e[1][1]}`;
+        owner.textContent = `${e[1][0]}${e.length > 2 ? ` and ${e.length - 2} more` : ''} · ${summaryStatus[e[0]]}`;
+        button.append(action, owner);
+        li.append(button);
         list.append(li);
       });
+      if (used > summaryLimit) {
+        more.textContent = `+${used - summaryLimit} more · Select any key`;
+        more.hidden = false;
+      }
     }
   }
+  list.addEventListener('click', event => {
+    const button = event.target.closest('button[data-shortcut]');
+    if (!button) return;
+    sel = button.dataset.shortcut;
+    render();
+    // Pan just the keyboard. Scrolling the page would move the owners out of view.
+    const key = kb.querySelector('.is-sel').getBoundingClientRect();
+    const frame = scroller.getBoundingClientRect();
+    scroller.scrollLeft += key.left + key.width / 2 - frame.left - frame.width / 2;
+    back.focus({ preventScroll: true });
+  });
+  back.addEventListener('click', () => {
+    const previous = sel;
+    sel = null;
+    render();
+    const buttons = [...list.querySelectorAll('button')];
+    const target = buttons.find(b => b.dataset.shortcut === previous) || buttons[0] || chips[0];
+    target.focus({ preventScroll: true });
+  });
   const toggle = m => { mods.has(m) ? mods.delete(m) : mods.add(m); sel = null; render(); };
   chips.forEach(c => c.addEventListener('click', () => toggle(c.dataset.mod)));
   kb.addEventListener('click', e => {
@@ -122,7 +167,7 @@
   const map = document.getElementById('kmap');
   const onScreen = () => { const r = map.getBoundingClientRect(); return r.top < innerHeight && r.bottom > 0; };
   addEventListener('keydown', e => {
-    const m = KM[e.key]; if (!m || !onScreen() || e.target.closest('input, textarea')) return;
+    const m = KM[e.key]; if (!m || !onScreen() || e.target.closest('.kmap__side, input, textarea')) return;
     if (!held) { held = new Set(mods); mods.clear(); }
     mods.add(m); sel = null; render();
   });

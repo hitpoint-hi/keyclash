@@ -13,6 +13,8 @@
 /* Palette from the app icon (assets/make_icon.swift): blue and red halves of the key, yellow light in the crack.
    The navy is from the tile of the earlier icon. */
 :root {
+  --wrap-width: min(1280px, 89%);
+  --mast-height: 81px;
   --paper: #f4f6fa;
   --ink: #151821;
   --secondary: #4b5263;
@@ -52,7 +54,7 @@ body {
   outline-offset: 4px;
 }
 .wrap {
-  width: min(1280px, 89%);
+  width: var(--wrap-width);
   margin-inline: auto;
 }
 a {
@@ -100,8 +102,10 @@ h3 {
 p {
   color: var(--secondary);
 }
-section[id] {
-  scroll-margin-top: 24px;
+main[id],
+main [id],
+main :focus-visible {
+  scroll-margin-top: var(--mast-height);
 }
 .skip {
   position: absolute;
@@ -115,11 +119,18 @@ section[id] {
   top: 4px;
 }
 .mast {
-  min-height: 81px;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  width: 100%;
+  padding-inline: calc((100% - var(--wrap-width)) / 2);
+  min-height: var(--mast-height);
+  background: var(--paper);
+  white-space: nowrap;
   border-bottom: 1px solid var(--rule);
   display: flex;
   align-items: center;
-  gap: 42px;
+  gap: clamp(20px, 3vw, 42px);
 }
 .brand {
   display: inline-flex;
@@ -134,7 +145,12 @@ section[id] {
 .mast nav {
   margin-left: auto;
   display: flex;
-  gap: 30px;
+  gap: clamp(16px, 2vw, 30px);
+}
+.mast nav a {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
 }
 .mast nav a,
 footer > a:not(.brand) {
@@ -163,6 +179,9 @@ footer a:hover,
   align-items: center;
   gap: 4.4%;
   padding-block: clamp(38px, 4.6vw, 70px);
+}
+.pitch {
+  min-width: 0;
 }
 .pitch > p:not(.release) {
   max-width: 38ch;
@@ -195,7 +214,25 @@ footer a:hover,
 .button:hover {
   background: var(--blue-deep);
 }
-.actions svg {
+.map-link {
+  color: var(--blue-deep);
+  font-size: 15px;
+  font-weight: 600;
+}
+.pitch .command-row {
+  margin-top: 18px;
+}
+.install-links {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  font-size: 14px;
+}
+.install-links .launch-link {
+  font-size: inherit;
+}
+.pitch svg {
   width: 19px;
   height: 19px;
   fill: none;
@@ -261,7 +298,6 @@ figcaption {
   display: flex;
   flex-wrap: wrap;
   gap: 14px 24px;
-  justify-content: space-between;
   align-items: baseline;
   border-top: 1px solid var(--rule);
   padding-block: 23px;
@@ -293,6 +329,9 @@ figcaption {
 #guides {
   padding-bottom: 0;
 }
+#guides .aside {
+  margin-top: 18px;
+}
 .map-section {
   color: var(--night-text);
   background: var(--night);
@@ -316,7 +355,7 @@ figcaption {
 }
 .kmap {
   display: grid;
-  grid-template-columns: minmax(0, 2.65fr) minmax(200px, 1fr);
+  grid-template-columns: minmax(0, 1.6fr) minmax(340px, 1fr);
   background: var(--night-raised);
   border: 1px solid var(--night-line);
   border-radius: 12px;
@@ -367,8 +406,32 @@ button {
   border: 1px solid var(--key-line);
   border-radius: 2px;
 }
+.kb-frame {
+  position: relative;
+}
+.kb-cue {
+  display: none;
+}
+.can-swipe .kb-cue {
+  display: block;
+  margin-top: 8px;
+  text-align: right;
+  font: 12px/1.5 var(--mono);
+}
+.can-swipe.at-end .kb-cue {
+  visibility: hidden;
+}
+.can-swipe:not(.at-end)::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 26px auto;
+  width: 42px;
+  background: linear-gradient(to right, transparent, var(--night-raised));
+  pointer-events: none;
+}
 .kb-scroll {
   overflow-x: auto;
+  scroll-padding-right: 42px;
   padding: 3px;
   scrollbar-color: #8e95a3 #262b38;
 }
@@ -427,7 +490,7 @@ button {
   background: #4f1a24;
   border-color: #f0444f;
 }
-.kb [aria-pressed="true"] {
+.kb [data-mod-key][aria-pressed="true"] {
   background: var(--spark);
   color: #1d1606;
 }
@@ -453,6 +516,9 @@ button {
   filter: brightness(1.3);
 }
 .kmap__side {
+  min-width: 0;
+  /* Reserve room for the eight shortcut buttons when showing one key. */
+  min-height: 31rem;
   border-left: 1px solid var(--night-line);
   padding: 22px;
 }
@@ -474,10 +540,57 @@ button {
   list-style: none;
   padding: 0;
   margin: 14px 0 0;
+  line-height: 1.35;
+}
+.kmap__list:has(button) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 16px;
 }
 .kmap__list li {
-  padding: 8px 0;
   border-top: 1px solid var(--night-line);
+}
+.kmap__list li:has(> b),
+.kmap__list button {
+  padding: 8px 0;
+}
+.kmap__list button,
+#kmap-back {
+  color: inherit;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  font: inherit;
+}
+.kmap__list button {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.kmap__list button:hover,
+.kmap__list button:focus-visible {
+  background: var(--night-line);
+}
+.kmap__list button:focus-visible {
+  outline-offset: -3px;
+}
+.kmap__list button b,
+#kmap-back {
+  color: var(--spark);
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+#kmap-back {
+  align-self: flex-start;
+  padding: 8px 0;
+  min-height: 44px;
+  font-size: 14px;
+}
+#kmap-more {
+  margin-top: 12px;
+  font-size: 13px;
 }
 .kmap__list b,
 .kmap__list span {
@@ -529,16 +642,8 @@ video + details {
   margin-bottom: 14px;
   padding-left: 0.3em;
 }
-.install-command {
-  display: block;
-  margin-block: 6px;
-  color: var(--ink);
-  font: 13px/1.6 var(--mono);
-  overflow-wrap: anywhere;
-}
 .command-row {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px 14px;
@@ -548,13 +653,13 @@ video + details {
   border-radius: 7px;
   background: #eaedf3;
 }
-.command-row .install-command,
 .command-row code {
   margin: 0;
-  flex: 1 1 220px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow-x: auto;
   color: var(--ink);
   font: 13px/1.55 var(--mono);
-  overflow-wrap: anywhere;
 }
 .copy-btn {
   flex: 0 0 auto;
@@ -690,6 +795,20 @@ p.aside {
 .privacy .split > div > p:first-child {
   margin-top: 0;
 }
+.privacy h3 {
+  margin-top: 24px;
+  font-size: 20px;
+}
+.privacy ul {
+  margin-block: 10px 0;
+  padding-left: 1.2em;
+  color: var(--secondary);
+  font-size: 15px;
+  max-width: 50ch;
+}
+.privacy li + li {
+  margin-top: 8px;
+}
 .privacy code {
   display: inline-block;
   font: 13px/1.6 var(--mono);
@@ -738,8 +857,8 @@ footer .brand {
   font-size: 21px;
 }
 @media (max-width: 1000px) {
-  .wrap {
-    width: 91%;
+  :root {
+    --wrap-width: 91%;
   }
   .hero {
     gap: 3%;
@@ -761,15 +880,25 @@ footer .brand {
   }
 }
 @media (max-width: 720px) {
+  :root {
+    --mast-height: 97px;
+  }
   .mast {
-    min-height: 63px;
-    gap: 14px;
+    display: grid;
+    grid-template-columns: 1fr auto;
+    grid-template-rows: 52px 44px;
+    gap: 0;
   }
   .mast nav {
-    gap: 16px;
+    grid-area: 2 / 1 / 3 / -1;
+    margin: 0;
+    gap: 8px;
+    justify-content: space-between;
   }
-  .mast nav a[href="#privacy"] {
-    display: none;
+  .mast nav a {
+    min-width: 44px;
+    justify-content: center;
+    font-size: clamp(13px, 3.6vw, 14px);
   }
   .brand {
     font-size: 22px;
@@ -781,6 +910,7 @@ footer .brand {
   }
   .repo-link {
     padding: 5px 9px;
+    min-height: 44px;
     gap: 3px;
   }
   .hero {
@@ -798,7 +928,6 @@ footer .brand {
     aspect-ratio: 4 / 3;
   }
   .sources {
-    justify-content: start;
     gap: 7px 17px;
     padding-block: 16px;
   }
@@ -826,6 +955,7 @@ footer .brand {
     gap: 5px;
   }
   .kmap__mods button {
+    min-height: 44px;
     padding: 8px;
   }
   .peek-window {
@@ -836,8 +966,18 @@ footer .brand {
   }
 }
 @media (max-width: 400px) {
-  .mast nav a[href="#setup"] {
-    display: none;
+  .map-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    font-size: 13px;
+  }
+  .command-row {
+    padding: 6px 8px;
+    gap: 8px;
+  }
+  .copy-btn {
+    min-height: 44px;
   }
   .actions {
     gap: 12px;
@@ -850,6 +990,19 @@ footer .brand {
   }
   figcaption {
     font-size: 9px;
+  }
+}
+@media (max-width: 389px), (min-width: 1001px) and (max-width: 1160px) {
+  .kmap__side {
+    min-height: 35rem;
+  }
+}
+@media (max-width: 340px) {
+  .kmap__side {
+    min-height: 39rem;
+  }
+  #guides h2 {
+    font-size: 40px;
   }
 }
 @media (prefers-reduced-motion: reduce) {

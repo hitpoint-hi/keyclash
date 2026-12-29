@@ -24,7 +24,7 @@
     <link rel="icon" href="logo-192.png" type="image/png" />
     <link rel="apple-touch-icon" href="icon-512.png" />
     <meta name="theme-color" content="#f4f6fa" />
-    <link rel="stylesheet" href="homepage.css?v=0.1.8" />
+    <link rel="stylesheet" href="homepage.css?v=ux1" />
     <link rel="preload" href="fonts/schibsted-grotesk.woff2" as="font" type="font/woff2" crossorigin />
     <script defer src="/u/script.js?v=1" data-host-url="/u" data-website-id="75675da5-19d4-4112-b9b1-626fb2ae05ee" data-domains="keyclash.app" data-exclude-search="true" data-exclude-hash="true" data-performance="true"></script>
     <script type="application/ld+json">
@@ -125,6 +125,14 @@
               },
               {
                 "@type": "Question",
+                "name": "Does Keyclash work with Colemak, Dvorak, or non-QWERTY layouts?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Yes. Keyclash reads the active keyboard layout from macOS and rescans when the input source ID changes. Menu shortcuts follow the character. For example, Command-F follows the key that types F. Hotkeys stored as key codes stay on the same physical key. Keyclash translates those positions into characters on your layout before checking for conflicts. Two apps can share a menu shortcut, but a system-wide hotkey can block it in both. The Mac app updates the key labels, but the keyboard drawing keeps its US ANSI shape. It uses US labels when macOS provides no layout data. The demo on this page always shows US QWERTY."
+                }
+              },
+              {
+                "@type": "Question",
                 "name": "Why does Keyclash ask for Accessibility and Full Disk Access?",
                 "acceptedAnswer": {
                   "@type": "Answer",
@@ -188,7 +196,22 @@
               ><svg aria-hidden="true" viewBox="0 0 24 24">
                 <path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4" /></svg
               >Download for Mac</a
-            ><a class="launch-link" href="#launch"
+            >
+            <a class="map-link" href="#map">Try interactive keymap ↓</a>
+          </div>
+          <div class="command-row">
+            <code class="install-command">brew install --cask hitpoint-hi/tap/keyclash</code>
+            <button
+              type="button"
+              class="copy-btn"
+              data-copy-text="brew install --cask hitpoint-hi/tap/keyclash"
+              data-umami-event="copy-brew"
+              aria-label="Copy Homebrew install command"
+            >Copy</button>
+          </div>
+          <div class="install-links">
+            <span>or <a href="https://github.com/hitpoint-hi/keyclash/releases/latest/download/Keyclash.zip" data-umami-event="download-zip">direct universal ZIP</a></span>
+            <a class="launch-link" href="#launch"
               ><svg aria-hidden="true" viewBox="0 0 24 24">
                 <circle cx="12" cy="12" r="9" />
                 <path d="m10 8 6 4-6 4z" /></svg
@@ -294,8 +317,11 @@
                 <li><i style="background: #4a3112; border-color: #ff9a2e"></i>System-wide</li>
                 <li><i style="background: #4f1a24; border-color: #f0444f"></i>Clash</li>
               </ul>
-              <div class="kb-scroll" role="region" aria-label="Scrollable example keyboard" tabindex="0">
-                <div class="kb" id="kb"></div>
+              <div class="kb-frame">
+                <div class="kb-scroll" role="region" aria-label="Scrollable example keyboard" tabindex="0">
+                  <div class="kb" id="kb"></div>
+                </div>
+                <p class="kb-cue" aria-hidden="true">Swipe keyboard →</p>
               </div>
             </div>
             <div class="kmap__side" aria-live="polite" aria-atomic="true">
@@ -305,6 +331,8 @@
                 <p id="kmap-sub">Click a key to see its apps</p>
               </div>
               <ul class="kmap__list" id="kmap-list"></ul>
+              <p id="kmap-more" hidden></p>
+              <button type="button" id="kmap-back" hidden>Back to shortcuts</button>
             </div>
           </div>
 
@@ -317,7 +345,7 @@
       </section>
       <section class="setup wrap section" id="setup" aria-labelledby="setup-h">
         <div class="section-intro">
-          <h2 id="setup-h">Your first shortcut.</h2>
+          <h2 id="setup-h">Install & first scan.</h2>
         </div>
         <ol>
           <li>
@@ -387,6 +415,7 @@
           <dd>
             Use Custom only or <code>--custom-only</code> to see user bindings.
             Reports include the active keyboard layout and its input source ID when available.
+            <a href="#keyboard-layouts">How does Keyclash handle non-QWERTY layouts?</a>
           </dd>
           <dt>Update in place</dt>
           <dd>
@@ -412,6 +441,11 @@
               Use counting starts off. When enabled, it records combinations with a modifier, the app, and the
               day. Your typed text stays out of the log.
             </p>
+            <h3>Permissions</h3>
+            <ul>
+              <li><strong>Accessibility</strong> is optional. It lets Keyclash read live menus and run shortcuts with Peek. File scans work without it.</li>
+              <li><strong>Full Disk Access</strong> is optional. Some sandboxed apps require it to read their settings.</li>
+            </ul>
             <p class="aside">Update checks read keyclash.app/version.json. You can turn off automatic checks in Settings.</p>
             <p class="aside">This website uses cookieless, self-hosted analytics to count page views and download clicks, with no cookies or third-party trackers.</p>
             <p class="aside">If you connect an external agent, its client receives the tool results.</p>
@@ -438,6 +472,11 @@
           <details>
             <summary>How is Keyclash different from other Mac shortcut tools?</summary>
             <p>Keyclash scans shortcuts across apps and settings, shows free keys on a keyboard map, and opens a searchable list for the current app when you press Command twice. See the <a href="/guides/shortcutdetective-alternative/" data-umami-event="guide-click">comparison with other shortcut tools</a>.</p>
+          </details>
+          <details id="keyboard-layouts">
+            <summary>Does Keyclash work with Colemak, Dvorak, or non-QWERTY layouts?</summary>
+            <p>Yes. Keyclash reads the active keyboard layout from macOS and rescans when the input source ID changes. Menu shortcuts follow the character. For example, Command-F follows the key that types F. Hotkeys stored as key codes stay on the same physical key. Keyclash translates those positions into characters on your layout before checking for conflicts. Two apps can share a menu shortcut, but a system-wide hotkey can block it in both.</p>
+            <p>The Mac app updates the key labels, but the keyboard drawing keeps its US ANSI shape. It uses US labels when macOS provides no layout data. The demo on this page always shows US QWERTY.</p>
           </details>
           <details>
             <summary>Why does Keyclash ask for Accessibility and Full Disk Access?</summary>
@@ -475,10 +514,10 @@ cargo run</code></pre>
       ><a href="/guides/" data-umami-event="guide-click">Troubleshooting guides</a
       ><a href="#privacy">Privacy</a
       ><a href="https://github.com/hitpoint-hi/keyclash/issues" data-umami-event="github-click">Report an issue ↗</a
-      ><a href="https://github.com/hitpoint-hi/keyclash/blob/main/LICENSE">MIT license</a
+      ><a href="https://github.com/hitpoint-hi/keyclash/blob/main/LICENSE">MIT license ↗</a
       ><a href="#top">Back to top ↑</a>
     </footer>
-    <script src="keymap.js?v=23e870e" defer></script>
-    <script src="site.js?v=0.1.8" defer></script>
+    <script src="keymap.js?v=ux1" defer></script>
+    <script src="site.js?v=ux1" defer></script>
   </body>
 </html>

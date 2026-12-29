@@ -1,4 +1,15 @@
 (() => {
+  const layoutAnswer = document.getElementById('keyboard-layouts');
+  if (layoutAnswer) {
+    const showAnswer = () => { layoutAnswer.open = true; };
+    const checkHash = () => {
+      if (location.hash === '#keyboard-layouts') showAnswer();
+    };
+    document.querySelector('a[href="#keyboard-layouts"]').addEventListener('click', showAnswer);
+    window.addEventListener('hashchange', checkHash);
+    checkHash();
+  }
+
   function fallbackCopy(text) {
     const area = document.createElement('textarea');
     area.value = text;
