@@ -90,32 +90,16 @@ pub enum ImportError {
 
 impl ImportError {
     pub fn message(&self) -> &'static str {
-        let zh = crate::i18n::is_zh();
+        use crate::i18n::messages as tr;
         match self {
-            ImportError::FileNotFound => {
-                if zh { "找不到所选的 .rayconfig 文件。" } else { "The selected .rayconfig file was not found." }
-            }
-            ImportError::FileTooLarge => {
-                if zh { "所选 .rayconfig 文件过大，无法导入。" } else { "The selected .rayconfig file is too large to import." }
-            }
-            ImportError::ReadFailed => {
-                if zh { "无法读取所选文件。" } else { "Could not read the selected file." }
-            }
-            ImportError::PasswordRequired => {
-                if zh { "此 .rayconfig 文件已加密，请输入你在 Raycast 中设置的导出密码。" } else { "This .rayconfig file is encrypted. Enter the export password you set in Raycast." }
-            }
-            ImportError::WrongPassword => {
-                if zh { "导出密码不正确，或文件已损坏。" } else { "Incorrect export password, or the file is damaged." }
-            }
-            ImportError::UnsupportedFormat => {
-                if zh { "该文件不是受支持的 Raycast .rayconfig 导出文件。" } else { "This file is not a supported Raycast .rayconfig export." }
-            }
-            ImportError::CorruptFile => {
-                if zh { "该 .rayconfig 文件已损坏或不完整。" } else { "This .rayconfig file is damaged or incomplete." }
-            }
-            ImportError::SaveFailed => {
-                if zh { "无法保存提取后的快捷键。" } else { "Could not save the extracted shortcuts." }
-            }
+            Self::FileNotFound => tr::raycast_not_found(),
+            Self::FileTooLarge => tr::raycast_too_large(),
+            Self::ReadFailed => tr::raycast_read_failed(),
+            Self::PasswordRequired => tr::raycast_password_required(),
+            Self::WrongPassword => tr::raycast_wrong_password(),
+            Self::UnsupportedFormat => tr::raycast_unsupported(),
+            Self::CorruptFile => tr::raycast_corrupt(),
+            Self::SaveFailed => tr::raycast_save_failed(),
         }
     }
 }

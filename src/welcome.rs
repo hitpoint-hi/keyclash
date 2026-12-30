@@ -216,14 +216,37 @@ fn update_settings(ui: &mut egui::Ui, s: &settings::Settings, updates: &Checker)
 
 const RAYCAST_PASSWORD_ID: &str = "raycast_export_password";
 
+// Keep the result, not a string in the language selected when the import finished.
+enum ImportStatus {
+    Imported { count: usize, skipped: usize },
+    Failed(ImportError),
+    Stopped,
+    Cleared,
+    ClearFailed,
+}
+
+impl ImportStatus {
+    fn message(&self) -> (bool, String) {
+        match self {
+            Self::Imported { count, skipped: 0 } => (true, tr::raycast_imported(count)),
+            Self::Imported { count, skipped } => (true, tr::raycast_skipped(count, skipped)),
+            Self::Failed(err) => (false, err.message().into()),
+            Self::Stopped => (false, tr::raycast_stopped().into()),
+            Self::Cleared => (true, tr::raycast_cleared().into()),
+            Self::ClearFailed => (false, tr::raycast_clear_failed().into()),
+        }
+    }
+}
+
 /// Ephemeral UI state for importing a user-exported Raycast `.rayconfig` file in Settings.
 /// The password lives strictly in memory and is zeroized—along with egui's TextEdit undo history—
 /// on submit and whenever Settings closes.
 #[derive(Default)]
 pub struct RaycastImportUi {
-    pub path: String,
-    pub password: String,
-    pub status: Option<(bool, String)>,
+    path: String,
+    password: String,
+    pub scroll_to_import: bool,
+    status: Option<ImportStatus>,
     cached_snapshot: Option<Option<RaycastSnapshot>>,
     pending: Option<mpsc::Receiver<Result<RaycastSnapshot, ImportError>>>,
 }
@@ -264,37 +287,20 @@ impl RaycastImportUi {
                 let count = snap.shortcuts.len();
                 let skipped = snap.skipped_multi_step;
                 self.cached_snapshot = Some(Some(snap));
-                let msg = if is_zh() {
-                    if skipped > 0 {
-                        format!("已导入 {count} 个 Raycast 快捷键（已跳过 {skipped} 个多步快捷键）。")
-                    } else {
-                        format!("已导入 {count} 个 Raycast 快捷键。")
-                    }
-                } else if skipped > 0 {
-                    format!(
-                        "Imported {count} Raycast shortcut{} ({skipped} multi-step skipped).",
-                        if count == 1 { "" } else { "s" },
-                    )
-                } else {
-                    format!("Imported {count} Raycast shortcut{}.", if count == 1 { "" } else { "s" })
-                };
-                self.status = Some((true, msg));
+                self.status = Some(ImportStatus::Imported { count, skipped });
                 ctx.request_repaint();
                 true
             }
             Ok(Err(err)) => {
                 self.pending = None;
-                self.status = Some((false, err.message().to_string()));
+                self.status = Some(ImportStatus::Failed(err));
                 ctx.request_repaint();
                 false
             }
             Err(mpsc::TryRecvError::Empty) => false,
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.pending = None;
-                self.status = Some((
-                    false,
-                    pick("Import stopped unexpectedly.", "导入意外中断。").into(),
-                ));
+                self.status = Some(ImportStatus::Stopped);
                 false
             }
         }
@@ -332,60 +338,31 @@ impl Drop for RaycastImportUi {
 fn raycast_import_card(ui: &mut egui::Ui, state: &mut RaycastImportUi, data_dir: &std::path::Path) -> Change {
     let t = th();
     let mut change = Change::Nothing;
-    card().show(ui, |ui| {
+    let card = card().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(semi(pick("Raycast", "Raycast")).size(15.0).color(t.text));
-        ui.label(
-            RichText::new(pick(
-                "Raycast encrypts command and extension hotkeys on disk. To include them, run Export Settings & Data in Raycast, then import the .rayconfig file here. Your password is used once in memory and never saved; only shortcut bindings and command names are kept.",
-                "Raycast 在磁盘上加密保存命令与扩展快捷键。如需将其纳入扫描，请在 Raycast 中运行 Export Settings & Data，然后在此导入 .rayconfig 文件。密码仅在内存中一次性使用且绝不保存，本地仅保留快捷键绑定与命令名称。",
-            ))
-            .size(13.0)
-            .color(t.text2),
-        );
+        ui.label(semi("Raycast").size(15.0).color(t.text));
+        ui.label(RichText::new(tr::raycast_help()).size(13.0).color(t.text2));
 
-        let snap_ref = state
-            .cached_snapshot
-            .get_or_insert_with(|| raycast_import::load_snapshot(data_dir))
-            .clone();
-        if let Some(snap) = snap_ref {
+        let snapshot = state.cached_snapshot.get_or_insert_with(|| raycast_import::load_snapshot(data_dir));
+        if let Some(snap) = snapshot {
+            let count = snap.shortcuts.len();
+            let summary = match snap.export_date() {
+                Some(date) => tr::raycast_active_dated(count, date),
+                None => tr::raycast_active(count),
+            };
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                let count = snap.shortcuts.len();
-                let summary = if is_zh() {
-                    match snap.export_date() {
-                        Some(date) => format!("当前已导入 {count} 个 Raycast 快捷键（导出日期 {date}）。"),
-                        None => format!("当前已导入 {count} 个 Raycast 快捷键。"),
-                    }
-                } else {
-                    match snap.export_date() {
-                        Some(date) => format!(
-                            "Using {count} imported Raycast shortcut{} (export from {date}).",
-                            if count == 1 { "" } else { "s" }
-                        ),
-                        None => format!(
-                            "Using {count} imported Raycast shortcut{}.",
-                            if count == 1 { "" } else { "s" }
-                        ),
-                    }
-                };
                 ui.label(RichText::new(summary).size(12.5).color(t.muted));
                 if ui
-                    .add_enabled(!state.is_busy(), egui::Button::new(pick("Clear imported shortcuts", "清除已导入的快捷键")).small())
+                    .add_enabled(!state.is_busy(), egui::Button::new(tr::raycast_clear()).small())
                     .clicked()
                 {
                     if raycast_import::clear_snapshot(data_dir).is_ok() {
                         state.cached_snapshot = Some(None);
-                        state.status = Some((
-                            true,
-                            pick("Cleared imported Raycast shortcuts.", "已清除导入的 Raycast 快捷键。").into(),
-                        ));
+                        state.status = Some(ImportStatus::Cleared);
                         change = Change::ScanAgain;
                     } else {
-                        state.status = Some((
-                            false,
-                            pick("Could not clear imported Raycast shortcuts.", "无法清除已导入的 Raycast 快捷键。").into(),
-                        ));
+                        state.status = Some(ImportStatus::ClearFailed);
                     }
                 }
             });
@@ -393,9 +370,11 @@ fn raycast_import_card(ui: &mut egui::Ui, state: &mut RaycastImportUi, data_dir:
 
         ui.add_space(6.0);
         let path_resp = ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!state.is_busy(), egui::Button::new(pick("Choose .rayconfig…", "选择 .rayconfig…")))
-                .clicked()
+            let choose = ui.add_enabled(!state.is_busy(), egui::Button::new(tr::raycast_choose()));
+            if choose.gained_focus() {
+                state.scroll_to_import = true;
+            }
+            if choose.clicked()
                 && let Some(chosen) = crate::window::pick_rayconfig_file()
             {
                 state.path = chosen.display().to_string();
@@ -405,34 +384,38 @@ fn raycast_import_card(ui: &mut egui::Ui, state: &mut RaycastImportUi, data_dir:
                 !state.is_busy(),
                 egui::TextEdit::singleline(&mut state.path)
                     .desired_width(ui.available_width())
-                    .hint_text(pick("Path to .rayconfig file", ".rayconfig 文件路径")),
+                    .hint_text(tr::raycast_path_hint()),
             );
             ui.ctx().accesskit_node_builder(resp.id, |node| {
-                node.set_label(pick("Raycast export file path", "Raycast 导出文件路径"));
+                node.set_label(tr::raycast_path());
             });
             resp
         }).inner;
 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let submit_width = 88.0;
-            let pw_width = (ui.available_width() - submit_width - 8.0).max(120.0);
+            // Reserve room for “Importieren” at the minimum Settings width.
+            let submit_width = 104.0;
+            let pw_width = (ui.available_width() - submit_width - ui.spacing().item_spacing.x).max(120.0);
             let pw_resp = ui.add_enabled(
                 !state.is_busy(),
                 egui::TextEdit::singleline(&mut state.password)
                     .id(RaycastImportUi::password_widget_id())
                     .password(true)
                     .desired_width(pw_width)
-                    .hint_text(pick("Export password (used once, never saved)", "导出密码（仅使用一次，绝不保存）")),
+                    .hint_text(tr::raycast_password_hint()),
             );
             ui.ctx().accesskit_node_builder(pw_resp.id, |node| {
-                node.set_label(pick("Raycast export password", "Raycast 导出密码"));
+                node.set_label(tr::raycast_password());
             });
+            if path_resp.gained_focus() || pw_resp.gained_focus() {
+                state.scroll_to_import = true;
+            }
             let can_import = !state.is_busy() && !state.path.trim().is_empty();
             let enter_submit = can_import
                 && (pw_resp.lost_focus() || path_resp.lost_focus())
                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui.add_enabled(can_import, egui::Button::new(pick("Import", "导入")).min_size(egui::vec2(submit_width, 0.0))).clicked()
+            if ui.add_enabled(can_import, egui::Button::new(tr::raycast_import()).min_size(egui::vec2(submit_width, 0.0))).clicked()
                 || enter_submit
             {
                 state.start_import(ui.ctx().clone(), data_dir.to_path_buf());
@@ -443,16 +426,20 @@ fn raycast_import_card(ui: &mut egui::Ui, state: &mut RaycastImportUi, data_dir:
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.spinner();
-                let busy = ui.label(RichText::new(pick("Decrypting and reading shortcuts…", "正在解密并读取快捷键…")).size(12.5).color(t.text2));
+                let busy = ui.label(RichText::new(tr::raycast_busy()).size(12.5).color(t.text2));
                 ui.ctx().accesskit_node_builder(busy.id, |node| node.set_live(egui::accesskit::Live::Polite));
             });
-        } else if let Some((ok, msg)) = &state.status {
+        } else if let Some(result) = &state.status {
+            let (ok, msg) = result.message();
             ui.add_space(4.0);
-            let color = if *ok { t.text2 } else { t.clash };
+            let color = if ok { t.text2 } else { t.clash };
             let status = ui.label(RichText::new(msg).size(12.5).color(color));
             ui.ctx().accesskit_node_builder(status.id, |node| node.set_live(egui::accesskit::Live::Polite));
         }
     });
+    if std::mem::take(&mut state.scroll_to_import) {
+        card.response.scroll_to_me(None);
+    }
     change
 }
 
@@ -641,7 +628,7 @@ mod tests {
                     egui::CentralPanel::default()
                         .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(20, 14)))
                         .show(ui, |ui| {
-                            settings_content(ui, false, &checker);
+                            settings_content(ui, false, &checker, &mut RaycastImportUi::default());
                         });
                 });
                 output.textures_delta.clear();
@@ -725,6 +712,32 @@ mod tests {
         let (update_btn, _) = in_place.iter().find(|(_, n)| n.label() == Some("Update to v0.1.7")).unwrap();
         let click_update = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: *update_btn, data: None };
         assert_eq!(frame(&checker, vec![egui::Event::AccessKitActionRequest(click_update)]).1, Change::InstallUpdate);
+    }
+
+    #[test]
+    fn raycast_results_follow_language_changes_and_announce_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let (tx, rx) = mpsc::channel();
+        let mut state = RaycastImportUi::default();
+        state.pending = Some(rx);
+        tx.send(Err(ImportError::WrongPassword)).unwrap();
+        assert!(!state.poll(&ctx));
+
+        for (lang, expected) in [
+            (crate::i18n::Lang::En, "Incorrect export password, or the file is damaged."),
+            (crate::i18n::Lang::Fr, "Le mot de passe d’export est incorrect ou le fichier est endommagé."),
+        ] {
+            let _guard = crate::i18n::with_test_lang(lang);
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                raycast_import_card(ui, &mut state, dir.path());
+            });
+            output.textures_delta.clear();
+            let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+            assert!(nodes.iter().any(|(_, n)| n.live() == Some(Live::Polite)
+                && (n.label() == Some(expected) || n.value() == Some(expected))));
+        }
     }
 
     #[test]

@@ -108,7 +108,7 @@ fn markdown_with_layout(list: &[Shortcut], custom_only: bool, conflicts: &[&Conf
                 out.push_str(&format!(
                     "| {} | {keys}{} | {} | {} | {} |\n",
                     cell(&s.app),
-                    cell(s.display_action()),
+                    cell(&s.display_action()),
                     cell(&works(s)),
                     found,
                     cell(&fix_for(s).how)

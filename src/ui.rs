@@ -1681,14 +1681,12 @@ impl AtlasApp {
                 {
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button(pick("Import Raycast .rayconfig…", "导入 Raycast .rayconfig…")).clicked() {
+                        if ui.button(tr::raycast_import_link()).clicked() {
+                            self.raycast_import.scroll_to_import = true;
                             self.open_settings(ui.ctx());
                         }
                         ui.label(
-                            RichText::new(pick(
-                                "Optional. Imports Raycast command and extension hotkeys from an Export Settings & Data file.",
-                                "可选。从 Raycast 导出的设置文件中读取命令与扩展快捷键。",
-                            ))
+                            RichText::new(tr::raycast_import_optional())
                             .size(12.5)
                             .color(t.muted),
                         );
@@ -2001,7 +1999,7 @@ fn list_markdown(rows: &[&Shortcut]) -> String {
     for s in rows {
         let works = if s.enabled { works_word(s) } else { tr::off() };
         let found = if s.estimated { format!("{} ({})", s.source_label(), tr::guess()) } else { s.source_label().to_string() };
-        out.push_str(&format!("| {} | {} | {} | {} | {} |\n", cell(&trigger_text(&s.trigger)), cell(&s.app), cell(s.display_action()), works, cell(&found)));
+        out.push_str(&format!("| {} | {} | {} | {} | {} |\n", cell(&trigger_text(&s.trigger)), cell(&s.app), cell(&s.display_action()), works, cell(&found)));
     }
     out
 }
@@ -2016,7 +2014,7 @@ fn list_csv(rows: &[&Shortcut]) -> String {
             q(&trigger_text(&s.trigger)),
             q(&typed_text(&s.trigger)),
             q(&s.app),
-            q(s.display_action()),
+            q(&s.display_action()),
             works_word(s),
             q(s.source_label()),
             if s.estimated { tr::yes() } else { tr::no() },
@@ -2945,6 +2943,7 @@ impl eframe::App for AtlasApp {
             self.start_scan(ctx);
         }
         if self.updates.take_relaunch() {
+            self.raycast_import.clear_secret(ctx);
             self.settings_open = false;
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
             return;
@@ -3607,9 +3606,22 @@ mod tests {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(20, 14)))
                     .show(ui, |ui| {
-                        crate::welcome::settings_content(ui, false, &app.updates);
+                        crate::welcome::settings_content(ui, false, &app.updates, &mut app.raycast_import);
                     });
             });
+            // The import card can be below the fold, but neither row should overflow
+            // the Settings card, even with the longest translated button labels.
+            for (first, second) in [
+                (tr::raycast_choose(), tr::raycast_path()),
+                (tr::raycast_password(), tr::raycast_import()),
+            ] {
+                let bounds = |label: &str| {
+                    nodes.iter().find(|n| n.label() == Some(label))
+                        .unwrap_or_else(|| panic!("{pref:?}: missing {label}")).bounds().unwrap()
+                };
+                let (a, b) = (bounds(first), bounds(second));
+                assert!(a.x0 >= 36. && a.x1 <= b.x0 && b.x1 <= 524., "{pref:?}: {first} {a:?}, {second} {b:?}");
+            }
             let picker = nodes
                 .iter()
                 .find(|n| n.role() == Role::ComboBox)

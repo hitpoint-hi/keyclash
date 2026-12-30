@@ -218,7 +218,7 @@ impl UseView {
                     count_bar(ui, g.total, max);
                     keycaps(ui, &s.trigger, 11.0);
                     let wide = s.scope == Scope::Global;
-                    let name = short(s.display_action(), 60);
+                    let name = short(&s.display_action(), 60);
                     let text = if wide { medium(name).color(t.blocks) } else { RichText::new(name).color(t.text) };
                     let scope_tip = if wide { tr::system_wide() } else { tr::only_here() };
                     ui.label(text.size(13.0)).on_hover_text(format!("{scope_tip} · {}", s.display_detail()));
@@ -290,7 +290,7 @@ impl UseView {
                 for s in rows.iter().take(shown) {
                     crate::panel::star_button(ui, s);
                     keycaps(ui, &s.trigger, 11.0);
-                    ui.label(RichText::new(short(s.display_action(), 34)).size(13.0).color(t.text)).on_hover_text(s.display_action());
+                    ui.label(RichText::new(short(&s.display_action(), 34)).size(13.0).color(t.text)).on_hover_text(s.display_action());
                     app_name(ui, s.bundle.as_deref(), &s.app);
                     ui.end_row();
                 }

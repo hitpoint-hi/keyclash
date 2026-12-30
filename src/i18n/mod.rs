@@ -1,4 +1,6 @@
 //! Native UI language. Report and agent processes keep the English default.
+mod raycast;
+pub use raycast::raycast_action;
 mod notes;
 pub use notes::{source_note_name, source_note_status};
 pub mod messages;
@@ -470,6 +472,16 @@ mod tests {
                 }
             }
             assert!(source_note_status("7 settings files read").contains('7'));
+            for raw in [
+                "Read launcher preferences and imported Raycast export.",
+                "Read imported Raycast export. Live databases are encrypted.",
+                "Read launcher preferences and imported Raycast export (2026-12-26).",
+                "Read imported Raycast export (2026-12-26). Live databases are encrypted.",
+            ] {
+                let displayed = source_note_status(raw);
+                assert_eq!(displayed == raw, lang == Lang::En, "{lang:?}: {displayed}");
+                assert_eq!(displayed.contains("2026-12-26"), raw.contains("2026-12-26"));
+            }
             if lang == Lang::ZhHant {
                 assert!(messages::all_shortcuts().contains("快速鍵"));
                 assert!(messages::settings().contains("設定"));

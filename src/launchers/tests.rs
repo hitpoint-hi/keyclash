@@ -670,6 +670,22 @@ fn raycast_v2_rayconfig_import_extracts_hotkeys_scrubs_secrets_and_merges_with_p
     assert_eq!(named(&rows, "Window Layout › Coding Split").trigger, Trigger::combo(0, "F13"));
     assert!(fix_for(gh).how.contains("Settings › Extensions"));
 
+    // The same scan can be displayed in a different language without changing
+    // command identity, user names, or the date from the export.
+    {
+        let _guard = crate::i18n::with_test_lang(crate::i18n::Lang::Ja);
+        let link = named(&rows, "Quicklink › Keyclash Docs");
+        assert_eq!(link.display_action(), "クイックリンク › Keyclash Docs");
+        assert_eq!(gh.display_action(), "Github › Search Issues");
+        assert!(fix_for(link).how.contains("「クイックリンク › Keyclash Docs」"));
+        assert_eq!(link.display_detail(), "Raycastの書き出しファイル (2026-12-26) · コマンド");
+        assert_eq!(named(&rows, "Open Raycast").display_action(), "Raycastを開く");
+        assert_eq!(named(&rows, "Hyper Key").display_action(), "Hyperキー");
+        assert_eq!(named(&rows, "Clipboard History").display_action(), "クリップボード履歴");
+        let status = crate::i18n::source_note_status(&note.status);
+        assert!(status.contains("2026-12-26") && status.contains("暗号化"));
+    }
+
     // Live primary plist with explicit empty launcher hotkey & disabled Hyper Key MUST block
     // imported snapshot Open Raycast and Hyper Key rows (zero ghost bindings).
     let explicit_off = br#"<plist version="1.0"><dict>

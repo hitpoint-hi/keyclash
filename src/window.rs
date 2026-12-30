@@ -57,14 +57,8 @@ pub fn pick_rayconfig_file() -> Option<std::path::PathBuf> {
     panel.setCanChooseFiles(true);
     panel.setCanChooseDirectories(false);
     panel.setAllowsMultipleSelection(false);
-    let title = NSString::from_str(crate::i18n::pick(
-        "Choose Raycast .rayconfig",
-        "选择 Raycast .rayconfig 文件",
-    ));
-    let message = NSString::from_str(crate::i18n::pick(
-        "Choose a .rayconfig file exported from Raycast.",
-        "选择从 Raycast 导出的 .rayconfig 文件。",
-    ));
+    let title = NSString::from_str(tr::raycast_panel_title());
+    let message = NSString::from_str(tr::raycast_panel_help());
     panel.setTitle(Some(&title));
     panel.setMessage(Some(&message));
     if panel.runModal() == NSModalResponseOK {
