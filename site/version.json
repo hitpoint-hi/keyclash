@@ -1,9 +1,11 @@
 {
-  "version": "0.1.8",
-  "dmg_url": "https://github.com/hitpoint-hi/keyclash/releases/download/v0.1.8/Keyclash-0.1.8.zip",
-  "sha256": "fe0c6c7bc9fb98f03a719c8dbed7a709efc4bae648ec22ea8c58e590424ca3e2",
-  "release_notes_url": "https://github.com/hitpoint-hi/keyclash/releases/tag/v0.1.8",
+  "version": "0.1.9",
+  "dmg_url": "https://github.com/hitpoint-hi/keyclash/releases/download/v0.1.9/Keyclash-0.1.9.zip",
+  "sha256": "4c77f7f15601a019957179d76d1fcb7b314d118823a449bccce4e1a85f3152e0",
+  "release_notes_url": "https://github.com/hitpoint-hi/keyclash/releases/tag/v0.1.9",
   "highlights": [
-    "Update and relaunch Keyclash in place—no manual ZIP download."
+    "Remap supported shortcuts in place. No conflicts? See a quiet \"All clear\".",
+    "Choose from eight languages for Keyclash on macOS.",
+    "Check Raycast double-tap and Hyper Key shortcuts, or import a .rayconfig file."
   ]
 }
