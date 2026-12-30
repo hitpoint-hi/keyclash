@@ -121,7 +121,8 @@ pub static LIGHT: Theme = Theme {
     shift: rgb(0x16803A),
     ctrl: rgb(0xB8287A),
     fnk: rgb(0x8338C2),
-    good: rgb(0x16803A),
+    // Darkened for >= 4.5:1 contrast on its own 14% badge tint in light mode.
+    good: rgb(0x116E32),
     warn: rgb(0xA26200),
     star: rgb(0xD99A00),
     // The icon's red half (#E83F4D) at the same hue, darkened for 4.5:1 on its own badge tint
@@ -852,9 +853,11 @@ mod tests {
                 assert!(c >= 4.5, "{k:?} badge (dark={}) has contrast {c:.2}", t.dark);
             }
             assert!(contrast(t.accent, t.card) >= 4.5, "accent on a card (dark={})", t.dark);
-            // The "System-wide" tag is a pill in the accent color.
+            // The "System-wide" and "All clear" tags are pills in accent and good colors.
             let c = contrast(t.accent, t.tint(t.accent, 0.14));
             assert!(c >= 4.5, "System-wide badge (dark={}) has contrast {c:.2}", t.dark);
+            let gc = contrast(t.good, t.tint(t.good, 0.14));
+            assert!(gc >= 4.5, "Good badge (dark={}) has contrast {gc:.2}", t.dark);
             // Red means a clash. The Control symbol must not look red, or a ⌃ row reads as a clash.
             let hue_gap = |a: Color32, b: Color32| (a.r() as i32 - b.r() as i32).abs() + (a.g() as i32 - b.g() as i32).abs() + (a.b() as i32 - b.b() as i32).abs();
             assert!(hue_gap(t.ctrl, t.clash) >= 90, "ctrl and clash colors are too close (dark={})", t.dark);

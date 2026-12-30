@@ -177,6 +177,21 @@ enum Msg {
     Deep(ScanResult),
 }
 
+/// Coarse conflict group bucket used to deduplicate verified in-app remaps across
+/// multi-member conflicts (so resolving a 3-way clash with 2 remaps counts as 1 conflict resolved)
+/// while keeping independent InsideApp conflicts on the same trigger distinct.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ConflictBucket {
+    Global(Trigger),
+    InsideApp(String, Trigger),
+}
+
+struct VerifiedRemap {
+    plan_id: String,
+    applied_at: u64,
+    buckets: Vec<ConflictBucket>,
+}
+
 pub struct AtlasApp {
     quick: ScanResult,
     /// The last result of the slow sources. None until the first deep scan ends.
@@ -267,6 +282,12 @@ pub struct AtlasApp {
     use_view: crate::use_tab::UseView,
     /// Goes up by one when the shortcut list changes.
     scan_gen: u64,
+    /// Cached counts for the header and clean-slate summary, refreshed in `reindex()`.
+    scanned_apps: usize,
+    enabled_shortcuts: usize,
+    /// Verified in-app remaps applied via `RemapUi` during this session (removed on Undo),
+    /// ensuring deleted/disabled/closed shortcuts or synthetic modifier heuristics never get credit.
+    in_app_remaps: Vec<VerifiedRemap>,
     /// The app icon, for the header.
     logo: Option<egui::TextureHandle>,
     /// The welcome page is open (first start, or from Settings).
@@ -358,6 +379,9 @@ impl AtlasApp {
             layout_fixed: args.iter().any(|a| a == "--layout"),
             use_view: Default::default(),
             scan_gen: 0,
+            scanned_apps: 0,
+            enabled_shortcuts: 0,
+            in_app_remaps: Vec::new(),
             show_welcome: false,
             welcome_count: false,
             logo: crate::bundle::decode_png(crate::bundle::LOGO_PNG).map(|(rgba, w, h)| {
@@ -508,7 +532,22 @@ impl AtlasApp {
                         if let Some(deep) = &mut self.deep { deep.menu_titles.remove(&id); }
                         self.quick.menu_titles.insert(id, titles);
                     }
-                    if shortcuts.is_empty() { continue; }
+                    if shortcuts.is_empty() {
+                        // Record incomplete watcher evidence even when no shortcut rows arrived,
+                        // preserving existing rows while preventing false "All clear" claims.
+                        if complete {
+                            self.quick.incomplete_remembered.remove(&bundle);
+                            if let Some(deep) = &mut self.deep {
+                                deep.incomplete_live_bundles.remove(&bundle);
+                            }
+                        } else {
+                            self.quick.incomplete_remembered.insert(bundle.clone());
+                            if let Some(deep) = &mut self.deep {
+                                deep.live_bundles.retain(|b| b != &bundle);
+                            }
+                        }
+                        continue;
+                    }
                     let count = shortcuts.len();
                     scan::learn_menu(&mut self.quick, self.deep.as_mut(), &bundle, shortcuts, crate::sources::now_secs(), complete);
                     let msg = tr::learned_shortcuts(&count, &name);
@@ -526,7 +565,108 @@ impl AtlasApp {
         self.used = crate::fix::used_triggers(&self.data.shortcuts);
         self.not_running = self.data.not_running();
         self.live_conflicts = conflicts::for_view(&self.data.shortcuts, false, &self.not_running, false);
+        let apps: HashSet<String> = self.data.shortcuts.iter().filter(|s| s.enabled).map(|s| s.owner()).collect();
+        self.scanned_apps = apps.len();
+        self.enabled_shortcuts = self.data.shortcuts.iter().filter(|s| s.enabled).count();
         self.conflict_filters = None;
+    }
+
+    fn real_conflict_count(list: &[Conflict]) -> usize {
+        list.iter().filter(|c| c.kind != Kind::Shared).count()
+    }
+
+    fn has_incomplete_menus(&self) -> bool {
+        self.data.shortcuts.iter().any(|s| s.enabled && s.retained_menu)
+            || !self.data.incomplete_live_bundles.is_empty()
+            || !self.data.incomplete_remembered.is_empty()
+    }
+
+    fn conflict_buckets_for(&self, shortcut_id: &str) -> Vec<ConflictBucket> {
+        let mut out = Vec::new();
+        for c in self.conflicts.iter().filter(|c| c.kind != Kind::Shared) {
+            let matched = c
+                .members
+                .iter()
+                .filter_map(|&i| self.data.shortcuts.get(i))
+                .find(|s| crate::agent::shortcut_id(s) == shortcut_id);
+            let Some(s) = matched else { continue };
+            let bucket = match c.kind {
+                Kind::InsideApp => ConflictBucket::InsideApp(s.owner().to_ascii_lowercase(), c.trigger.clone()),
+                _ => ConflictBucket::Global(c.trigger.clone()),
+            };
+            if !out.contains(&bucket) {
+                out.push(bucket);
+            }
+        }
+        out
+    }
+
+    fn handle_remap_event(&mut self, event: crate::remap_ui::RemapEvent, ctx: &egui::Context) {
+        match event {
+            crate::remap_ui::RemapEvent::None => return,
+            crate::remap_ui::RemapEvent::Applied { plan_id, applied_at, shortcut_id } => {
+                let buckets = self.conflict_buckets_for(&shortcut_id);
+                if !buckets.is_empty() {
+                    self.in_app_remaps.push(VerifiedRemap { plan_id, applied_at, buckets });
+                }
+            }
+            crate::remap_ui::RemapEvent::Undone { plan_id, applied_at } => {
+                self.in_app_remaps
+                    .retain(|r| !(r.plan_id == plan_id && r.applied_at == applied_at));
+            }
+        }
+        self.request_rescan(ctx);
+    }
+
+    fn verified_resolved_count(&self) -> usize {
+        if self.has_incomplete_menus() || self.enabled_shortcuts == 0 {
+            return 0;
+        }
+        let mut resolved: HashSet<ConflictBucket> = HashSet::new();
+        for remap in &self.in_app_remaps {
+            for bucket in &remap.buckets {
+                let still_conflicting = match bucket {
+                    ConflictBucket::Global(trigger) => self.conflicts.iter().any(|c| {
+                        c.kind != Kind::Shared && c.kind != Kind::InsideApp && c.trigger == *trigger
+                    }),
+                    ConflictBucket::InsideApp(owner, trigger) => self.conflicts.iter().any(|c| {
+                        c.kind == Kind::InsideApp
+                            && c.trigger == *trigger
+                            && c.members.iter().any(|&i| {
+                                self.data
+                                    .shortcuts
+                                    .get(i)
+                                    .is_some_and(|s| s.owner().eq_ignore_ascii_case(owner))
+                            })
+                    }),
+                };
+                if !still_conflicting {
+                    resolved.insert(bucket.clone());
+                }
+            }
+        }
+        resolved.len()
+    }
+
+    fn is_unfiltered_real_view(&self) -> bool {
+        self.loaded
+            && !self.scanning
+            && !self.custom_only
+            && self.search.trim().is_empty()
+            && [Kind::Clash, Kind::Blocks, Kind::SameModifier, Kind::InsideApp]
+                .iter()
+                .all(|k| self.show_kind.get(k).copied().unwrap_or(false))
+    }
+
+    fn is_clean_slate_conflicts(&self) -> bool {
+        if !self.is_unfiltered_real_view() || self.enabled_shortcuts == 0 || self.scanned_apps == 0 || self.has_incomplete_menus() {
+            return false;
+        }
+        if self.include_inactive {
+            Self::real_conflict_count(&self.conflicts) == 0
+        } else {
+            Self::real_conflict_count(&self.live_conflicts) == 0
+        }
     }
 
     fn refresh_conflict_filters(&mut self) {
@@ -584,9 +724,7 @@ impl AtlasApp {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 ui.label(semi("Keyclash").size(18.0).color(t.text));
-                let apps: HashSet<String> = self.data.shortcuts.iter().map(|s| s.owner()).collect();
-                let enabled_count = self.data.shortcuts.iter().filter(|s| s.enabled).count();
-                let subtitle = tr::inventory_summary(&num(enabled_count), &apps.len());
+                let subtitle = tr::inventory_summary(num(self.enabled_shortcuts), num(self.scanned_apps));
                 ui.label(RichText::new(subtitle).size(12.5).color(t.muted));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -842,26 +980,46 @@ impl AtlasApp {
             }
         });
         ui.add_space(8.0);
-        let mut remap_changed = false;
+        let mut remap_event = crate::remap_ui::RemapEvent::None;
         let mut toggle = None;
         let mut action = None;
         let mut open_remap: Option<(Shortcut, Vec<Shortcut>, Option<Trigger>)> = None;
+        let mut open_keyboard = false;
         let mut scroll = egui::ScrollArea::vertical().id_salt("conflicts-scroll").auto_shrink([false, false]);
         if self.remap_ui.take_scroll_request() {
             scroll = scroll.vertical_scroll_offset(0.0);
         }
         scroll.show(ui, |ui| {
-            if self.remap_ui.show(ui, &self.data.shortcuts, &self.data.apps, &self.used, self.scan_gen, self.scanning) {
-                remap_changed = true;
-            }
+            remap_event = self.remap_ui.show(ui, &self.data.shortcuts, &self.data.apps, &self.used, self.scan_gen, self.scanning);
             let list = &self.data.shortcuts;
             let visible = self.visible_conflicts();
             if visible.is_empty() {
-                empty(
-                    ui,
-                    tr::no_conflicts(),
-                    tr::adjust_conflict_filters(),
-                );
+                if self.scanning {
+                    empty(ui, tr::checking_conflicts(), tr::scanning());
+                } else if self.enabled_shortcuts == 0 && self.is_unfiltered_real_view() {
+                    empty(ui, tr::no_enabled_shortcuts(), &tr::check_scan_permissions(tr::sources(), tr::scan_again()));
+                } else if self.has_incomplete_menus() && self.is_unfiltered_real_view() {
+                    empty(ui, tr::partial_menus(), &tr::verify_menu_shortcuts(tr::scan_again()));
+                } else if self.is_clean_slate_conflicts() {
+                    let total_real = Self::real_conflict_count(&self.conflicts);
+                    let resolved = self.verified_resolved_count();
+                    let inactive_only = if self.include_inactive {
+                        0
+                    } else {
+                        total_real.saturating_sub(Self::real_conflict_count(&self.live_conflicts))
+                    };
+                    if conflicts_victory_state(
+                        ui,
+                        resolved,
+                        self.enabled_shortcuts,
+                        self.scanned_apps,
+                        inactive_only,
+                    ) {
+                        open_keyboard = true;
+                    }
+                } else {
+                    empty(ui, tr::no_conflicts(), tr::adjust_conflict_filters());
+                }
                 return;
             }
             for c in visible {
@@ -992,8 +1150,11 @@ impl AtlasApp {
                 ui.add_space(4.0);
             }
         });
-        if remap_changed {
-            self.request_rescan(ui.ctx());
+        if remap_event.changed() {
+            self.handle_remap_event(remap_event, ui.ctx());
+        }
+        if open_keyboard {
+            self.tab = Tab::Keyboard;
         }
         if let Some((target, alts, cand)) = open_remap {
             self.remap_ui.open(target, alts, cand, &self.data.apps, &self.used);
@@ -1755,6 +1916,112 @@ fn empty(ui: &mut egui::Ui, title: &str, hint: &str) {
         ui.label(medium(title).size(16.0).color(t.text2));
         ui.label(RichText::new(hint).color(t.muted));
     });
+}
+
+/// Calm Apple-HIG clean-slate victory state shown when genuinely 0 conflicts remain.
+/// Returns `true` when the single secondary action ("Explore Keyboard map") is clicked.
+fn conflicts_victory_state(
+    ui: &mut egui::Ui,
+    resolved: usize,
+    shortcuts: usize,
+    apps: usize,
+    inactive_only: usize,
+) -> bool {
+    let t = th();
+    let mut explore_clicked = false;
+    let card_w = ui.available_width().min(520.0);
+    let side_pad = ((ui.available_width() - card_w) * 0.5).max(0.0);
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if side_pad > 0.0 {
+            ui.add_space(side_pad);
+        }
+        ui.allocate_ui_with_layout(
+            egui::vec2(card_w, 0.0),
+            egui::Layout::top_down(egui::Align::Center),
+            |ui| {
+                card().inner_margin(egui::Margin::symmetric(20, 12)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        // Crisp vector checkmark emblem in theme `good` palette (works in light & dark).
+                        let (emblem, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+                        let p = ui.painter();
+                        p.circle(
+                            emblem.center(),
+                            13.0,
+                            t.tint(t.good, 0.14),
+                            egui::Stroke::new(1.5, t.good),
+                        );
+                        let c = emblem.center();
+                        let check = [
+                            egui::pos2(c.x - 4.8, c.y + 0.4),
+                            egui::pos2(c.x - 1.0, c.y + 4.2),
+                            egui::pos2(c.x + 5.6, c.y - 3.4),
+                        ];
+                        p.line_segment([check[0], check[1]], egui::Stroke::new(2.0, t.good));
+                        p.line_segment([check[1], check[2]], egui::Stroke::new(2.0, t.good));
+
+                        ui.add_space(4.0);
+                        pill(ui, tr::all_clear(), t.good);
+                        ui.add_space(2.0);
+
+                        let headline = if inactive_only == 0 {
+                            tr::zero_conflicts()
+                        } else {
+                            tr::zero_active_conflicts()
+                        };
+                        let heading_resp = ui.label(semi(headline).size(17.0).color(t.text));
+                        ui.ctx().accesskit_node_builder(heading_resp.id, |n| {
+                            n.set_role(egui::accesskit::Role::Heading);
+                            n.set_level(2);
+                            n.set_live(egui::accesskit::Live::Polite);
+                        });
+
+                        ui.add_space(2.0);
+                        let checked = match (shortcuts, apps) {
+                            (1, 1) => tr::checked_one_shortcut().to_owned(),
+                            (_, 1) => tr::checked_one_app(num(shortcuts)),
+                            _ => tr::checked_apps(num(shortcuts), num(apps)),
+                        };
+                        let summary = match resolved {
+                            0 if inactive_only == 0 => tr::no_clashes_found(checked),
+                            0 => tr::no_active_clashes_found(checked),
+                            1 => tr::one_conflict_resolved(checked),
+                            _ => tr::conflicts_resolved(num(resolved), checked),
+                        };
+                        ui.add(egui::Label::new(RichText::new(summary).size(12.5).color(t.text2)).wrap());
+
+                        if inactive_only > 0 {
+                            ui.add_space(2.0);
+                            let caveat = if inactive_only == 1 {
+                                tr::one_inactive_conflict(tr::include_inactive())
+                            } else {
+                                tr::inactive_conflicts(num(inactive_only), tr::include_inactive())
+                            };
+                            ui.add(egui::Label::new(RichText::new(caveat).size(11.5).color(t.muted)).wrap());
+                        }
+
+                        ui.add_space(8.0);
+                        let btn = egui::Button::new(medium(tr::explore_keyboard()).size(12.5));
+                        let resp = ui.add(btn);
+                        if resp.gained_focus() {
+                            ui.scroll_to_rect_animation(
+                                resp.rect.expand(8.0),
+                                None,
+                                egui::style::ScrollAnimation::none(),
+                            );
+                        }
+                        theme::focus_ring(ui, &resp, 7);
+                        if resp.clicked() {
+                            explore_clicked = true;
+                        }
+                    });
+                });
+            },
+        );
+    });
+    explore_clicked
 }
 
 fn app_pane_owner<'a>(ui: &mut egui::Ui, visible: &[&AppEntry], selected: Option<&'a str>, custom_only: bool) -> Option<&'a str> {
@@ -2632,9 +2899,9 @@ impl AtlasApp {
                 }
                 Msg::Deep(d) => {
                     self.deep = Some(d);
-                    self.apply();
                     self.scanning = false;
                     self.rx = None;
+                    self.apply();
                 }
             }
         }
@@ -2732,9 +2999,9 @@ impl AtlasApp {
                             if self.remap_ui.take_scroll_request() {
                                 scroll = scroll.vertical_scroll_offset(0.0);
                             }
-                            let mut remap_changed = false;
+                            let mut remap_event = crate::remap_ui::RemapEvent::None;
                             scroll.show(ui, |ui| {
-                                remap_changed = self.remap_ui.show(
+                                remap_event = self.remap_ui.show(
                                     ui,
                                     &self.data.shortcuts,
                                     &self.data.apps,
@@ -2743,19 +3010,20 @@ impl AtlasApp {
                                     self.scanning,
                                 );
                             });
-                            if remap_changed {
-                                self.request_rescan(ui.ctx());
+                            if remap_event.changed() {
+                                self.handle_remap_event(remap_event, ui.ctx());
                             }
                         } else {
-                            if self.remap_ui.show(
+                            let remap_event = self.remap_ui.show(
                                 ui,
                                 &self.data.shortcuts,
                                 &self.data.apps,
                                 &self.used,
                                 self.scan_gen,
                                 self.scanning,
-                            ) {
-                                self.request_rescan(ui.ctx());
+                            );
+                            if remap_event.changed() {
+                                self.handle_remap_event(remap_event, ui.ctx());
                             }
                             let conflicts = &self.conflicts;
                             let active_conflicts = &self.live_conflicts;
@@ -3481,6 +3749,9 @@ mod tests {
             layout_fixed: true,
             use_view: Default::default(),
             scan_gen: 0,
+            scanned_apps: 0,
+            enabled_shortcuts: 0,
+            in_app_remaps: Vec::new(),
             show_welcome: false,
             welcome_count: false,
             logo: None,
@@ -3789,5 +4060,520 @@ mod tests {
             .expect("Space key on restored Keyboard map");
         let sb = space_node.bounds().unwrap();
         assert!(sb.y0 >= 0.0 && sb.y1 <= 560.0, "Space bar clipped at 900x560 with Undo bar: y0={} y1={}", sb.y0, sb.y1);
+    }
+
+    #[test]
+    fn keyboard_can_reach_and_open_the_map_from_the_localized_clean_slate() {
+        use crate::i18n::{Lang, with_test_lang};
+        let _guard = with_test_lang(Lang::Fr);
+        let dir = tempfile::tempdir().unwrap();
+        let shortcut = Shortcut::new("Notes", "New Note", Trigger::combo(CMD, "N"), Scope::App, Origin::AppSettings);
+        let mut app = test_app(vec![shortcut], dir.path().join("agent"));
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::setup(&ctx, Some(theme::Pref::Dark));
+        let mut frame = |key: Option<egui::Key>| {
+            let events = key.into_iter().map(|key| egui::Event::Key {
+                key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+            }).collect();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 560.))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.draw_main_ui(ui));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.unwrap()
+        };
+        let tree = frame(None);
+        let (button, _) = tree.nodes.iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some("Afficher le clavier"))
+            .expect("localized Keyboard map button");
+        assert!((0..tree.nodes.len()).any(|_| frame(Some(egui::Key::Tab)).focus == *button),
+            "Tab never reached the Keyboard map button");
+        frame(Some(egui::Key::Enter));
+        assert!(app.tab == Tab::Keyboard);
+    }
+
+    #[test]
+    fn zero_conflicts_victory_state_shows_resolved_count_fits_900x560_and_opens_keyboard_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("aerospace.toml");
+        std::fs::write(&cfg, "[mode.main.binding]\nalt-h = 'focus left'\n").unwrap();
+        let aero = Shortcut::new("AeroSpace", "focus left", Trigger::combo(OPT, "H"), Scope::Global, Origin::ConfigFile)
+            .bundle(Some(crate::remap::AEROSPACE))
+            .detail(format!("{} · [mode.main.binding] alt-h", cfg.display()));
+        let other = Shortcut::new("OtherTool", "Hide", Trigger::combo(OPT, "H"), Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.example.other"));
+
+        let storage = dir.path().join("agent");
+        let mut app = test_app(vec![aero.clone(), other.clone()], storage.clone());
+        assert_eq!(app.verified_resolved_count(), 0);
+
+        // Apply a real in-app remap in isolated test storage and record the verified RemapEvent::Applied
+        // (matching `RemapUi::show` returning `Applied` before rescan).
+        let menus = crate::remap::MenuAccess::new(&[]);
+        let aero_id = crate::agent::shortcut_id(&aero);
+        let plan = crate::remap::propose(&aero, &aero_id, &Trigger::combo(OPT, "J"), &menus).unwrap();
+        let applied = crate::remap::apply_in(&storage, &plan).unwrap();
+        let buckets = app.conflict_buckets_for(&aero_id);
+        assert_eq!(buckets.len(), 1);
+        app.in_app_remaps.push(VerifiedRemap {
+            plan_id: applied.plan.plan_id,
+            applied_at: applied.applied_at,
+            buckets,
+        });
+
+        // Simulate rescan after resolving the last remaining conflict (⌥H -> ⌥J), plus an inactive caveat
+        // so we test the tightest real-world 900x560 layout with production theme::setup.
+        let aero_moved = Shortcut::new("AeroSpace", "focus left", Trigger::combo(OPT, "J"), Scope::Global, Origin::ConfigFile)
+            .bundle(Some(crate::remap::AEROSPACE))
+            .detail(format!("{} · [mode.main.binding] alt-j", cfg.display()));
+        let closed_a = Shortcut::new("ClosedA", "Run", Trigger::combo(OPT, "K"), Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.example.closeda"));
+        let closed_b = Shortcut::new("ClosedB", "Run", Trigger::combo(OPT, "K"), Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.example.closedb"));
+        app.quick.ax_trusted = true;
+        app.quick.apps = vec![
+            AppInfo { name: "ClosedA".into(), bundle: Some("com.example.closeda".into()), path: "/Applications/ClosedA.app".into(), running: false, has_menu_file: false, has_electron: false, background_only: false },
+            AppInfo { name: "ClosedB".into(), bundle: Some("com.example.closedb".into()), path: "/Applications/ClosedB.app".into(), running: true, has_menu_file: false, has_electron: false, background_only: false },
+        ];
+        app.quick.shortcuts = vec![aero_moved, other, closed_a, closed_b];
+        app.apply();
+        assert_eq!(app.verified_resolved_count(), 1);
+
+        let ctx = egui::Context::default();
+        theme::setup(&ctx, Some(theme::Pref::Light));
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 560.0));
+        // Render the same resolved state with Undo visible and the actual localized filter name.
+        // Two frames let egui settle wrapping after the language and font change.
+        for pref in crate::i18n::LanguagePref::ALL.into_iter().skip(1) {
+            use crate::i18n::{Lang, resolve_with, with_test_lang};
+            use egui::accesskit::{Live, Role};
+            let _guard = with_test_lang(resolve_with(pref, Lang::En));
+            theme::set_language_fonts(&ctx);
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            ctx.run_ui(input.clone(), |ui| app.draw_main_ui(ui)).textures_delta.clear();
+            let mut out = ctx.run_ui(input, |ui| app.draw_main_ui(ui));
+            out.textures_delta.clear();
+            let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+            let find = |text: &str| {
+                nodes.iter()
+                    .map(|(_, node)| node)
+                    .find(|n| n.label() == Some(text) || n.value() == Some(text))
+                    .unwrap_or_else(|| panic!("{pref:?}: missing {text}"))
+            };
+            let heading = find(tr::zero_active_conflicts());
+            assert_eq!(heading.role(), Role::Heading);
+            assert_eq!(heading.level(), Some(2));
+            assert_eq!(heading.live(), Some(Live::Polite));
+            let button = find(tr::explore_keyboard());
+            assert_eq!(button.role(), Role::Button);
+            let summary = find(&tr::one_conflict_resolved(tr::checked_apps(4, 4)));
+            let caveat = find(&tr::one_inactive_conflict(tr::include_inactive()));
+            let mut bottom = 0.;
+            for node in [find(tr::all_clear()), heading, summary, caveat, button] {
+                let b = node.bounds().unwrap();
+                assert!(b.x0 >= 20. && b.x1 <= 880. && b.y0 >= bottom && b.y1 <= 546.,
+                    "{pref:?}: clipped or overlapping victory content {b:?} after {bottom}");
+                bottom = b.y1;
+            }
+        }
+        theme::set_language_fonts(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            app.draw_main_ui(ui);
+        });
+        out.textures_delta.clear();
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+
+        fn node_text(n: &egui::accesskit::Node) -> Option<&str> { n.label().or_else(|| n.value()) }
+        let (_, heading) = nodes
+            .iter()
+            .find(|(_, n)| node_text(n) == Some("0 active conflicts remaining"))
+            .expect("Clean-slate victory heading");
+        assert_eq!(heading.role(), egui::accesskit::Role::Heading);
+        assert_eq!(heading.live(), Some(egui::accesskit::Live::Polite));
+        assert!(
+            nodes.iter().any(|(_, n)| node_text(n).is_some_and(|l| l.contains("1 conflict resolved") && l.contains("4 shortcuts across 4 apps"))),
+            "Exact resolved and scanned summary missing"
+        );
+
+        let (btn_id, btn_node) = nodes
+            .iter()
+            .find(|(_, n)| node_text(n) == Some("Explore Keyboard map"))
+            .expect("Explore Keyboard map button");
+        let b = btn_node.bounds().unwrap();
+        // Account for 14pt bottom CentralPanel margin (scroll clip bottom = 546).
+        assert!(b.y0 >= 0.0 && b.y1 <= 546.0, "Victory CTA clipped by scroll viewport at 900x560: y0={} y1={}", b.y0, b.y1);
+
+        // With the Accessibility permission banner visible, focusing the CTA scrolls it into view (<= 546).
+        app.quick.ax_trusted = false;
+        app.apply();
+        let mut out_perm = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            app.draw_main_ui(ui);
+        });
+        out_perm.textures_delta.clear();
+        let perm_nodes = out_perm.platform_output.accesskit_update.unwrap().nodes;
+        let (perm_btn_id, _) = perm_nodes
+            .iter()
+            .find(|(_, n)| node_text(n) == Some("Explore Keyboard map"))
+            .expect("Explore Keyboard map button with permission banner");
+        let focus_req = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Focus,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: *perm_btn_id,
+            data: None,
+        };
+        // Frame 1 delivers AccessKit Focus -> Frame 2 fires gained_focus() + scroll_to_rect -> Frame 3 paints scrolled.
+        let mut out_f1 = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), events: vec![egui::Event::AccessKitActionRequest(focus_req)], ..Default::default() },
+            |ui| {
+                app.draw_main_ui(ui);
+            },
+        );
+        out_f1.textures_delta.clear();
+        let mut out_f2 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            app.draw_main_ui(ui);
+        });
+        out_f2.textures_delta.clear();
+        let mut out_f3 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            app.draw_main_ui(ui);
+        });
+        out_f3.textures_delta.clear();
+        let f_nodes = out_f3.platform_output.accesskit_update.unwrap().nodes;
+        let (_, f_btn) = f_nodes
+            .iter()
+            .find(|(_, n)| node_text(n) == Some("Explore Keyboard map"))
+            .expect("Focused Explore Keyboard map button");
+        let fb = f_btn.bounds().unwrap();
+        assert!(fb.y0 >= 0.0 && fb.y1 <= 546.0, "Focused Victory CTA did not scroll into 546pt clip rect: y0={} y1={}", fb.y0, fb.y1);
+
+        // Restore trusted state and click the single secondary CTA to navigate cleanly to Keyboard map.
+        app.quick.ax_trusted = true;
+        app.apply();
+        let click = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: *btn_id,
+            data: None,
+        };
+        let mut out2 = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), events: vec![egui::Event::AccessKitActionRequest(click)], ..Default::default() },
+            |ui| {
+                app.draw_main_ui(ui);
+            },
+        );
+        out2.textures_delta.clear();
+        assert!(app.tab == Tab::Keyboard);
+    }
+
+    #[test]
+    fn partial_menu_read_empty_inventory_and_filtered_empty_never_falsely_claim_victory() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 560.0));
+        fn node_text(n: &egui::accesskit::Node) -> Option<&str> { n.label().or_else(|| n.value()) }
+
+        // 1. Empty inventory (0 shortcuts) must show empty-inventory guidance, NEVER "All clear".
+        let mut empty_app = test_app(vec![], dir.path().join("agent-empty"));
+        let mut out_e = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            empty_app.draw_main_ui(ui);
+        });
+        out_e.textures_delta.clear();
+        let nodes_e = out_e.platform_output.accesskit_update.unwrap().nodes;
+        assert!(nodes_e.iter().any(|(_, n)| node_text(n) == Some("No enabled shortcuts found.")));
+        assert!(!nodes_e.iter().any(|(_, n)| node_text(n) == Some("All clear")));
+
+        // 2. Partial menu read via LearnMsg::Learned (`complete: true` -> `complete: false`) drops an
+        //    InsideApp duplicate into `retained_menu`: must NOT claim victory or "1 conflict resolved".
+        let m1 = Shortcut::new("DemoApp", "Action One", Trigger::combo(CMD, "G"), Scope::App, Origin::LiveMenu)
+            .bundle(Some("com.example.demo"));
+        let m2 = Shortcut::new("DemoApp", "Action Two", Trigger::combo(CMD, "G"), Scope::App, Origin::LiveMenu)
+            .bundle(Some("com.example.demo"));
+        let mut partial_app = test_app(vec![], dir.path().join("agent-partial"));
+        partial_app.quick.ax_trusted = true;
+        let (tx, rx) = mpsc::channel();
+        partial_app.learn_rx = Some(rx);
+        tx.send(crate::learn::LearnMsg::Learned {
+            name: "DemoApp".into(),
+            bundle: "com.example.demo".into(),
+            shortcuts: vec![m1.clone(), m2],
+            complete: true,
+            titles: None,
+        })
+        .unwrap();
+        partial_app.poll_learn();
+        assert_eq!(partial_app.conflicts.iter().filter(|c| c.kind != Kind::Shared).count(), 1);
+        tx.send(crate::learn::LearnMsg::Learned {
+            name: "DemoApp".into(),
+            bundle: "com.example.demo".into(),
+            shortcuts: vec![m1],
+            complete: false,
+            titles: None,
+        })
+        .unwrap();
+        partial_app.poll_learn();
+        let mut out_p = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            partial_app.draw_main_ui(ui);
+        });
+        out_p.textures_delta.clear();
+        let nodes_p = out_p.platform_output.accesskit_update.unwrap().nodes;
+        assert!(nodes_p.iter().any(|(_, n)| node_text(n) == Some("Some app menus were only partially read.")));
+        assert!(!nodes_p.iter().any(|(_, n)| node_text(n) == Some("All clear")));
+        assert_eq!(partial_app.verified_resolved_count(), 0);
+
+        // 2b (R3-B1): Fresh partial watcher read BEFORE deep scan with 2 newly observed actions sharing ⌘H
+        //     must NOT mark those fresh rows `retained_menu` and must STILL detect the real duplicate conflict!
+        let f1 = Shortcut::new("FreshApp", "One", Trigger::combo(CMD, "H"), Scope::App, Origin::LiveMenu)
+            .bundle(Some("com.example.fresh"));
+        let f2 = Shortcut::new("FreshApp", "Two", Trigger::combo(CMD, "H"), Scope::App, Origin::LiveMenu)
+            .bundle(Some("com.example.fresh"));
+        let mut fresh_partial = test_app(vec![], dir.path().join("agent-fresh-partial"));
+        let (txf, rxf) = mpsc::channel();
+        fresh_partial.learn_rx = Some(rxf);
+        txf.send(crate::learn::LearnMsg::Learned {
+            name: "FreshApp".into(),
+            bundle: "com.example.fresh".into(),
+            shortcuts: vec![f1, f2],
+            complete: false,
+            titles: None,
+        })
+        .unwrap();
+        fresh_partial.poll_learn();
+        assert!(fresh_partial.data.shortcuts.iter().all(|s| !s.retained_menu));
+        assert_eq!(
+            fresh_partial.conflicts.iter().filter(|c| c.kind == Kind::InsideApp).count(),
+            1,
+            "Fresh partial watcher rows must still participate in duplicate conflict detection"
+        );
+
+        // 2c (R3-B2): Empty watcher observation with `complete: false` and observed menu titles
+        //     must still suppress "All clear" while preserving existing shortcuts.
+        let existing = Shortcut::new("Notes", "New Note", Trigger::combo(CMD, "N"), Scope::App, Origin::LiveMenu)
+            .bundle(Some("com.apple.Notes"));
+        let mut empty_obs_app = test_app(vec![existing], dir.path().join("agent-empty-obs"));
+        empty_obs_app.quick.ax_trusted = true;
+        let (txe, rxe) = mpsc::channel();
+        empty_obs_app.learn_rx = Some(rxe);
+        txe.send(crate::learn::LearnMsg::Learned {
+            name: "OtherApp".into(),
+            bundle: "com.example.other".into(),
+            shortcuts: vec![],
+            complete: false,
+            titles: Some(HashSet::from(["File".into()])),
+        })
+        .unwrap();
+        empty_obs_app.poll_learn();
+        let mut out_eo = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            empty_obs_app.draw_main_ui(ui);
+        });
+        out_eo.textures_delta.clear();
+        let nodes_eo = out_eo.platform_output.accesskit_update.unwrap().nodes;
+        assert!(nodes_eo.iter().any(|(_, n)| node_text(n) == Some("Some app menus were only partially read.")));
+        assert!(!nodes_eo.iter().any(|(_, n)| node_text(n) == Some("All clear")));
+
+        // 3. Singular grammar for 1 shortcut across 1 app.
+        let single = Shortcut::new("Notes", "New Note", Trigger::combo(CMD, "N"), Scope::App, Origin::LiveMenu)
+            .bundle(Some("com.apple.Notes"));
+        let mut single_app = test_app(vec![single], dir.path().join("agent-single"));
+        let mut out_s = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            single_app.draw_main_ui(ui);
+        });
+        out_s.textures_delta.clear();
+        let nodes_s = out_s.platform_output.accesskit_update.unwrap().nodes;
+        assert!(nodes_s.iter().any(|(_, n)| node_text(n).is_some_and(|l| l.contains("1 shortcut across 1 app checked"))));
+
+        // 4. Active conflicts hidden by search, closed tools, and mid-scan stay honest.
+        let s1 = Shortcut::new("ToolA", "Run", Trigger::combo(OPT, "H"), Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.example.toola"));
+        let s2 = Shortcut::new("ToolB", "Run", Trigger::combo(OPT, "H"), Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.example.toolb"));
+        let mut app = test_app(vec![s1, s2], dir.path().join("agent"));
+        app.search = "nonexistent-filter".into();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            app.draw_main_ui(ui);
+        });
+        out.textures_delta.clear();
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        assert!(nodes.iter().any(|(_, n)| node_text(n) == Some("No conflicts match these filters.")));
+        assert!(!nodes.iter().any(|(_, n)| node_text(n).is_some_and(|l| l.contains("conflicts remaining"))));
+
+        app.search.clear();
+        app.quick.apps = vec![
+            AppInfo { name: "ToolA".into(), bundle: Some("com.example.toola".into()), path: "/Applications/ToolA.app".into(), running: false, has_menu_file: false, has_electron: false, background_only: false },
+            AppInfo { name: "ToolB".into(), bundle: Some("com.example.toolb".into()), path: "/Applications/ToolB.app".into(), running: true, has_menu_file: false, has_electron: false, background_only: false },
+        ];
+        app.apply();
+        let mut out2 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            app.draw_main_ui(ui);
+        });
+        out2.textures_delta.clear();
+        let nodes2 = out2.platform_output.accesskit_update.unwrap().nodes;
+        assert!(nodes2.iter().any(|(_, n)| node_text(n) == Some("0 active conflicts remaining")));
+        assert!(nodes2.iter().any(|(_, n)| node_text(n).is_some_and(|l| l.contains("1 potential conflict in closed tools"))));
+        assert!(!nodes2.iter().any(|(_, n)| node_text(n).is_some_and(|l| l.contains("resolved"))));
+
+        app.scanning = true;
+        let mut out3 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            app.draw_main_ui(ui);
+        });
+        out3.textures_delta.clear();
+        let nodes3 = out3.platform_output.accesskit_update.unwrap().nodes;
+        assert!(nodes3.iter().any(|(_, n)| node_text(n) == Some("Checking for conflicts…")));
+        assert!(!nodes3.iter().any(|(_, n)| node_text(n).is_some_and(|l| l.contains("conflicts remaining"))));
+
+        // 5. First partial read and partial reread with ZERO retained rows (tracked via `incomplete_live_bundles`)
+        //    must still block "All clear".
+        let one_row = Shortcut::new("PartialApp", "Only Seen", Trigger::combo(CMD, "P"), Scope::App, Origin::LiveMenu)
+            .bundle(Some("com.example.partial"));
+        let mut deep_app = test_app(vec![], dir.path().join("agent-deep-partial"));
+        deep_app.quick.ax_trusted = true;
+        deep_app.deep = Some(ScanResult { ax_trusted: true, ..Default::default() });
+        let (tx2, rx2) = mpsc::channel();
+        deep_app.learn_rx = Some(rx2);
+        // First partial read (0 retained rows, bundle recorded in `incomplete_live_bundles`).
+        tx2.send(crate::learn::LearnMsg::Learned {
+            name: "PartialApp".into(),
+            bundle: "com.example.partial".into(),
+            shortcuts: vec![one_row.clone()],
+            complete: false,
+            titles: None,
+        })
+        .unwrap();
+        deep_app.poll_learn();
+        let mut out_dp1 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            deep_app.draw_main_ui(ui);
+        });
+        out_dp1.textures_delta.clear();
+        let nodes_dp1 = out_dp1.platform_output.accesskit_update.unwrap().nodes;
+        assert!(nodes_dp1.iter().any(|(_, n)| node_text(n) == Some("Some app menus were only partially read.")));
+        assert!(!nodes_dp1.iter().any(|(_, n)| node_text(n) == Some("All clear")));
+
+        // Complete read clears incomplete flag -> now "All clear".
+        tx2.send(crate::learn::LearnMsg::Learned {
+            name: "PartialApp".into(),
+            bundle: "com.example.partial".into(),
+            shortcuts: vec![one_row.clone()],
+            complete: true,
+            titles: None,
+        })
+        .unwrap();
+        deep_app.poll_learn();
+        // Partial reread observing the same shortcut (0 retained rows) must block "All clear" again.
+        tx2.send(crate::learn::LearnMsg::Learned {
+            name: "PartialApp".into(),
+            bundle: "com.example.partial".into(),
+            shortcuts: vec![one_row],
+            complete: false,
+            titles: None,
+        })
+        .unwrap();
+        deep_app.poll_learn();
+        let mut out_dp2 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            deep_app.draw_main_ui(ui);
+        });
+        out_dp2.textures_delta.clear();
+        let nodes_dp2 = out_dp2.platform_output.accesskit_update.unwrap().nodes;
+        assert!(nodes_dp2.iter().any(|(_, n)| node_text(n) == Some("Some app menus were only partially read.")));
+        assert!(!nodes_dp2.iter().any(|(_, n)| node_text(n) == Some("All clear")));
+
+        // 6. Deleting/disabling a conflicting action or modifying a SameModifier pair externally
+        //    never inflates verified in-app resolutions, and disabled-only apps don't inflate app count.
+        let a_h = Shortcut::new("AppA", "Run", Trigger::combo(CMD, "H"), Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.example.a"));
+        let a_j = Shortcut::new("AppA", "Run", Trigger::combo(CMD, "J"), Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.example.a"));
+        let mut b_h = Shortcut::new("AppB", "Hide", Trigger::combo(CMD, "H"), Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.example.b"));
+        let b_k = Shortcut::new("AppB", "Help", Trigger::combo(CMD, "K"), Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.example.b"));
+        let mut del_app = test_app(vec![a_h.clone(), a_j.clone(), b_h.clone(), b_k.clone()], dir.path().join("agent-del"));
+        del_app.quick.ax_trusted = true;
+        b_h.enabled = false;
+        del_app.quick.shortcuts = vec![a_h, a_j, b_h, b_k];
+        del_app.apply();
+        assert_eq!(del_app.verified_resolved_count(), 0);
+
+        // R3-B4: SameModifier double-tap + hold with disabled hold and unrelated new shortcut -> 0 resolved.
+        let mod_a = Shortcut::new("ModA", "Peek", Trigger::ModTap { mods: CMD, taps: 2 }, Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.example.moda"));
+        let mut mod_b = Shortcut::new("ModB", "Hold", Trigger::ModHold { mods: CMD }, Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.example.modb"));
+        let mod_b_k = Shortcut::new("ModB", "Other", Trigger::combo(CMD, "K"), Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.example.modb"));
+        let mut same_mod = test_app(vec![mod_a.clone(), mod_b.clone(), mod_b_k.clone()], dir.path().join("agent-samemod"));
+        mod_b.enabled = false;
+        let mod_a_j = Shortcut::new("ModA", "Extra", Trigger::combo(CMD, "J"), Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.example.moda"));
+        same_mod.quick.shortcuts = vec![mod_a, mod_a_j, mod_b, mod_b_k];
+        same_mod.apply();
+        assert_eq!(same_mod.verified_resolved_count(), 0);
+
+        // Disabled-only second app must not inflate scanned app count ("1 shortcut across 1 app").
+        let mut disabled_only = Shortcut::new("OffApp", "Off", Trigger::combo(CMD, "L"), Scope::App, Origin::AppSettings)
+            .bundle(Some("com.example.off"));
+        disabled_only.enabled = false;
+        let enabled_only = Shortcut::new("OnApp", "On", Trigger::combo(CMD, "M"), Scope::App, Origin::AppSettings)
+            .bundle(Some("com.example.on"));
+        let mix_app = test_app(vec![enabled_only, disabled_only], dir.path().join("agent-mix"));
+        assert_eq!(mix_app.enabled_shortcuts, 1);
+        assert_eq!(mix_app.scanned_apps, 1);
+
+        // 7a (R3-B3): 3 global actions sharing ⌘H resolved with 2 in-app remaps must count as 1 conflict resolved (not 2!).
+        let g1 = Shortcut::new("G1", "Act", Trigger::combo(CMD, "H"), Scope::Global, Origin::ConfigFile).bundle(Some("com.example.g1"));
+        let g2 = Shortcut::new("G2", "Act", Trigger::combo(CMD, "H"), Scope::Global, Origin::ConfigFile).bundle(Some("com.example.g2"));
+        let g3 = Shortcut::new("G3", "Act", Trigger::combo(CMD, "H"), Scope::Global, Origin::ConfigFile).bundle(Some("com.example.g3"));
+        let mut three_way = test_app(vec![g1.clone(), g2.clone(), g3.clone()], dir.path().join("agent-three"));
+        let b1 = three_way.conflict_buckets_for(&crate::agent::shortcut_id(&g1));
+        three_way.in_app_remaps.push(VerifiedRemap { plan_id: "p1".into(), applied_at: 1, buckets: b1 });
+        let g1_j = Shortcut::new("G1", "Act", Trigger::combo(CMD, "J"), Scope::Global, Origin::ConfigFile).bundle(Some("com.example.g1"));
+        three_way.quick.shortcuts = vec![g1_j.clone(), g2.clone(), g3.clone()];
+        three_way.apply();
+        assert_eq!(three_way.verified_resolved_count(), 0, "Clash still active on ⌘H while G2 & G3 remain");
+        let b2 = three_way.conflict_buckets_for(&crate::agent::shortcut_id(&g2));
+        three_way.in_app_remaps.push(VerifiedRemap { plan_id: "p2".into(), applied_at: 2, buckets: b2 });
+        let g2_k = Shortcut::new("G2", "Act", Trigger::combo(CMD, "K"), Scope::Global, Origin::ConfigFile).bundle(Some("com.example.g2"));
+        three_way.quick.shortcuts = vec![g1_j, g2_k, g3];
+        three_way.apply();
+        assert_eq!(three_way.verified_resolved_count(), 1, "3-way conflict resolved by 2 remaps is still 1 conflict");
+
+        // 7b (R3-B3): Moving only an app-local shortcut on ⌘H while 2 globals still clash on ⌘H (1 closed) -> 0 resolved.
+        let ga = Shortcut::new("GA", "Run", Trigger::combo(CMD, "H"), Scope::Global, Origin::AppSettings).bundle(Some("com.example.ga"));
+        let gb = Shortcut::new("GB", "Run", Trigger::combo(CMD, "H"), Scope::Global, Origin::AppSettings).bundle(Some("com.example.gb"));
+        let app_s = Shortcut::new("AppS", "Open", Trigger::combo(CMD, "H"), Scope::App, Origin::LiveMenu).bundle(Some("com.example.apps"));
+        let mut mixed_h = test_app(vec![ga.clone(), gb.clone(), app_s.clone()], dir.path().join("agent-mixed-h"));
+        let app_buckets = mixed_h.conflict_buckets_for(&crate::agent::shortcut_id(&app_s));
+        mixed_h.in_app_remaps.push(VerifiedRemap { plan_id: "pa".into(), applied_at: 10, buckets: app_buckets });
+        let app_s_j = Shortcut::new("AppS", "Open", Trigger::combo(CMD, "J"), Scope::App, Origin::LiveMenu).bundle(Some("com.example.apps"));
+        mixed_h.quick.apps = vec![
+            AppInfo { name: "GA".into(), bundle: Some("com.example.ga".into()), path: "/Applications/GA.app".into(), running: false, has_menu_file: false, has_electron: false, background_only: false },
+            AppInfo { name: "GB".into(), bundle: Some("com.example.gb".into()), path: "/Applications/GB.app".into(), running: true, has_menu_file: false, has_electron: false, background_only: false },
+        ];
+        mixed_h.quick.shortcuts = vec![ga, gb, app_s_j];
+        mixed_h.apply();
+        assert_eq!(mixed_h.verified_resolved_count(), 0, "Global clash on ⌘H still exists even with GA closed");
+
+        // 7c: Two independent InsideApp conflicts sharing ⌘H resolved in-app count as 2, and Undo drops to 1.
+        let x1 = Shortcut::new("AppX", "Act1", Trigger::combo(CMD, "H"), Scope::App, Origin::LiveMenu).bundle(Some("com.example.x"));
+        let x2 = Shortcut::new("AppX", "Act2", Trigger::combo(CMD, "H"), Scope::App, Origin::LiveMenu).bundle(Some("com.example.x"));
+        let y1 = Shortcut::new("AppY", "Act1", Trigger::combo(CMD, "H"), Scope::App, Origin::LiveMenu).bundle(Some("com.example.y"));
+        let y2 = Shortcut::new("AppY", "Act2", Trigger::combo(CMD, "H"), Scope::App, Origin::LiveMenu).bundle(Some("com.example.y"));
+        let mut multi = test_app(vec![x1.clone(), x2.clone(), y1.clone(), y2.clone()], dir.path().join("agent-multi"));
+        let bx = multi.conflict_buckets_for(&crate::agent::shortcut_id(&x1));
+        let by = multi.conflict_buckets_for(&crate::agent::shortcut_id(&y1));
+        multi.in_app_remaps.push(VerifiedRemap { plan_id: "px".into(), applied_at: 100, buckets: bx });
+        multi.in_app_remaps.push(VerifiedRemap { plan_id: "py".into(), applied_at: 101, buckets: by });
+        let x1_moved = Shortcut::new("AppX", "Act1", Trigger::combo(CMD, "J"), Scope::App, Origin::LiveMenu).bundle(Some("com.example.x"));
+        let y1_moved = Shortcut::new("AppY", "Act1", Trigger::combo(CMD, "K"), Scope::App, Origin::LiveMenu).bundle(Some("com.example.y"));
+        multi.quick.shortcuts = vec![x1_moved, x2.clone(), y1_moved.clone(), y2.clone()];
+        multi.apply();
+        assert_eq!(multi.verified_resolved_count(), 2);
+        // Undo AppX remap -> resolved drops from 2 to 1.
+        multi.in_app_remaps.retain(|r| !(r.plan_id == "px" && r.applied_at == 100));
+        multi.quick.shortcuts = vec![x1, x2, y1_moved, y2];
+        multi.apply();
+        assert_eq!(multi.verified_resolved_count(), 1);
     }
 }

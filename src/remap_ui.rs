@@ -24,6 +24,20 @@ pub enum CandidateStatus {
     Conflicts { summary: String, global: bool },
 }
 
+/// Outcome returned from `RemapUi::show` when a user applies or undoes an in-app remap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemapEvent {
+    None,
+    Applied { plan_id: String, applied_at: u64, shortcut_id: String },
+    Undone { plan_id: String, applied_at: u64 },
+}
+
+impl RemapEvent {
+    pub fn changed(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 struct ActiveRemap {
     target: Shortcut,
     shortcut_id: String,
@@ -213,7 +227,7 @@ impl RemapUi {
     }
 
     /// Render the undo/status bar and (when open) the inline remap preview card.
-    /// Returns `true` when a change was applied or undone and the caller must rescan.
+    /// Returns a `RemapEvent` when a change was applied or undone and the caller must rescan.
     #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
@@ -223,23 +237,20 @@ impl RemapUi {
         used: &HashSet<Trigger>,
         scan_gen: u64,
         scanning: bool,
-    ) -> bool {
-        let mut rescan = false;
-
-        if self.show_undo_and_status_bar(ui) {
-            rescan = true;
-        }
+    ) -> RemapEvent {
+        let mut event = self.show_undo_and_status_bar(ui);
         if self.active.is_some() {
             ui.add_space(4.0);
-            if self.show_resolver_card(ui, shortcuts, apps, used, scan_gen, scanning) {
-                rescan = true;
+            let card_event = self.show_resolver_card(ui, shortcuts, apps, used, scan_gen, scanning);
+            if card_event.changed() {
+                event = card_event;
             }
             ui.add_space(4.0);
         }
-        rescan
+        event
     }
 
-    fn show_undo_and_status_bar(&mut self, ui: &mut egui::Ui) -> bool {
+    fn show_undo_and_status_bar(&mut self, ui: &mut egui::Ui) -> RemapEvent {
         let log_state = self.last_applied();
         let (last_raw, log_err) = match log_state {
             Ok(item) => (item, None),
@@ -251,10 +262,10 @@ impl RemapUi {
                 .is_none_or(|(id, at)| id != &applied.plan.plan_id || *at != applied.applied_at)
         });
         if self.notice.is_none() && last.is_none() && log_err.is_none() {
-            return false;
+            return RemapEvent::None;
         }
         let t = th();
-        let mut rescan = false;
+        let mut event = RemapEvent::None;
         let mut dismiss_notice = false;
         let mut hide_undo: Option<(String, u64)> = None;
         let mut undo_clicked: Option<(String, u64)> = None;
@@ -341,7 +352,7 @@ impl RemapUi {
                     } else { tr::cleared_record(&p.app, &p.action) };
                     self.notice = Some((true, msg, Some(after_apply_hint(&p))));
                     self.scroll_requested = true;
-                    rescan = true;
+                    event = RemapEvent::Undone { plan_id: p.plan_id, applied_at: undone.applied_at };
                 }
                 Err(err) => {
                     self.cached_last_applied = None;
@@ -351,7 +362,7 @@ impl RemapUi {
                 }
             }
         }
-        rescan
+        event
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -363,7 +374,7 @@ impl RemapUi {
         used: &HashSet<Trigger>,
         scan_gen: u64,
         scanning: bool,
-    ) -> bool {
+    ) -> RemapEvent {
         let t = th();
         // Only let Escape close the resolver when focus is NOT in an unrelated text field (e.g. search).
         // egui's TextEdit surrenders focus on Escape before widgets below it run in the same frame,
@@ -387,7 +398,7 @@ impl RemapUi {
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.close();
-            return false;
+            return RemapEvent::None;
         }
 
         let mut close = false;
@@ -413,7 +424,7 @@ impl RemapUi {
         }
 
         let Some(act) = self.active.as_mut() else {
-            return false;
+            return RemapEvent::None;
         };
 
         card().show(ui, |ui| {
@@ -637,11 +648,11 @@ impl RemapUi {
             let alts = self.active.as_ref().map(|a| a.alternatives.clone()).unwrap_or_default();
             let cand = self.active.as_ref().and_then(|a| a.candidate.clone());
             self.open(new_target, alts, cand, apps, used);
-            return false;
+            return RemapEvent::None;
         }
         if close {
             self.close();
-            return false;
+            return RemapEvent::None;
         }
         if let Some(plan) = apply_plan {
             match self.apply_plan(&plan) {
@@ -653,7 +664,11 @@ impl RemapUi {
                     self.active = None;
                     self.notice = Some((true, msg, Some(after_apply_hint(&p))));
                     self.scroll_requested = true;
-                    return true;
+                    return RemapEvent::Applied {
+                        plan_id: p.plan_id,
+                        applied_at: done.applied_at,
+                        shortcut_id: p.shortcut_id,
+                    };
                 }
                 Err(err) => {
                     // Refresh both undo history (in case a pending recovery record was left)
@@ -668,7 +683,7 @@ impl RemapUi {
                 }
             }
         }
-        false
+        RemapEvent::None
     }
 }
 
@@ -1043,7 +1058,7 @@ mod tests {
         let run_frame = |state: &mut RemapUi, events, scanning| {
             let mut changed = false;
             let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                changed = state.show(ui, &shortcuts, &apps, &used, 1, scanning);
+                changed = state.show(ui, &shortcuts, &apps, &used, 1, scanning).changed();
             });
             out.textures_delta.clear();
             (out.platform_output.accesskit_update.unwrap().nodes, changed)
@@ -1114,7 +1129,7 @@ mod tests {
         let click = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: *undo_id, data: None };
         let mut undone = false;
         let mut out2 = ctx.run_ui(egui::RawInput { events: vec![egui::Event::AccessKitActionRequest(click)], ..Default::default() }, |ui| {
-            undone = ui_state.show(ui, &[], &[], &HashSet::new(), 1, false);
+            undone = ui_state.show(ui, &[], &[], &HashSet::new(), 1, false).changed();
         });
         out2.textures_delta.clear();
         assert!(!undone);
@@ -1242,7 +1257,7 @@ mod tests {
             let (apply_id, _) = nodes.iter().find(|(_, n)| n.label() == Some(tr::apply_change())).expect("Apply button");
             let click_apply = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: *apply_id, data: None };
             let mut out2 = ctx.run_ui(egui::RawInput { events: vec![egui::Event::AccessKitActionRequest(click_apply)], ..Default::default() }, |ui| {
-                assert!(ui_state.show(ui, std::slice::from_ref(&target), &[], &HashSet::new(), 1, false));
+                assert!(ui_state.show(ui, std::slice::from_ref(&target), &[], &HashSet::new(), 1, false).changed());
             });
             out2.textures_delta.clear();
             assert!(std::fs::read_to_string(cfg_path).unwrap().contains(expected_snippet));
@@ -1257,7 +1272,7 @@ mod tests {
             let (undo_id, _) = nodes3.iter().find(|(_, n)| n.label() == Some(tr::undo_last_remap())).expect("Undo button");
             let click_undo = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: *undo_id, data: None };
             let mut out4 = ctx.run_ui(egui::RawInput { events: vec![egui::Event::AccessKitActionRequest(click_undo)], ..Default::default() }, |ui| {
-                assert!(ui_state.show(ui, std::slice::from_ref(&target), &[], &HashSet::new(), 1, false));
+                assert!(ui_state.show(ui, std::slice::from_ref(&target), &[], &HashSet::new(), 1, false).changed());
             });
             out4.textures_delta.clear();
             assert_eq!(std::fs::read_to_string(cfg_path).unwrap(), orig);
