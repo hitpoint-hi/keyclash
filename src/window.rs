@@ -47,6 +47,35 @@ impl Drop for LookupModifierEvents {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn pick_rayconfig_file() -> Option<std::path::PathBuf> {
+    use objc2_app_kit::{NSModalResponseOK, NSOpenPanel};
+    use objc2_foundation::NSString;
+
+    let mtm = objc2::MainThreadMarker::new()?;
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setCanChooseFiles(true);
+    panel.setCanChooseDirectories(false);
+    panel.setAllowsMultipleSelection(false);
+    let title = NSString::from_str(tr::raycast_panel_title());
+    let message = NSString::from_str(tr::raycast_panel_help());
+    panel.setTitle(Some(&title));
+    panel.setMessage(Some(&message));
+    if panel.runModal() == NSModalResponseOK {
+        panel
+            .URL()
+            .and_then(|url| url.path())
+            .map(|path| std::path::PathBuf::from(path.to_string()))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn pick_rayconfig_file() -> Option<std::path::PathBuf> {
+    None
+}
+
 pub fn peek_builder(rect: Rect, wants_focus: bool) -> egui::ViewportBuilder {
     egui::ViewportBuilder::default()
         .with_title(format!("Keyclash — {}", crate::panel::NAME))

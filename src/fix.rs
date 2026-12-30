@@ -95,9 +95,22 @@ pub fn fix_for(s: &Shortcut) -> Fix {
             how: tr::fix_btt(s.display_action()),
             action: app_action(),
         },
-        Origin::AppSettings if s.bundle.as_deref() == Some(crate::launchers::RAYCAST) && s.detail.ends_with(" · raycastGlobalHotkey") => Fix {
+        Origin::AppSettings if s.bundle.as_deref() == Some(crate::launchers::RAYCAST)
+            && (s.detail.ends_with(" · raycastGlobalHotkey") || s.detail.ends_with(" · globalHotkey")) => Fix {
             label: tr::open_raycast(),
             how: tr::fix_raycast().into(),
+            action: app_action(),
+        },
+        Origin::AppSettings if s.bundle.as_deref() == Some(crate::launchers::RAYCAST)
+            && (s.detail.contains(" · raycast_hyperKey_state") || s.detail.contains(" · hyperKeyCode")) => Fix {
+            label: tr::open_raycast(),
+            how: tr::fix_raycast_hyper().into(),
+            action: app_action(),
+        },
+        Origin::AppSettings if s.bundle.as_deref() == Some(crate::launchers::RAYCAST)
+            && s.detail.starts_with(crate::launchers::raycast_import::EXPORT_DETAIL_PREFIX) => Fix {
+            label: tr::open_raycast(),
+            how: tr::fix_raycast_command(s.display_action()),
             action: app_action(),
         },
         Origin::LiveMenu | Origin::RememberedMenu | Origin::MenuFile => menu_fix(s),

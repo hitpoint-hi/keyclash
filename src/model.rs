@@ -250,8 +250,19 @@ impl Shortcut {
         self.bundle.clone().unwrap_or_else(|| self.app.clone())
     }
 
-    pub fn display_action(&self) -> &str {
-        if self.bundle.as_deref() == Some(crate::bundle::BUNDLE_ID) && self.action == "Peek at this app's shortcuts" {
+    pub fn display_action(&self) -> std::borrow::Cow<'_, str> {
+        if self.origin == Origin::AppSettings && self.bundle.as_deref() == Some(crate::launchers::RAYCAST) {
+            if self.detail.ends_with(" · raycastGlobalHotkey") || self.detail.ends_with(" · globalHotkey") {
+                return tr::open_raycast().into();
+            }
+            if self.detail.contains(" · raycast_hyperKey_state") || self.detail.contains(" · hyperKeyCode") {
+                return tr::raycast_hyper().into();
+            }
+            if self.detail.starts_with(crate::launchers::raycast_import::EXPORT_DETAIL_PREFIX) {
+                return crate::i18n::raycast_action(&self.action);
+            }
+        }
+        let title = if self.bundle.as_deref() == Some(crate::bundle::BUNDLE_ID) && self.action == "Peek at this app's shortcuts" {
             tr::peek_action()
         } else if self.origin == Origin::SystemSettings && self.bundle.as_deref() == Some(crate::sources::MACOS) {
             match self.action.as_str() {
@@ -265,11 +276,19 @@ impl Shortcut {
             }
         } else {
             &self.action
-        }
+        };
+        title.into()
     }
 
     /// Preserve scanned evidence (menu paths, keys, and file names) verbatim.
     pub fn display_detail(&self) -> std::borrow::Cow<'_, str> {
+        if self.origin == Origin::AppSettings && self.bundle.as_deref() == Some(crate::launchers::RAYCAST)
+            && let Some(rest) = self.detail.strip_prefix(crate::launchers::raycast_import::EXPORT_DETAIL_PREFIX)
+        {
+            let (date, field) = rest.split_once(" · ").unwrap_or((rest, ""));
+            let label = if field == "command" { tr::raycast_command() } else { field };
+            return format!("{}{date} · {label}", tr::raycast_export()).into();
+        }
         if let Some(context) = &self.app_context
             && let Some((source, suffix)) = self.detail.rsplit_once(" · ")
         {

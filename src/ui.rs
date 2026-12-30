@@ -252,6 +252,7 @@ pub struct AtlasApp {
     export_msg: Option<String>,
     remap_ui: crate::remap_ui::RemapUi,
     rescan_pending: bool,
+    raycast_import: crate::welcome::RaycastImportUi,
     // Menus learned in the background when an app starts.
     learn_rx: Option<mpsc::Receiver<crate::learn::LearnMsg>>,
     /// What was learned last, and when, for a short note in the header.
@@ -349,6 +350,7 @@ impl AtlasApp {
             export_msg: None,
             remap_ui: Default::default(),
             rescan_pending: false,
+            raycast_import: Default::default(),
             learn_rx: None,
             learned: None,
             last_layout_check: std::time::Instant::now(),
@@ -1674,6 +1676,22 @@ impl AtlasApp {
                         ui.label(RichText::new(tr::disk_access_optional()).size(12.5).color(t.muted));
                     });
                 }
+                if self.data.notes.iter().any(|n| n.name == "Raycast")
+                    || crate::sources::has_app(&self.data.apps, crate::launchers::RAYCAST)
+                {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(tr::raycast_import_link()).clicked() {
+                            self.raycast_import.scroll_to_import = true;
+                            self.open_settings(ui.ctx());
+                        }
+                        ui.label(
+                            RichText::new(tr::raycast_import_optional())
+                            .size(12.5)
+                            .color(t.muted),
+                        );
+                    });
+                }
             });
             ui.add_space(4.0);
             card().show(ui, |ui| {
@@ -1981,7 +1999,7 @@ fn list_markdown(rows: &[&Shortcut]) -> String {
     for s in rows {
         let works = if s.enabled { works_word(s) } else { tr::off() };
         let found = if s.estimated { format!("{} ({})", s.source_label(), tr::guess()) } else { s.source_label().to_string() };
-        out.push_str(&format!("| {} | {} | {} | {} | {} |\n", cell(&trigger_text(&s.trigger)), cell(&s.app), cell(s.display_action()), works, cell(&found)));
+        out.push_str(&format!("| {} | {} | {} | {} | {} |\n", cell(&trigger_text(&s.trigger)), cell(&s.app), cell(&s.display_action()), works, cell(&found)));
     }
     out
 }
@@ -1996,7 +2014,7 @@ fn list_csv(rows: &[&Shortcut]) -> String {
             q(&trigger_text(&s.trigger)),
             q(&typed_text(&s.trigger)),
             q(&s.app),
-            q(s.display_action()),
+            q(&s.display_action()),
             works_word(s),
             q(s.source_label()),
             if s.estimated { tr::yes() } else { tr::no() },
@@ -2808,6 +2826,7 @@ fn update_notice(ui: &mut egui::Ui, release: &crate::updates::Manifest, updates:
 
 impl AtlasApp {
     fn open_settings(&mut self, ctx: &egui::Context) {
+        self.raycast_import.invalidate_cache();
         self.settings_open = true;
         ctx.send_viewport_cmd_to(settings_viewport(), egui::ViewportCommand::Focus);
         ctx.request_repaint();
@@ -2833,12 +2852,12 @@ impl AtlasApp {
             });
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(th().bg).inner_margin(egui::Margin::symmetric(20, 14)))
-                .show(ui, |ui| change = crate::welcome::settings_content(ui, self.screenshot.is_none(), &self.updates));
+                .show(ui, |ui| change = crate::welcome::settings_content(ui, self.screenshot.is_none(), &self.updates, &mut self.raycast_import));
         });
         match change {
             crate::welcome::Change::CheckForUpdates => self.updates.check(crate::updates::Check::Manual, ctx, settings_viewport()),
             crate::welcome::Change::InstallUpdate => self.updates.start_install(ctx, settings_viewport()),
-            crate::welcome::Change::ScanAgain if !self.scanning => self.start_scan(ctx),
+            crate::welcome::Change::ScanAgain => self.request_rescan(ctx),
             crate::welcome::Change::ShowWelcome => {
                 self.welcome_count = crate::settings::get().count_keys;
                 self.show_welcome = true;
@@ -2848,6 +2867,7 @@ impl AtlasApp {
             _ => {}
         }
         if close {
+            self.raycast_import.clear_secret(ctx);
             self.settings_open = false;
         }
     }
@@ -2915,11 +2935,15 @@ impl eframe::App for AtlasApp {
         self.poll_learn();
         self.poll_hotkey(ctx);
         self.updates.receive();
+        if self.raycast_import.poll(ctx) {
+            self.rescan_pending = true;
+        }
         if self.rescan_pending && !self.scanning {
             self.rescan_pending = false;
             self.start_scan(ctx);
         }
         if self.updates.take_relaunch() {
+            self.raycast_import.clear_secret(ctx);
             self.settings_open = false;
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
             return;
@@ -2970,7 +2994,7 @@ impl eframe::App for AtlasApp {
             if self.settings_open {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(th().bg).inner_margin(egui::Margin::symmetric(20, 14)))
-                    .show(ui, |ui| { crate::welcome::settings_content(ui, false, &self.updates); });
+                    .show(ui, |ui| { crate::welcome::settings_content(ui, false, &self.updates, &mut self.raycast_import); });
                 return;
             }
             if let Some(p) = self.panel.as_mut() {
@@ -3449,6 +3473,7 @@ mod tests {
             export_msg: None,
             remap_ui: crate::remap_ui::RemapUi::with_test_storage(storage),
             rescan_pending: false,
+            raycast_import: Default::default(),
             learn_rx: None,
             learned: None,
             last_layout_check: std::time::Instant::now(),
@@ -3581,9 +3606,22 @@ mod tests {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(20, 14)))
                     .show(ui, |ui| {
-                        crate::welcome::settings_content(ui, false, &app.updates);
+                        crate::welcome::settings_content(ui, false, &app.updates, &mut app.raycast_import);
                     });
             });
+            // The import card can be below the fold, but neither row should overflow
+            // the Settings card, even with the longest translated button labels.
+            for (first, second) in [
+                (tr::raycast_choose(), tr::raycast_path()),
+                (tr::raycast_password(), tr::raycast_import()),
+            ] {
+                let bounds = |label: &str| {
+                    nodes.iter().find(|n| n.label() == Some(label))
+                        .unwrap_or_else(|| panic!("{pref:?}: missing {label}")).bounds().unwrap()
+                };
+                let (a, b) = (bounds(first), bounds(second));
+                assert!(a.x0 >= 36. && a.x1 <= b.x0 && b.x1 <= 524., "{pref:?}: {first} {a:?}, {second} {b:?}");
+            }
             let picker = nodes
                 .iter()
                 .find(|n| n.role() == Role::ComboBox)

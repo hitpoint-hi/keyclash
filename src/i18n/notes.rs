@@ -87,7 +87,21 @@ pub fn source_note_status(status: &str) -> Cow<'_, str> {
         {
             return Cow::Borrowed(tr::raycast_missing());
         }
+        "Read launcher preferences and imported Raycast export." => return Cow::Borrowed(tr::raycast_both()),
+        "Read imported Raycast export. Live databases are encrypted." => return Cow::Borrowed(tr::raycast_snapshot()),
         _ => {}
+    }
+    if let Some(date) = status
+        .strip_prefix("Read launcher preferences and imported Raycast export (")
+        .and_then(|s| s.strip_suffix(")."))
+    {
+        return Cow::Owned(tr::raycast_both_dated(date));
+    }
+    if let Some(date) = status
+        .strip_prefix("Read imported Raycast export (")
+        .and_then(|s| s.strip_suffix("). Live databases are encrypted."))
+    {
+        return Cow::Owned(tr::raycast_snapshot_dated(date));
     }
     if let Some(err) = status
         .strip_prefix("Could not read BetterTouchTool configuration directory (")

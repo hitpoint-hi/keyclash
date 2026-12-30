@@ -550,7 +550,7 @@ fn row(ui: &mut egui::Ui, v: &RowsView, i: usize, row_h: f32, cap_size: f32) -> 
         t.text
     };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::click());
-    let action = if e.other_tool { format!("{} — {}", s.app, s.display_action()) } else { s.display_action().to_owned() };
+    let action = if e.other_tool { format!("{} — {}", s.app, s.display_action()) } else { s.display_action().into_owned() };
     let spoken = {
         let mut w = format!("{action}, {}", crate::keys::spoken_trigger(&s.trigger));
         if let Some(k) = taker {
