@@ -23,7 +23,7 @@ Keyclash is a free, MIT-licensed Mac utility for Apple Silicon and Intel. It is 
 
 ## Install
 
-The current release is **v0.1.8**. It runs on macOS 11 or later. The universal app supports Apple Silicon and Intel, is signed with an Apple Developer ID, and is notarized by Apple. Testing so far covers one Apple Silicon Mac on macOS 27.
+The current release is **v0.1.9**. It runs on macOS 11 or later. The universal app supports Apple Silicon and Intel, is signed with an Apple Developer ID, and is notarized by Apple. Testing so far covers one Apple Silicon Mac on macOS 27.
 
 **Homebrew**
 
@@ -69,6 +69,14 @@ If you upgrade from 0.1.0, macOS may ask for Accessibility permission again beca
 - Menu files inside app bundles, shortcuts found in Electron app code, and live menus of open apps with Accessibility permission. Keyclash can reuse previously read menus for the same installed app version.
 
 **Where we looked** shows the scan results for each source. A shortcut assignment can exist even when the app or action is inactive.
+
+### New in v0.1.9
+
+- **Resolve conflicts in Keyclash.** Pick a free key, preview the change, and remap a supported shortcut. You can undo it in one click. [#38](https://github.com/hitpoint-hi/keyclash/pull/38)
+- **Eight languages.** The Mac app follows your macOS language settings or lets you choose English, 简体中文, 繁體中文, 日本語, 한국어, Español, Deutsch, or Français. [#41](https://github.com/hitpoint-hi/keyclash/pull/41)
+- **More Raycast shortcuts.** Keyclash detects double-tap modifiers and Hyper Key. You can also import a `.rayconfig` export to check command and extension hotkeys. [#37](https://github.com/hitpoint-hi/keyclash/pull/37)
+- **All clear.** The Conflicts tab shows a quiet confirmation when a complete scan finds no conflicts. [#39](https://github.com/hitpoint-hi/keyclash/pull/39)
+- **Adaptive Dock icon.** macOS now adjusts the Keyclash icon to match your Dock appearance. [#36](https://github.com/hitpoint-hi/keyclash/pull/36)
 
 ### New in v0.1.8
 
