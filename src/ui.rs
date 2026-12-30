@@ -724,7 +724,7 @@ impl AtlasApp {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 ui.label(semi("Keyclash").size(18.0).color(t.text));
-                let subtitle = tr::inventory_summary(num(self.enabled_shortcuts), self.scanned_apps);
+                let subtitle = tr::inventory_summary(num(self.enabled_shortcuts), num(self.scanned_apps));
                 ui.label(RichText::new(subtitle).size(12.5).color(t.muted));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -995,29 +995,11 @@ impl AtlasApp {
             let visible = self.visible_conflicts();
             if visible.is_empty() {
                 if self.scanning {
-                    empty(
-                        ui,
-                        pick("Checking for conflicts…", "正在检查冲突…"),
-                        pick("Keyclash is still reading app code and live menus.", "Keyclash 仍在读取应用代码和实时菜单。"),
-                    );
+                    empty(ui, tr::checking_conflicts(), tr::scanning());
                 } else if self.enabled_shortcuts == 0 && self.is_unfiltered_real_view() {
-                    empty(
-                        ui,
-                        pick("No enabled shortcuts found.", "未找到已启用的快捷键。"),
-                        pick(
-                            "Check Accessibility or Full Disk Access under Where we looked, then click Scan again.",
-                            "请在“扫描来源”中检查辅助功能或完全磁盘访问权限，然后点击“重新扫描”。",
-                        ),
-                    );
+                    empty(ui, tr::no_enabled_shortcuts(), &tr::check_scan_permissions(tr::sources(), tr::scan_again()));
                 } else if self.has_incomplete_menus() && self.is_unfiltered_real_view() {
-                    empty(
-                        ui,
-                        pick("Some app menus were only partially read.", "部分应用菜单仅完成部分读取。"),
-                        pick(
-                            "Focus those apps or click Scan again so Keyclash can verify all menu shortcuts.",
-                            "请切换到相关应用或点击“重新扫描”，以便 Keyclash 验证全部菜单快捷键。",
-                        ),
-                    );
+                    empty(ui, tr::partial_menus(), &tr::verify_menu_shortcuts(tr::scan_again()));
                 } else if self.is_clean_slate_conflicts() {
                     let total_real = Self::real_conflict_count(&self.conflicts);
                     let resolved = self.verified_resolved_count();
@@ -1036,11 +1018,7 @@ impl AtlasApp {
                         open_keyboard = true;
                     }
                 } else {
-                    empty(
-                        ui,
-                        pick("No conflicts match these filters.", "没有符合当前筛选条件的冲突。"),
-                        pick("Include inactive conflicts to inspect closed tools, choose another kind, or clear the filter box.", "可勾选“包含未运行工具的潜在冲突”、切换其他类型，或清空筛选框。"),
-                    );
+                    empty(ui, tr::no_conflicts(), tr::adjust_conflict_filters());
                 }
                 return;
             }
@@ -1985,13 +1963,13 @@ fn conflicts_victory_state(
                         p.line_segment([check[1], check[2]], egui::Stroke::new(2.0, t.good));
 
                         ui.add_space(4.0);
-                        pill(ui, pick("All clear", "全部无冲突"), t.good);
+                        pill(ui, tr::all_clear(), t.good);
                         ui.add_space(2.0);
 
                         let headline = if inactive_only == 0 {
-                            pick("0 conflicts remaining", "剩余 0 个冲突")
+                            tr::zero_conflicts()
                         } else {
-                            pick("0 active conflicts remaining", "当前剩余 0 个生效冲突")
+                            tr::zero_active_conflicts()
                         };
                         let heading_resp = ui.label(semi(headline).size(17.0).color(t.text));
                         ui.ctx().accesskit_node_builder(heading_resp.id, |n| {
@@ -2001,58 +1979,31 @@ fn conflicts_victory_state(
                         });
 
                         ui.add_space(2.0);
-                        let s_word = if shortcuts == 1 { "shortcut" } else { "shortcuts" };
-                        let a_word = if apps == 1 { "app" } else { "apps" };
-                        let summary = if resolved > 0 {
-                            if is_zh() {
-                                format!(
-                                    "本次已解决 {} 个冲突 · 已检查 {} 个应用的 {} 个快捷键",
-                                    num(resolved),
-                                    num(apps),
-                                    num(shortcuts)
-                                )
-                            } else {
-                                format!(
-                                    "{} conflict{} resolved · {} {s_word} across {} {a_word} checked",
-                                    num(resolved),
-                                    if resolved == 1 { "" } else { "s" },
-                                    num(shortcuts),
-                                    num(apps)
-                                )
-                            }
-                        } else if inactive_only == 0 {
-                            if is_zh() {
-                                format!("已检查 {} 个应用的 {} 个快捷键，未发现冲突。", num(apps), num(shortcuts))
-                            } else {
-                                format!("{} {s_word} across {} {a_word} checked — no clashes found.", num(shortcuts), num(apps))
-                            }
-                        } else if is_zh() {
-                            format!("已检查 {} 个应用的 {} 个快捷键，未发现当前生效冲突。", num(apps), num(shortcuts))
-                        } else {
-                            format!(
-                                "{} {s_word} across {} {a_word} checked — no active clashes found.",
-                                num(shortcuts),
-                                num(apps)
-                            )
+                        let checked = match (shortcuts, apps) {
+                            (1, 1) => tr::checked_one_shortcut().to_owned(),
+                            (_, 1) => tr::checked_one_app(num(shortcuts)),
+                            _ => tr::checked_apps(num(shortcuts), num(apps)),
+                        };
+                        let summary = match resolved {
+                            0 if inactive_only == 0 => tr::no_clashes_found(checked),
+                            0 => tr::no_active_clashes_found(checked),
+                            1 => tr::one_conflict_resolved(checked),
+                            _ => tr::conflicts_resolved(num(resolved), checked),
                         };
                         ui.add(egui::Label::new(RichText::new(summary).size(12.5).color(t.text2)).wrap());
 
                         if inactive_only > 0 {
                             ui.add_space(2.0);
-                            let caveat = if is_zh() {
-                                format!("未运行工具中存在 {} 个潜在冲突 — 勾选上方“包含未运行工具的潜在冲突”可查看。", num(inactive_only))
+                            let caveat = if inactive_only == 1 {
+                                tr::one_inactive_conflict(tr::include_inactive())
                             } else {
-                                format!(
-                                    "{} potential conflict{} in closed tools — enable “Include inactive conflicts” to inspect.",
-                                    num(inactive_only),
-                                    if inactive_only == 1 { "" } else { "s" }
-                                )
+                                tr::inactive_conflicts(num(inactive_only), tr::include_inactive())
                             };
                             ui.add(egui::Label::new(RichText::new(caveat).size(11.5).color(t.muted)).wrap());
                         }
 
                         ui.add_space(8.0);
-                        let btn = egui::Button::new(medium(pick("Explore Keyboard map", "查看键盘视图")).size(12.5));
+                        let btn = egui::Button::new(medium(tr::explore_keyboard()).size(12.5));
                         let resp = ui.add(btn);
                         if resp.gained_focus() {
                             ui.scroll_to_rect_animation(
@@ -4112,6 +4063,39 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_can_reach_and_open_the_map_from_the_localized_clean_slate() {
+        use crate::i18n::{Lang, with_test_lang};
+        let _guard = with_test_lang(Lang::Fr);
+        let dir = tempfile::tempdir().unwrap();
+        let shortcut = Shortcut::new("Notes", "New Note", Trigger::combo(CMD, "N"), Scope::App, Origin::AppSettings);
+        let mut app = test_app(vec![shortcut], dir.path().join("agent"));
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::setup(&ctx, Some(theme::Pref::Dark));
+        let mut frame = |key: Option<egui::Key>| {
+            let events = key.into_iter().map(|key| egui::Event::Key {
+                key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+            }).collect();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 560.))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.draw_main_ui(ui));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.unwrap()
+        };
+        let tree = frame(None);
+        let (button, _) = tree.nodes.iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some("Afficher le clavier"))
+            .expect("localized Keyboard map button");
+        assert!((0..tree.nodes.len()).any(|_| frame(Some(egui::Key::Tab)).focus == *button),
+            "Tab never reached the Keyboard map button");
+        frame(Some(egui::Key::Enter));
+        assert!(app.tab == Tab::Keyboard);
+    }
+
+    #[test]
     fn zero_conflicts_victory_state_shows_resolved_count_fits_900x560_and_opens_keyboard_map() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("aerospace.toml");
@@ -4162,6 +4146,41 @@ mod tests {
         theme::setup(&ctx, Some(theme::Pref::Light));
         ctx.enable_accesskit();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 560.0));
+        // Render the same resolved state with Undo visible and the actual localized filter name.
+        // Two frames let egui settle wrapping after the language and font change.
+        for pref in crate::i18n::LanguagePref::ALL.into_iter().skip(1) {
+            use crate::i18n::{Lang, resolve_with, with_test_lang};
+            use egui::accesskit::{Live, Role};
+            let _guard = with_test_lang(resolve_with(pref, Lang::En));
+            theme::set_language_fonts(&ctx);
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            ctx.run_ui(input.clone(), |ui| app.draw_main_ui(ui)).textures_delta.clear();
+            let mut out = ctx.run_ui(input, |ui| app.draw_main_ui(ui));
+            out.textures_delta.clear();
+            let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+            let find = |text: &str| {
+                nodes.iter()
+                    .map(|(_, node)| node)
+                    .find(|n| n.label() == Some(text) || n.value() == Some(text))
+                    .unwrap_or_else(|| panic!("{pref:?}: missing {text}"))
+            };
+            let heading = find(tr::zero_active_conflicts());
+            assert_eq!(heading.role(), Role::Heading);
+            assert_eq!(heading.level(), Some(2));
+            assert_eq!(heading.live(), Some(Live::Polite));
+            let button = find(tr::explore_keyboard());
+            assert_eq!(button.role(), Role::Button);
+            let summary = find(&tr::one_conflict_resolved(tr::checked_apps(4, 4)));
+            let caveat = find(&tr::one_inactive_conflict(tr::include_inactive()));
+            let mut bottom = 0.;
+            for node in [find(tr::all_clear()), heading, summary, caveat, button] {
+                let b = node.bounds().unwrap();
+                assert!(b.x0 >= 20. && b.x1 <= 880. && b.y0 >= bottom && b.y1 <= 546.,
+                    "{pref:?}: clipped or overlapping victory content {b:?} after {bottom}");
+                bottom = b.y1;
+            }
+        }
+        theme::set_language_fonts(&ctx);
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             app.draw_main_ui(ui);
         });
