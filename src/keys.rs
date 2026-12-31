@@ -97,7 +97,7 @@ pub fn mods_from_carbon(flags: i64) -> u8 {
 /// AXMenuItemCmdModifiers bits to NSEvent flags.
 /// 1 -> shift 0x20000, 2 -> option 0x80000, 4 -> control 0x40000,
 /// 8 clear -> command 0x100000, 16 with a value of 24 or more -> fn 0x800000.
-pub fn ax_menu_to_nsevent(bits: i64) -> i64 {
+fn ax_menu_to_nsevent(bits: i64) -> i64 {
     let mut f = 0;
     if bits & 1 != 0 { f |= NS_SHIFT; }
     if bits & 2 != 0 { f |= NS_OPTION; }
@@ -112,7 +112,7 @@ pub fn mods_from_ax_menu(bits: i64) -> u8 {
 }
 
 /// A symbol that needs Shift on a US keyboard, as the key it sits on ("?" is on "/").
-pub fn unshifted(key: &str) -> Option<&'static str> {
+fn unshifted(key: &str) -> Option<&'static str> {
     Some(match key {
         "?" => "/", "+" => "=", "{" => "[", "}" => "]", ":" => ";", "\"" => "'",
         "<" => ",", ">" => ".", "~" => "`", "|" => "\\", "_" => "-",
@@ -324,27 +324,14 @@ pub fn normalize_key(raw: &str) -> String {
 }
 
 /// A modifier word in a config file, to modifier bits.
-/// skhd modifier words and their NSEvent flags.
-pub const SKHD_MODIFIERS: [(&str, i64); 15] = [
-    ("shift", 0x20000), ("lshift", 0x20000), ("rshift", 0x20000),
-    ("ctrl", 0x40000), ("lctrl", 0x40000), ("rctrl", 0x40000),
-    ("cmd", 0x100000), ("lcmd", 0x100000), ("rcmd", 0x100000),
-    ("alt", 0x80000), ("lalt", 0x80000), ("ralt", 0x80000),
-    ("fn", 8388608), ("hyper", 1966080), ("meh", 917504),
-];
-
 pub fn modifier_word(w: &str) -> Option<u8> {
     let raw = w.trim().to_lowercase();
-    if let Some((_, f)) = SKHD_MODIFIERS.iter().find(|(n, _)| *n == raw) {
-        return Some(mods_from_nsevent(*f));
-    }
-    let l = raw;
-    let l = l.trim_start_matches("left_").trim_start_matches("right_").trim_start_matches("left").trim_start_matches("right");
+    let l = raw.trim_start_matches("left_").trim_start_matches("right_").trim_start_matches("left").trim_start_matches("right");
     match l {
-        "cmd" | "command" | "super" | "meta" | "cmdorctrl" | "commandorcontrol" => Some(CMD),
-        "shift" => Some(SHIFT),
-        "alt" | "opt" | "option" | "altgr" => Some(OPT),
-        "ctrl" | "control" => Some(CTRL),
+        "cmd" | "lcmd" | "rcmd" | "command" | "super" | "meta" | "cmdorctrl" | "commandorcontrol" => Some(CMD),
+        "shift" | "lshift" | "rshift" => Some(SHIFT),
+        "alt" | "lalt" | "ralt" | "opt" | "option" | "altgr" => Some(OPT),
+        "ctrl" | "lctrl" | "rctrl" | "control" => Some(CTRL),
         "fn" | "function" | "globe" => Some(FN),
         "hyper" => Some(CMD | SHIFT | OPT | CTRL),
         "meh" => Some(SHIFT | OPT | CTRL),
@@ -408,7 +395,7 @@ pub fn key_symbol(key: &str) -> String {
 
 /// The text on a key cap. Page Up, Page Down, Home and End read as words: their macOS symbols
 /// (⇞ ⇟ ↖ ↘) are too small to read at list size. Stored text keeps the symbols (`key_symbol`).
-pub fn cap_label(key: &str) -> String {
+fn cap_label(key: &str) -> String {
     match key {
         "Page Up" => "PgUp".into(),
         "Page Down" => "PgDn".into(),
@@ -511,23 +498,34 @@ struct Typed {
 }
 
 /// A key name the lookup understands: one character, a named key, F1-F20, or a keypad key.
-pub fn is_key_word(raw: &str) -> bool {
+fn is_key_word(raw: &str) -> bool {
     let t = raw.trim();
     if t.chars().count() == 1 {
         return true;
     }
     let low: String = t.to_lowercase().chars().filter(|c| !c.is_whitespace() && *c != '_').collect();
-    if low.strip_prefix('f').is_some_and(|n| !n.is_empty() && n.len() <= 2 && n.chars().all(|c| c.is_ascii_digit())) {
-        return true;
+    if let Some(n) = low.strip_prefix('f')
+        && !n.is_empty()
+        && n.chars().all(|c| c.is_ascii_digit())
+    {
+        return !n.starts_with('0') && n.parse::<u8>().is_ok_and(|num| (1..=20).contains(&num));
     }
-    if low.starts_with("keypad") || low.strip_prefix("num").is_some_and(|n| n.len() == 1 && n.chars().all(|c| c.is_ascii_digit())) {
+    if let Some(n) = low.strip_prefix("keypad") {
+        return matches!(
+            n,
+            "enter" | "." | "*" | "+" | "/" | "-" | "=" | "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+        );
+    }
+    if low.strip_prefix("num").is_some_and(|n| n.len() == 1 && n.chars().all(|c| c.is_ascii_digit())) {
         return true;
     }
     // A named key changes its spelling in `normalize_key`, or is one of the names that stay the same.
     let mut c = t.chars();
     let title = c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default();
     let n = normalize_key(t);
-    n != title || ["Left", "Right", "Up", "Down", "Return", "Space", "Tab", "Escape", "Delete", "Home", "End", "Help"].contains(&n.as_str())
+    n != title
+        || ["Left", "Right", "Up", "Down", "Return", "Space", "Tab", "Escape", "Delete", "Home", "End", "Help", "Clear"]
+            .contains(&n.as_str())
 }
 
 fn scan_typed(input: &str) -> Typed {
@@ -818,5 +816,15 @@ mod tests {
         assert_eq!(mods_from_nsevent(1572864), OPT | CMD);
         assert_eq!(mods_from_nsevent(786432), CTRL | OPT);
         assert_eq!(mods_from_nsevent(1179648), SHIFT | CMD);
+    }
+
+    #[test]
+    fn key_word_validates_clear_function_keys_and_keypad_keys() {
+        for valid in ["Clear", "clear", "F1", "f12", "F20", "Keypad 0", "keypadenter", "keypad+", "num5"] {
+            assert!(is_key_word(valid), "expected valid key word: {valid}");
+        }
+        for invalid in ["f0", "f01", "f21", "f99", "keypadbanana", "keypad", "banana"] {
+            assert!(!is_key_word(invalid), "expected invalid key word: {invalid}");
+        }
     }
 }

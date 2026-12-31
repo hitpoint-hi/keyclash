@@ -87,7 +87,7 @@ fn modifier_bit(name: &str) -> Option<u8> {
     })
 }
 
-fn input_modifiers(modifiers: egui::Modifiers) -> u8 {
+pub(crate) fn input_modifiers(modifiers: egui::Modifiers) -> u8 {
     let mut mods = 0;
     for (on, bit) in [(modifiers.ctrl, CTRL), (modifiers.alt, OPT), (modifiers.shift, SHIFT), (modifiers.mac_cmd || modifiers.command, CMD)] {
         if on { mods |= bit; }
@@ -645,8 +645,9 @@ impl KeyboardMap {
                     }
                     for (app, mut items) in by_app {
                         items.sort_by(|a, b| a.trigger.cmp(&b.trigger).then_with(|| a.action.cmp(&b.action)));
+                        let bundle = items.iter().find_map(|s| s.bundle.as_deref());
                         ui.horizontal(|ui| {
-                            crate::icons::show(ui, None, &app, 16.0);
+                            crate::icons::show(ui, bundle, &app, 16.0);
                             ui.label(overline(&app));
                         });
                         for s in items {
@@ -680,7 +681,7 @@ impl KeyboardMap {
 }
 
 /// Modifiers select the map's contents. They must not turn its wheel events into zoom or horizontal scrolling.
-pub fn prepare_scroll(input: &mut egui::RawInput) {
+fn prepare_scroll(input: &mut egui::RawInput) {
     for event in &mut input.events {
         if let egui::Event::MouseWheel { modifiers, delta, .. } = event {
             // macOS can already put Shift-scroll on the horizontal axis.

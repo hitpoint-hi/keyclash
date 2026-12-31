@@ -246,7 +246,6 @@ mod tests {
         }
         let per_pass = t.elapsed() / 100;
         assert!(per_pass < Duration::from_millis(1), "one pass took {per_pass:?}");
-        eprintln!("one quiet pass: {per_pass:?}");
     }
 
     #[test]

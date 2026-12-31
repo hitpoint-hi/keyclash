@@ -153,8 +153,20 @@ pub fn update(change: impl FnOnce(&mut Settings)) {
         change(&mut g);
         PANEL_FLAG.store(g.panel_key.flag(), Ordering::Relaxed);
         crate::i18n::apply_saved(g.language);
-        if let Ok(b) = serde_json::to_vec_pretty(&*g) {
-            let _ = crate::sources::write_atomic(&path(), &b);
+        let p = path();
+        match serde_json::to_vec_pretty(&*g) {
+            Ok(b) => {
+                if let Err(e) = crate::sources::write_atomic(&p, &b) {
+                    let msg = format!("keyclash: could not save {}: {e}", p.display());
+                    eprintln!("{msg}");
+                    crate::hotkey::log(&msg);
+                }
+            }
+            Err(e) => {
+                let msg = format!("keyclash: could not encode {}: {e}", p.display());
+                eprintln!("{msg}");
+                crate::hotkey::log(&msg);
+            }
         }
     }
 }

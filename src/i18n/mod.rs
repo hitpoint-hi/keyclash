@@ -209,7 +209,7 @@ fn locale_pref(tag: &str) -> Option<LanguagePref> {
     }
 }
 
-pub fn lang_from_locale_tags<S: AsRef<str>>(tags: &[S]) -> Lang {
+fn lang_from_locale_tags<S: AsRef<str>>(tags: &[S]) -> Lang {
     tags.iter()
         .find_map(|tag| locale_pref(tag.as_ref()))
         .map_or(Lang::En, |pref| resolve_with(pref, Lang::En))
@@ -246,12 +246,12 @@ pub fn forced_pref_from_args(args: &[String], env_value: Option<&str>) -> Result
 }
 
 #[cfg(test)]
-pub fn detect_system_lang() -> Lang {
+fn detect_system_lang() -> Lang {
     Lang::En
 }
 
 #[cfg(not(test))]
-pub fn detect_system_lang() -> Lang {
+fn detect_system_lang() -> Lang {
     let mut tags = macos_preferred_languages();
     for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Ok(val) = std::env::var(var)

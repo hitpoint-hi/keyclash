@@ -49,13 +49,10 @@ unsafe extern "C" {
     fn CFRelease(cf: CFTypeRef);
     fn CFArrayGetCount(a: CFArrayRef) -> CFIndex;
     fn CFArrayGetValueAtIndex(a: CFArrayRef, i: CFIndex) -> CFTypeRef;
-    fn CFStringGetLength(s: CFStringRef) -> CFIndex;
-    fn CFStringGetCString(s: CFStringRef, buf: *mut i8, size: CFIndex, enc: u32) -> bool;
     fn CFDataGetBytePtr(d: CFTypeRef) -> *const u8;
     fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> u8;
 }
 
-const UTF8: u32 = 0x0800_0100;
 /// kUCKeyActionDisplay: the character to show for a key, without a key-down or key-up.
 const ACTION_DISPLAY: u16 = 3;
 /// kUCKeyTranslateNoDeadKeysMask: a dead key gives its own character.
@@ -91,21 +88,6 @@ pub fn key_name(typed: &str) -> Option<String> {
     Some(c.to_uppercase().to_string())
 }
 
-unsafe fn string_of(s: CFStringRef) -> Option<String> {
-    unsafe {
-        if s.is_null() {
-            return None;
-        }
-        let cap = CFStringGetLength(s) * 4 + 1;
-        let mut buf = vec![0i8; cap as usize];
-        if !CFStringGetCString(s, buf.as_mut_ptr(), cap, UTF8) {
-            return None;
-        }
-        let bytes: Vec<u8> = buf.iter().take_while(|&&b| b != 0).map(|&b| b as u8).collect();
-        String::from_utf8(bytes).ok()
-    }
-}
-
 /// Read a layout from a macOS input source. None for an input source without key data (an input method).
 unsafe fn read(source: CFTypeRef) -> Option<Layout> {
     unsafe {
@@ -136,8 +118,8 @@ unsafe fn read(source: CFTypeRef) -> Option<Layout> {
             keys.insert(code, name);
         }
         Some(Layout {
-            id: string_of(TISGetInputSourceProperty(source, kTISPropertyInputSourceID)).unwrap_or_default(),
-            name: string_of(TISGetInputSourceProperty(source, kTISPropertyLocalizedName)).unwrap_or_default(),
+            id: crate::ax::cf_string(TISGetInputSourceProperty(source, kTISPropertyInputSourceID)).unwrap_or_default(),
+            name: crate::ax::cf_string(TISGetInputSourceProperty(source, kTISPropertyLocalizedName)).unwrap_or_default(),
             keys,
             shifted,
         })
@@ -151,7 +133,7 @@ pub fn current_id() -> Option<String> {
         if source.is_null() {
             return None;
         }
-        let id = string_of(TISGetInputSourceProperty(source, kTISPropertyInputSourceID));
+        let id = crate::ax::cf_string(TISGetInputSourceProperty(source, kTISPropertyInputSourceID));
         CFRelease(source);
         id
     }
@@ -187,8 +169,8 @@ pub fn read_named(text: &str) -> Option<Layout> {
             if kind.is_null() || CFEqual(kind, kTISTypeKeyboardLayout) == 0 {
                 continue;
             }
-            let name = string_of(TISGetInputSourceProperty(source, kTISPropertyLocalizedName)).unwrap_or_default().to_lowercase();
-            let id = string_of(TISGetInputSourceProperty(source, kTISPropertyInputSourceID)).unwrap_or_default().to_lowercase();
+            let name = crate::ax::cf_string(TISGetInputSourceProperty(source, kTISPropertyLocalizedName)).unwrap_or_default().to_lowercase();
+            let id = crate::ax::cf_string(TISGetInputSourceProperty(source, kTISPropertyInputSourceID)).unwrap_or_default().to_lowercase();
             if name == want || id == want {
                 exact = read(source);
                 break;

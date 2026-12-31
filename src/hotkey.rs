@@ -10,10 +10,10 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 /// Longest gap between the two presses: 0.5 s, measured from the first press.
-pub const KEY_BETWEEN_DELAY: f64 = 0.5;
+const KEY_BETWEEN_DELAY: f64 = 0.5;
 /// 0.5 s: how long the second press is held
 /// before the panel shows.
-pub const KEY_HOLDING_DELAY: f64 = 0.5;
+const KEY_HOLDING_DELAY: f64 = 0.5;
 /// Poll interval of the modifier state.
 const POLL: Duration = Duration::from_millis(12);
 /// Wait between checks while the event tap runs and no double press is in progress.
@@ -117,7 +117,9 @@ fn counts_as_target(app: &FrontApp) -> bool {
 /// When this app becomes active itself, it gives focus back to the other active app.
 pub fn give_focus_back(app: &FrontApp) {
     if front_app().is_some_and(|f| is_self(&f)) {
-        let _ = Command::new("/usr/bin/open").args(["-b", &app.bundle]).spawn();
+        if let Err(e) = Command::new("/usr/bin/open").args(["-b", &app.bundle]).spawn() {
+            log(&format!("give_focus_back: could not activate {}: {e}", app.bundle));
+        }
     }
 }
 
@@ -131,6 +133,10 @@ fn keycode_for(key: &str) -> Option<u16> {
 /// The use counter does not count them. Needs the Accessibility permission. False when the keys
 /// cannot be typed (a modifier-only trigger, or a key with no key code).
 pub fn post_keys(t: &crate::model::Trigger, pid: Option<i32>) -> bool {
+    if !crate::ax::is_trusted() {
+        log("post_keys: Accessibility permission not granted");
+        return false;
+    }
     let crate::model::Trigger::Combo { mods, key } = t else { return false };
     let Some(code) = keycode_for(key) else { return false };
     let flags = crate::keys::mods_to_nsevent(*mods) as u64;
@@ -193,6 +199,11 @@ pub fn listener_state() -> ListenerState {
         n if n == ListenerState::InputMonitoringDenied as u8 => ListenerState::InputMonitoringDenied,
         _ => ListenerState::Waiting,
     }
+}
+
+pub(crate) fn mark_listener_off() {
+    use std::sync::atomic::Ordering::Release;
+    LISTENER.store(ListenerState::Off as u8, Release);
 }
 
 fn set_listener_state(state: ListenerState, ctx: &eframe::egui::Context) {
@@ -338,6 +349,11 @@ extern "C" fn tap_callback(
             let _ = tap.tx.send(Obs::Click);
         }
         TAP_DISABLED_BY_TIMEOUT | TAP_DISABLED_BY_USER => {
+            log(if etype == TAP_DISABLED_BY_TIMEOUT {
+                "event tap disabled by timeout; re-enabling"
+            } else {
+                "event tap disabled by user input; re-enabling"
+            });
             unsafe { CGEventTapEnable(tap.port, true) };
         }
         _ => {}
@@ -431,7 +447,7 @@ fn last_other() -> &'static std::sync::Mutex<Option<FrontApp>> {
 
 /// The last app in front that is not Keyclash.
 pub fn last_other_app() -> Option<FrontApp> {
-    last_other().lock().ok().and_then(|g| g.clone())
+    last_other().lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// The app the panel is for: the app in front now,
@@ -439,13 +455,13 @@ pub fn last_other_app() -> Option<FrontApp> {
 pub fn target_app() -> Option<FrontApp> {
     match front_app() {
         Some(f) if counts_as_target(&f) => {
-            *last_other().lock().unwrap() = Some(f.clone());
+            *last_other().lock().unwrap_or_else(|e| e.into_inner()) = Some(f.clone());
             Some(f)
         }
         _ => last_other_app().or_else(|| {
             // Nothing recorded yet (Keyclash was in front since it started): take the app behind it.
             let f = first_visible_target()?;
-            *last_other().lock().unwrap() = Some(f.clone());
+            *last_other().lock().unwrap_or_else(|e| e.into_inner()) = Some(f.clone());
             Some(f)
         }),
     }
@@ -480,7 +496,7 @@ pub fn start(tx: Sender<HotkeyMsg>, ctx: eframe::egui::Context, panel_open: std:
     std::thread::spawn(move || loop {
         if let Some(f) = front_app() {
             if counts_as_target(&f) {
-                *last_other().lock().unwrap() = Some(f);
+                *last_other().lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
             }
         }
         std::thread::sleep(FRONT_APP_CHECK);
@@ -587,7 +603,7 @@ pub enum Action {
 }
 
 /// The double-press rule on its own, so it can be tested without a keyboard.
-pub struct Detector {
+struct Detector {
     pub flags: i64,
     /// The NSEvent flag of the modifier key that opens the panel. 0: no key opens it.
     pub key: i64,

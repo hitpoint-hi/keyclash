@@ -300,7 +300,7 @@ fn read_aerospace(binding: &str, by_position: bool) -> Option<Trigger> {
 // ------------------------------------------------------------------ text edits
 
 /// Change one AeroSpace binding key in `[mode.<mode>.binding]`.
-pub fn edit_aerospace(text: &str, mode: &str, old_key: &str, new_key: &str) -> Result<String, String> {
+fn edit_aerospace(text: &str, mode: &str, old_key: &str, new_key: &str) -> Result<String, String> {
     let header = format!("[mode.{mode}.binding]");
     let mut in_section = false;
     let mut hits = Vec::new();
@@ -343,7 +343,7 @@ pub fn edit_aerospace(text: &str, mode: &str, old_key: &str, new_key: &str) -> R
 }
 
 /// Proof for an AeroSpace edit: the new file equals the old file with only this key renamed.
-pub fn check_aerospace(before: &str, after: &str, mode: &str, old_key: &str, new_key: &str) -> Result<(), String> {
+fn check_aerospace(before: &str, after: &str, mode: &str, old_key: &str, new_key: &str) -> Result<(), String> {
     let mut want: toml::Table = before.parse().map_err(|e| tr::aerospace_parse(&e))?;
     let got: toml::Table = after.parse().map_err(|e| tr::aerospace_changed_parse(&e))?;
     let b = want
@@ -352,7 +352,7 @@ pub fn check_aerospace(before: &str, after: &str, mode: &str, old_key: &str, new
         .and_then(|m| m.get_mut("binding"))
         .and_then(|b| b.as_table_mut())
         .ok_or(tr::aerospace_missing_mode())?;
-    let v = b.remove(old_key).ok_or(tr::aerospace_missing_binding())?;
+    let v = b.remove(old_key).ok_or(tr::aerospace_missing())?;
     b.insert(new_key.to_string(), v);
     if want != got {
         return Err(tr::aerospace_other_changes().into());
@@ -366,7 +366,7 @@ fn id_line(line: &str, id: &str) -> bool {
 }
 
 /// Change the binding of one OmniWM hotkey (`[[hotkeys]]` with `id = "<id>"`).
-pub fn edit_omniwm(text: &str, id: &str, old: &str, new: &str) -> Result<String, String> {
+fn edit_omniwm(text: &str, id: &str, old: &str, new: &str) -> Result<String, String> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let binding = regex::Regex::new(&format!(r#"binding\s*=\s*"{}""#, regex::escape(old))).map_err(|e| e.to_string())?;
     // Blocks start at a table header. The hotkey's block is the one with its id line.
@@ -406,7 +406,7 @@ pub fn edit_omniwm(text: &str, id: &str, old: &str, new: &str) -> Result<String,
 }
 
 /// Proof for an OmniWM edit: the new file equals the old file with only this hotkey's binding changed.
-pub fn check_omniwm(before: &str, after: &str, id: &str, new: &str) -> Result<(), String> {
+fn check_omniwm(before: &str, after: &str, id: &str, new: &str) -> Result<(), String> {
     let mut want: toml::Table = before.parse().map_err(|e| tr::omni_parse(&e))?;
     let got: toml::Table = after.parse().map_err(|e| tr::omni_changed_parse(&e))?;
     let list = want.get_mut("hotkeys").and_then(|h| h.as_array_mut()).ok_or(tr::omni_no_hotkeys())?;
@@ -447,7 +447,7 @@ fn skhd_trigger(lhs: &str) -> Option<Trigger> {
 }
 
 /// Change the keys of the one skhd line with these keys and this command.
-pub fn edit_skhd(text: &str, old: &Trigger, sides: ModifierConstraints, command: &str, new_lhs: &str) -> Result<String, String> {
+fn edit_skhd(text: &str, old: &Trigger, sides: ModifierConstraints, command: &str, new_lhs: &str) -> Result<String, String> {
     if text.lines().any(|line| line.trim_end().ends_with('\\')) {
         return Err(tr::skhd_continuations().into());
     }
@@ -575,7 +575,7 @@ fn reload_app(app: &str, domain: &str, title: &str) -> String {
 /// Make a plan. Nothing is written.
 pub fn propose(s: &Shortcut, shortcut_id: &str, new: &Trigger, menus: &MenuAccess<'_>) -> Result<Plan, String> {
     if !s.enabled || s.estimated {
-        return Err(tr::disabled_remap().into());
+        return Err(tr::verify_binding().into());
     }
     if &s.trigger == new {
         return Err(tr::unchanged_keys().into());
@@ -585,7 +585,7 @@ pub fn propose(s: &Shortcut, shortcut_id: &str, new: &Trigger, menus: &MenuAcces
         Writer::Aerospace { path, mode, key } => {
             let before = read_text(path)?;
             let by_position = aerospace_by_position(&before);
-            let parsed: toml::Table = before.parse().map_err(|e| tr::parse_aerospace(&e))?;
+            let parsed: toml::Table = before.parse().map_err(|e| tr::aerospace_parse(&e))?;
             if !by_position {
                 return Err(tr::aerospace_layout().into());
             }
@@ -616,7 +616,7 @@ pub fn propose(s: &Shortcut, shortcut_id: &str, new: &Trigger, menus: &MenuAcces
             let before = read_text(path)?;
             let old = s.detail.split_once(" = \"").map(|(_, v)| v.trim_end_matches('"')).ok_or(tr::omni_old_binding())?;
             let new_b = omniwm_binding(new)?;
-            let parsed: toml::Table = before.parse().map_err(|e| tr::parse_omni(&e))?;
+            let parsed: toml::Table = before.parse().map_err(|e| tr::omni_parse(&e))?;
             if parsed.get("hotkeys").and_then(toml::Value::as_array).is_some_and(|rows| rows.iter().any(|h| {
                 h.get("id").and_then(toml::Value::as_str) != Some(id.as_str()) && h.get("binding").and_then(toml::Value::as_str).and_then(parse_plus).as_ref() == Some(new)
             })) {
@@ -694,13 +694,13 @@ fn changed_menu_keys(before: Option<&BTreeMap<String, String>>, title: &str, equ
     Ok(after)
 }
 
-/// `defaults` and its domain argument (NSGlobalDomain is `-g`).
+/// Run `/usr/bin/defaults` with the given arguments.
 fn defaults(args: &[&str]) -> Result<std::process::Output, String> {
     Command::new("/usr/bin/defaults").args(args).output().map_err(|e| tr::defaults_missing(&e))
 }
 
 /// The App Shortcuts of one domain now. None when the domain has none.
-pub fn read_menu_keys(domain: &str) -> Result<Option<BTreeMap<String, String>>, String> {
+fn read_menu_keys(domain: &str) -> Result<Option<BTreeMap<String, String>>, String> {
     let out = defaults(&["export", domain, "-"])?;
     if !out.status.success() {
         let message = String::from_utf8_lossy(&out.stderr);
@@ -709,7 +709,7 @@ pub fn read_menu_keys(domain: &str) -> Result<Option<BTreeMap<String, String>>, 
         }
         return Err(tr::domain_unreadable(&message.trim(), &domain));
     }
-    let v = plist::Value::from_reader(std::io::Cursor::new(out.stdout)).map_err(|e| tr::preferences_unreadable(&domain, &e))?;
+    let v = plist::Value::from_reader(std::io::Cursor::new(out.stdout)).map_err(|e| tr::domain_unreadable(&e, &domain))?;
     let root = v.as_dictionary().ok_or(tr::invalid_root())?;
     let Some(value) = root.get("NSUserKeyEquivalents") else { return Ok(None) };
     let d = value.as_dictionary().ok_or(tr::invalid_shortcuts())?;
@@ -781,7 +781,7 @@ impl Storage {
         match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| tr::history_read_failed(&path.display(), &e)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(tr::read_failed(&path.display(), &e)),
+            Err(e) => Err(tr::file_unreadable(&path.display(), &e)),
         }
     }
 
@@ -908,6 +908,9 @@ impl Storage {
         }
         match &last.plan.change {
             Change::File { path, before, after } => {
+                if last.plan.writer == OMNIWM_WRITER {
+                    check_omniwm_toml(Path::new(path))?;
+                }
                 let now = read_text(Path::new(path))?;
                 if now == *after {
                     write_file(Path::new(path), before)?;
@@ -959,7 +962,11 @@ fn unique_stamp() -> u128 {
 
 /// Replace the symlink target atomically. New snapshots are private; configs keep their permissions.
 fn write_file(path: &Path, text: &str) -> Result<(), String> {
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target = if path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+        std::fs::canonicalize(path).map_err(|e| tr::file_write_failed(&path.display(), &e))?
+    } else {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    };
     let name = target.file_name().unwrap_or_default().to_string_lossy();
     let tmp = target.with_file_name(format!(".{name}.keyclash-{}-{}", std::process::id(), unique_stamp()));
     let result = (|| -> std::io::Result<()> {
@@ -991,11 +998,6 @@ pub(crate) fn applied_log_in(dir: &Path) -> Result<Vec<Applied>, String> {
 #[cfg(test)]
 pub(crate) fn apply_in(dir: &Path, plan: &Plan) -> Result<Applied, String> {
     Storage { dir: dir.to_path_buf() }.apply(plan)
-}
-
-#[cfg(test)]
-fn undo_last_in(dir: &Path) -> Result<(Applied, bool), String> {
-    Storage { dir: dir.to_path_buf() }.undo_last()
 }
 
 #[cfg(test)]
@@ -1215,15 +1217,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn fixture() -> (Storage, PathBuf, Plan) {
-        let dir = std::env::temp_dir().join(format!("keyclash-remap-{}-{}", std::process::id(), unique_stamp()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let cfg = dir.join("aerospace.toml");
+    fn fixture() -> (tempfile::TempDir, Storage, PathBuf, Plan) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("aerospace.toml");
         std::fs::write(&cfg, AERO).unwrap();
         let s = Shortcut::new("AeroSpace", "focus left", Trigger::combo(OPT, "H"), Scope::Global, Origin::ConfigFile)
             .bundle(Some(AEROSPACE)).detail(format!("{} · [mode.main.binding] alt-h", cfg.display()));
         let plan = propose(&s, "k1", &Trigger::combo(OPT | CMD, "J"), &MenuAccess::new(&[])).unwrap();
-        (Storage { dir: dir.join("data") }, cfg, plan)
+        let storage = Storage { dir: dir.path().join("data") };
+        (dir, storage, cfg, plan)
     }
 
     #[test]
@@ -1231,25 +1233,24 @@ mod tests {
         use crate::i18n::{Lang, after_apply_hint, with_test_lang};
 
         let _ja = with_test_lang(Lang::Ja);
-        let (storage, cfg, plan) = fixture();
+        let (_dir, storage, _cfg, plan) = fixture();
         let english = "Run `aerospace reload-config` so AeroSpace uses the new keys.";
         let japanese = "`aerospace reload-config`を実行して反映してください。";
         assert_eq!(plan.after_apply, english);
         let applied = apply_in(&storage.dir, &plan).unwrap();
         // Inspect the actual file before the history loader can normalize its contents.
         let log = storage.load::<Applied>("applied.json").unwrap();
-        let (undone, restored) = undo_last_in(&storage.dir).unwrap();
+        let (undone, restored) = storage.undo_last().unwrap();
         assert!(restored);
         for p in [&plan, &applied.plan, &log[0].plan, &undone.plan] {
             assert_eq!(p.after_apply, english);
             assert_eq!(after_apply_hint(p), japanese);
         }
-        std::fs::remove_dir_all(cfg.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn localized_hints_from_older_builds_do_not_reach_agents() {
-        let (storage, cfg, mut plan) = fixture();
+        let (_dir, storage, _cfg, mut plan) = fixture();
         plan.after_apply = "`aerospace reload-config`を実行して反映してください。".into();
         storage.save_plan(&plan).unwrap();
         let loaded = storage.plans().unwrap().pop().unwrap();
@@ -1260,14 +1261,13 @@ mod tests {
         let (undone, restored) = storage.undo_last().unwrap();
         assert!(restored);
         assert_eq!(undone.plan.after_apply, RELOAD_AEROSPACE);
-        std::fs::remove_dir_all(cfg.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn menu_reload_hints_preserve_names_and_localize_global_scope() {
         use crate::i18n::{Lang, after_apply_hint, with_test_lang};
 
-        let (_, cfg, mut plan) = fixture();
+        let (_dir, _, _cfg, mut plan) = fixture();
         let title = r#"Save "A" again."#;
         plan.app = "Example Editor".to_owned();
         for (domain, english, japanese) in [
@@ -1283,12 +1283,11 @@ mod tests {
             let _en = with_test_lang(Lang::En);
             assert_eq!(plan.after_apply, tr::reload_app(english, title));
         }
-        std::fs::remove_dir_all(cfg.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn stale_apply_and_undo_preserve_external_edits() {
-        let (storage, cfg, plan) = fixture();
+        let (_dir, storage, cfg, plan) = fixture();
         std::fs::write(&cfg, format!("{AERO}# external edit\n")).unwrap();
         assert!(storage.apply(&plan).unwrap_err().contains("changed after"));
         assert!(!storage.dir.join("applied.json").exists());
@@ -1303,7 +1302,7 @@ mod tests {
 
     #[test]
     fn recovery_record_handles_crashes_before_or_after_target_write() {
-        let (storage, cfg, plan) = fixture();
+        let (_dir, storage, cfg, plan) = fixture();
         let lock = storage.lock().unwrap();
         let pending = Applied { plan: plan.clone(), applied_at: 0, backup: None, pending: true };
         storage.store("applied.json", std::slice::from_ref(&pending)).unwrap();
@@ -1332,7 +1331,7 @@ mod tests {
 
     #[test]
     fn locked_or_corrupt_history_prevents_writes() {
-        let (storage, cfg, plan) = fixture();
+        let (_dir, storage, cfg, plan) = fixture();
         let lock = storage.lock().unwrap();
         assert!(storage.apply(&plan).unwrap_err().contains("holds the lock"));
         drop(lock);
@@ -1344,7 +1343,7 @@ mod tests {
     #[test]
     fn symlinks_and_permissions_survive_apply_and_undo() {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let (storage, cfg, mut plan) = fixture();
+        let (_dir, storage, cfg, mut plan) = fixture();
         let link = cfg.with_extension("link");
         symlink(&cfg, &link).unwrap();
         std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o640)).unwrap();
@@ -1356,6 +1355,38 @@ mod tests {
         storage.undo_last().unwrap();
         assert!(link.is_symlink());
         assert_eq!(read_text(&cfg).unwrap(), AERO);
+    }
+
+    #[test]
+    fn write_file_refuses_dangling_symlink() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.toml");
+        let link = dir.path().join("dangling.toml");
+        symlink(&missing, &link).unwrap();
+        assert!(write_file(&link, "new text").is_err());
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn omniwm_undo_refuses_after_settings_luau_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("settings.toml");
+        let orig = "[[hotkeys]]\nid = \"focusLeft\"\nbinding = \"Option+H\"\n";
+        std::fs::write(&cfg, orig).unwrap();
+        let s = Shortcut::new("OmniWM", "focusLeft", Trigger::combo(OPT, "H"), Scope::Global, Origin::ConfigFile)
+            .bundle(Some(OMNIWM))
+            .detail(format!("{} · focusLeft = \"Option+H\"", cfg.display()));
+        let plan = propose(&s, "k1", &Trigger::combo(OPT, "J"), &MenuAccess::new(&[])).unwrap();
+        let storage = Storage { dir: dir.path().join("data") };
+        storage.apply(&plan).unwrap();
+        assert!(std::fs::read_to_string(&cfg).unwrap().contains("Option+J"));
+
+        // Migrating to settings.luau after apply must block undo from mutating settings.toml.
+        std::fs::write(dir.path().join("settings.luau"), "-- luau config\n").unwrap();
+        assert!(storage.undo_last().is_err());
+        assert!(std::fs::read_to_string(&cfg).unwrap().contains("Option+J"));
     }
 
     #[test]

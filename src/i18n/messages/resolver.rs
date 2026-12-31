@@ -110,16 +110,6 @@ messages! {
         "{0} · {1} von {2} auf {3} umgelegt.",
         "{0} · {1} réattribué de {2} à {3}.",
     ],
-    suggested_remap(a, b, c) => [
-        "Remap {0}: {1} to {2}",
-        "将 {0} 的 {1} 改绑为 {2}",
-        "將 {0} 的 {1} 重新指定為 {2}",
-        "{0}の「{1}」を{2}に変更",
-        "{0}의 {1} 단축키를 {2} 키로 변경",
-        "Reasignar {1} de {0} a {2}",
-        "{0}: {1} auf {2} umlegen",
-        "Réattribuer {1} de {0} à {2}",
-    ],
     remap_to(a) => [
         "Remap to {0}",
         "改绑为 {0}",

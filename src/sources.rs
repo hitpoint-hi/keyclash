@@ -18,21 +18,44 @@ pub fn data_dir() -> PathBuf {
 
 /// Write a data file through a temporary file and a rename, so a stop in the middle keeps the old file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".tmp");
-    let temp = path.with_file_name(name);
-    std::fs::write(&temp, bytes)?;
-    std::fs::rename(temp, path)
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_file_name(format!(".{name}.tmp-{}-{seq}", std::process::id()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 /// Read a JSON data file. None when the file is absent.
 /// A file that exists but does not parse is renamed to `<name>.bad-<seconds>` and also gives None,
 /// so the next save cannot write over data that a newer version or a repair could still read.
 pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            let msg = format!("keyclash: could not read {}: {e}", path.display());
+            eprintln!("{msg}");
+            crate::hotkey::log(&msg);
+            return None;
+        }
+    };
     match serde_json::from_slice(&bytes) {
         Ok(v) => Some(v),
         Err(e) => {
@@ -159,7 +182,6 @@ fn installed_apps_at(roots: impl IntoIterator<Item = PathBuf>, volumes: &Path) -
             path: canon.to_string_lossy().to_string(),
             running: false,
             background_only: bg,
-            has_menu_file: false,
             has_electron: canon.join("Contents/Resources/app.asar").exists(),
         });
     };
@@ -194,7 +216,7 @@ fn installed_apps_at(roots: impl IntoIterator<Item = PathBuf>, volumes: &Path) -
 
 /// Two different apps can declare the same display name ("ChatGPT.app" and "ChatGPT Classic.app"
 /// both say "ChatGPT"). Finder shows the file name, so use the file name for such apps.
-pub fn use_file_names_for_twins(apps: &mut [AppInfo]) {
+fn use_file_names_for_twins(apps: &mut [AppInfo]) {
     let mut ids: HashMap<String, HashSet<String>> = HashMap::new();
     for a in apps.iter() {
         ids.entry(a.name.to_lowercase()).or_default().insert(a.bundle.clone().unwrap_or_else(|| a.path.clone()));
@@ -230,7 +252,7 @@ pub(crate) fn has_app(apps: &[AppInfo], bundle: &str) -> bool {
 pub const MACOS: &str = "com.apple.macos";
 
 /// "No key" marker in symbolichotkeys parameters (0xffff).
-pub const NO_KEY: i64 = 65535;
+const NO_KEY: i64 = 65535;
 
 const SPACES_PATHS: [&str; 2] = [
     "/System/Library/ExtensionKit/Extensions/KeyboardSettings.appex/Contents/Resources/DefaultSpacesShortcuts.xml",
@@ -805,7 +827,7 @@ fn shortcuts_in_domain(apps: &[AppInfo], domain: &str, v: &plist::Value, file: &
 
 /// Maccy: only "popup" is a system-wide hotkey. Pin, delete and preview act on the open
 /// clipboard list (Maccy's settings name them "in the open window"). Estimated from Maccy's settings.
-pub fn window_only_key(domain: &str, key: &str) -> bool {
+fn window_only_key(domain: &str, key: &str) -> bool {
     domain == "org.p0deje.Maccy" && key.starts_with("KeyboardShortcuts_") && key != "KeyboardShortcuts_popup"
 }
 
@@ -1390,7 +1412,7 @@ fn wispr_flow(home: &Path) -> Vec<Shortcut> {
 
 /// One hotkey found in a JSON settings file: the key path, the stored text and the keys.
 #[derive(Debug, PartialEq)]
-pub struct JsonHotkey {
+struct JsonHotkey {
     pub path: Vec<String>,
     pub text: String,
     pub trigger: Trigger,
@@ -1406,7 +1428,7 @@ fn settings_accelerator(text: &str) -> Option<Trigger> {
 
 /// Find hotkeys in JSON settings. A hotkey is text such as "Alt+Space" below a key whose
 /// name says shortcut, hotkey or accelerator (Todoist: `global_shortcuts.quick_add`).
-pub fn hotkeys_in_json(v: &serde_json::Value) -> Vec<JsonHotkey> {
+fn hotkeys_in_json(v: &serde_json::Value) -> Vec<JsonHotkey> {
     fn walk(v: &serde_json::Value, path: &mut Vec<String>, out: &mut Vec<JsonHotkey>) {
         if path.len() > 8 {
             return;
@@ -1503,6 +1525,7 @@ fn chatgpt_dictation_trigger(key: &str, hold: bool) -> Option<Trigger> {
     let double = match normalized.as_str() {
         "doubleoption" | "doublealt" | "leftoption+rightoption" | "leftalt+rightalt" => Some(OPT),
         "doublecommand" | "leftcommand+rightcommand" | "leftcmd+rightcmd" | "leftmeta+rightmeta" => Some(CMD),
+        "doublecontrol" | "doublectrl" | "leftcontrol+rightcontrol" | "leftctrl+rightctrl" => Some(CTRL),
         "doubleshift" | "leftshift+rightshift" => Some(SHIFT),
         _ => None,
     };
@@ -1793,13 +1816,12 @@ fn menus_of_app(a: &AppInfo) -> Vec<Shortcut> {
     out
 }
 
-pub fn menu_file_shortcuts(apps: &mut [AppInfo]) -> (Vec<Shortcut>, SourceNote) {
+pub fn menu_file_shortcuts(apps: &[AppInfo]) -> (Vec<Shortcut>, SourceNote) {
     let per_app = par_map(apps, 8, menus_of_app);
     let mut out = Vec::new();
     let mut with = 0;
-    for (a, list) in apps.iter_mut().zip(per_app) {
+    for list in per_app {
         if !list.is_empty() {
-            a.has_menu_file = true;
             with += 1;
         }
         out.extend(list);
@@ -1809,7 +1831,7 @@ pub fn menu_file_shortcuts(apps: &mut [AppInfo]) -> (Vec<Shortcut>, SourceNote) 
 }
 
 /// Run `f` over `items` on a few threads, keeping the order.
-pub fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     if items.is_empty() {
         return Vec::new();
     }
@@ -1877,7 +1899,7 @@ pub fn running_programs() -> Vec<(i32, String)> {
     out
 }
 
-pub fn running_apps() -> Vec<(i32, String)> {
+fn running_apps() -> Vec<(i32, String)> {
     running_programs().into_iter().filter_map(|(pid, path)| Some((pid, app_of_program(&path)?.to_owned()))).collect()
 }
 
@@ -1985,13 +2007,13 @@ pub fn live_menu_shortcuts(apps: &[AppInfo]) -> (LiveMenus, SourceNote) {
 
 // ---------------------------------------------------------------- memory of menus
 
-pub fn cache_path() -> PathBuf {
+fn cache_path() -> PathBuf {
     data_dir().join("menus.json")
 }
 
 /// Version of the remembered menus. Version 1 (no number in the file) stored a false Shift
 /// on every letter key, so those files are not used.
-pub const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 3;
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 pub struct MenuCache {
@@ -2098,7 +2120,10 @@ fn load_cache_at(path: &Path) -> std::io::Result<MenuCache> {
 /// Keep one app's live menus so the app stays listed after it quits.
 pub fn remember_menus(bundle: &str, list: Vec<Shortcut>, complete: bool) {
     let apps = installed_apps();
-    let Some(app) = apps.iter().find(|a| a.bundle.as_deref() == Some(bundle)) else { return };
+    let Some(app) = apps.iter().find(|a| a.bundle.as_deref() == Some(bundle)) else {
+        crate::hotkey::log(&format!("remember_menus: skipped unmatched bundle {bundle}"));
+        return;
+    };
     update_menu_cache(|cache| {
         if complete {
             cache.remember(app, now_secs(), list);
@@ -2124,10 +2149,7 @@ fn update_menu_cache_at(path: &Path, change: impl FnOnce(&mut MenuCache)) -> std
     cache.version = CACHE_VERSION;
     change(&mut cache);
     let bytes = serde_json::to_vec(&cache).map_err(std::io::Error::other)?;
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, bytes)?;
-    std::fs::rename(temp, path)?;
-    Ok(())
+    write_atomic(path, &bytes)
 }
 
 pub fn now_secs() -> u64 {
@@ -2838,6 +2860,7 @@ mod tests {
         for (key, mods) in [
             ("Left Option + Right Option", OPT), ("Double-Alt", OPT), ("left_alt+right_alt", OPT),
             ("leftcommand+rightcommand", CMD), ("leftcmd+rightcmd", CMD), ("leftmeta+rightmeta", CMD),
+            ("DoubleControl", CTRL), ("Double-Ctrl", CTRL), ("LeftControl+RightControl", CTRL), ("left_ctrl+right_ctrl", CTRL),
             ("leftshift+rightshift", SHIFT),
         ] {
             assert_eq!(chatgpt_dictation_trigger(key, true), Some(Trigger::ModTap { mods, taps: 2 }), "{key}");
@@ -3121,6 +3144,41 @@ mod tests {
         assert!(kept.iter().any(|n| n.starts_with("favorites.json.bad-")), "{kept:?}");
         assert_eq!(read_json::<Vec<String>>(&dir.join("absent.json")), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_cleans_up_temp_files_and_surfaces_dir_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target_as_dir = dir.path().join("occupied.json");
+        std::fs::create_dir(&target_as_dir).unwrap();
+        // Renaming a file over a directory fails and must clean up the unique temp file.
+        assert!(write_atomic(&target_as_dir, b"{\"ok\":true}").is_err());
+        let leftover: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
+
+        let ro_dir = dir.path().join("readonly");
+        std::fs::create_dir(&ro_dir).unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let res = write_atomic(&ro_dir.join("settings.json"), b"{}");
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn read_json_handles_non_not_found_io_errors_without_renaming() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("not-a-file.json");
+        std::fs::create_dir(&sub).unwrap();
+        // Reading a directory returns EISDIR (not NotFound): must return None and leave the directory untouched.
+        assert_eq!(read_json::<Vec<String>>(&sub), None);
+        assert!(sub.is_dir());
     }
 
     #[test]

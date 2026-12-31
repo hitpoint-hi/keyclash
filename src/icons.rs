@@ -22,7 +22,7 @@ const ENTRIES: [(&[u8; 4], u32); 10] =
     [(b"ic12", 64), (b"icp6", 64), (b"ic07", 128), (b"ic13", 256), (b"ic08", 256), (b"ic14", 512), (b"ic09", 512), (b"ic10", 1024), (b"ic11", 32), (b"icp5", 32)];
 
 /// The PNG data of the best entry in an `.icns` file.
-pub fn png_in_icns(data: &[u8]) -> Option<&[u8]> {
+fn png_in_icns(data: &[u8]) -> Option<&[u8]> {
     if data.len() < 8 || &data[..4] != b"icns" {
         return None;
     }
@@ -45,7 +45,7 @@ pub fn png_in_icns(data: &[u8]) -> Option<&[u8]> {
 }
 
 /// The icon file of an app bundle: the one its Info.plist names, else the first `.icns` in Resources.
-pub fn icon_file(app: &Path) -> Option<PathBuf> {
+fn icon_file(app: &Path) -> Option<PathBuf> {
     let resources = app.join("Contents/Resources");
     let named = plist::Value::from_file(app.join("Contents/Info.plist"))
         .ok()

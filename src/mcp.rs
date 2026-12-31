@@ -25,7 +25,7 @@ fn error(id: &Value, code: i64, message: &str) -> Value {
 }
 
 /// The server state: the scan starts at the first tool call, so `initialize` answers at once.
-pub struct Server {
+struct Server {
     session: Option<Session>,
     deep: bool,
     initialized: bool,
@@ -101,13 +101,12 @@ impl Server {
     }
 }
 
-/// Read messages from stdin until it closes.
-pub fn serve(deep: bool) {
+/// Process JSON-RPC lines from `reader` and write responses to `writer`.
+/// Clean EOF and `BrokenPipe` return `Ok(())`; stdin I/O / invalid UTF-8 or other stdout errors return `Err`.
+fn serve_io<R: BufRead, W: Write>(deep: bool, reader: R, mut writer: W) -> std::io::Result<()> {
     let mut server = Server::new(deep);
-    let stdin = std::io::stdin();
-    let mut out = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
+    for line in reader.lines() {
+        let line = line?;
         if line.trim().is_empty() {
             continue;
         }
@@ -116,10 +115,24 @@ pub fn serve(deep: bool) {
             Err(e) => vec![error(&Value::Null, -32700, &format!("Parse error: {e}"))],
         };
         for a in answers {
-            if writeln!(out, "{a}").and_then(|_| out.flush()).is_err() {
-                return;
+            if let Err(e) = writeln!(writer, "{a}").and_then(|_| writer.flush()) {
+                if e.kind() == std::io::ErrorKind::BrokenPipe {
+                    return Ok(());
+                }
+                return Err(e);
             }
         }
+    }
+    Ok(())
+}
+
+/// Read messages from stdin until it closes.
+pub fn serve(deep: bool) {
+    let stdin = std::io::stdin();
+    let out = std::io::stdout().lock();
+    if let Err(e) = serve_io(deep, stdin.lock(), out) {
+        eprintln!("keyclash --mcp: {e}");
+        std::process::exit(1);
     }
 }
 
@@ -181,5 +194,20 @@ mod tests {
         assert!(s.session.is_none());
         assert!(s.handle(&json!({"jsonrpc":"2.0", "method":"notifications/cancelled", "params":{"requestId":1}})).is_none());
         assert_eq!(s.handle(&json!({"jsonrpc":"2.0", "id":2, "method":"ping"})).unwrap()["result"], json!({}));
+    }
+
+    #[test]
+    fn serve_io_errors_on_invalid_utf8_and_handles_clean_eof() {
+        let mut out = Vec::new();
+        let bad_utf8 = std::io::Cursor::new(vec![0xff, 0xfe, b'\n']);
+        let err = serve_io(false, bad_utf8, &mut out).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let mut ok_out = Vec::new();
+        let ping = std::io::Cursor::new(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n".to_vec());
+        serve_io(false, ping, &mut ok_out).unwrap();
+        let reply: Value = serde_json::from_slice(&ok_out).unwrap();
+        assert_eq!(reply["id"], 1);
+        assert_eq!(reply["result"], json!({}));
     }
 }

@@ -83,7 +83,7 @@ messages! {
     duplicate_detail => [
         "Two shortcuts use these keys in the same app. The active window or app settings can decide which one runs.",
         "同一个应用中有两个快捷键使用这组按键，具体执行哪一个取决于当前窗口或应用设置。",
-        "同一 個 App 中有兩個快速鍵使用這組按鍵，具體執行哪一個取決於目前視窗或 App 設定。",
+        "同一個 App 中有兩個快速鍵使用這組按鍵，具體執行哪一個取決於目前視窗或 App 設定。",
         "同じアプリの2つのショートカットが同じキーを使っています。実行される操作はアクティブなウインドウやアプリの設定によって異なります。",
         "한 앱에서 두 단축키가 같은 키를 씁니다. 활성 윈도우나 앱 설정에 따라 실행되는 동작이 달라질 수 있습니다.",
         "Dos atajos de la misma app usan estas teclas. La ventana activa o los ajustes de la app pueden determinar cuál se ejecuta.",

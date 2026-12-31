@@ -225,15 +225,16 @@ pub fn set_pref(ctx: &egui::Context, p: Pref, save: bool) {
     sync(ctx);
     if save {
         let path = pref_path();
-        if let Some(d) = path.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
         let name = match p {
             Pref::System => "system",
             Pref::Light => "light",
             Pref::Dark => "dark",
         };
-        let _ = std::fs::write(path, name);
+        if let Err(e) = crate::sources::write_atomic(&path, name.as_bytes()) {
+            let msg = format!("keyclash: could not save {}: {e}", path.display());
+            eprintln!("{msg}");
+            crate::hotkey::log(&msg);
+        }
     }
 }
 

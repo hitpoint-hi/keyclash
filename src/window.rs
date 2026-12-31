@@ -138,7 +138,7 @@ pub enum RendererChoice {
     Glow,
 }
 
-pub fn parse_renderer_choice(value: &str) -> Result<RendererChoice, String> {
+fn parse_renderer_choice(value: &str) -> Result<RendererChoice, String> {
     match value.trim().to_ascii_lowercase().as_str() {
         "auto" => Ok(RendererChoice::Auto),
         "wgpu" | "metal" => Ok(RendererChoice::Wgpu),
