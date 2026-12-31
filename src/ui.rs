@@ -295,6 +295,8 @@ pub struct AtlasApp {
     show_welcome: bool,
     /// The tick box for the use counter on the welcome page.
     welcome_count: bool,
+    #[cfg(test)]
+    test_scan_launcher: Option<Box<dyn FnMut(&egui::Context) -> mpsc::Receiver<Msg>>>,
 }
 
 impl AtlasApp {
@@ -386,6 +388,8 @@ impl AtlasApp {
             in_app_remaps: Vec::new(),
             show_welcome: false,
             welcome_count: false,
+            #[cfg(test)]
+            test_scan_launcher: None,
             logo: crate::bundle::decode_png(crate::bundle::LOGO_PNG).map(|(rgba, w, h)| {
                 let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
                 cc.egui_ctx.load_texture("logo", img, egui::TextureOptions::LINEAR)
@@ -464,6 +468,13 @@ impl AtlasApp {
 
     /// Read files, then app code and live menus, on a background thread.
     fn start_scan(&mut self, ctx: &egui::Context) {
+        #[cfg(test)]
+        if let Some(launcher) = self.test_scan_launcher.as_mut() {
+            self.rx = Some(launcher(ctx));
+            self.scanning = true;
+            self.scan_failed = false;
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -3823,6 +3834,7 @@ mod tests {
             in_app_remaps: Vec::new(),
             show_welcome: false,
             welcome_count: false,
+            test_scan_launcher: None,
             logo: None,
         };
         app.apply();
@@ -4648,6 +4660,9 @@ mod tests {
 
     #[test]
     fn disconnected_scan_prevents_false_all_clear_unwedges_loading_and_preserves_rescan() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _logs = crate::hotkey::capture_test_logs();
         fn node_text(n: &egui::accesskit::Node) -> Option<&str> {
             n.label().or_else(|| n.value())
         }
@@ -4701,8 +4716,18 @@ mod tests {
         assert!(early_fail.scan_failed);
         assert!(!early_fail.scanning);
 
-        // (c) Permission grant while scanning queues rescan_pending, and disconnect immediately starts the queued rescan.
+        // (c) Permission grant while scanning queues rescan_pending, and disconnect launches via injected hook (no profile writes).
+        let launches = Arc::new(AtomicUsize::new(0));
+        let held_senders: Arc<Mutex<Vec<mpsc::Sender<Msg>>>> = Arc::new(Mutex::new(Vec::new()));
         let mut queued = test_app(vec![], dir.path().join("agent-c"));
+        let launches_clone = launches.clone();
+        let senders_clone = held_senders.clone();
+        queued.test_scan_launcher = Some(Box::new(move |_| {
+            launches_clone.fetch_add(1, Ordering::SeqCst);
+            let (tx, rx) = mpsc::channel();
+            senders_clone.lock().unwrap().push(tx);
+            rx
+        }));
         let (tx_c, rx_c) = mpsc::channel::<Msg>();
         queued.rx = Some(rx_c);
         queued.scanning = true;
@@ -4711,13 +4736,21 @@ mod tests {
         assert!(queued.rescan_pending);
         assert!(queued.data.ax_trusted);
         assert!(matches!(queued.install_msg, Some((true, _))));
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
         drop(tx_c);
         let mut out_c = ctx.run_ui(egui::RawInput::default(), |ui| queued.draw_main_ui(ui));
         out_c.textures_delta.clear();
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
         assert!(!queued.rescan_pending);
         assert!(queued.scanning);
         assert!(queued.rx.is_some());
         assert!(!queued.scan_failed);
+
+        let logs = crate::hotkey::take_test_logs();
+        assert!(
+            logs.iter().any(|l| l.contains("disconnected unexpectedly")),
+            "expected disconnect log in test sink, got: {logs:?}"
+        );
     }
 
     #[test]

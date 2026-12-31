@@ -158,8 +158,52 @@ pub fn post_keys(t: &crate::model::Trigger, pid: Option<i32>) -> bool {
     true
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_LOG_SINK: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestLogGuard;
+
+#[cfg(test)]
+impl Drop for TestLogGuard {
+    fn drop(&mut self) {
+        TEST_LOG_SINK.with(|cell| *cell.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn capture_test_logs() -> TestLogGuard {
+    TEST_LOG_SINK.with(|cell| *cell.borrow_mut() = Some(Vec::new()));
+    TestLogGuard
+}
+
+#[cfg(test)]
+pub(crate) fn take_test_logs() -> Vec<String> {
+    TEST_LOG_SINK.with(|cell| cell.borrow_mut().as_mut().map(std::mem::take).unwrap_or_default())
+}
+
 /// One line in the data folder, hotkey.log (kept short).
 pub fn log(msg: &str) {
+    #[cfg(test)]
+    {
+        let captured = TEST_LOG_SINK.with(|cell| {
+            if let Some(buf) = cell.borrow_mut().as_mut() {
+                buf.push(msg.to_owned());
+                true
+            } else {
+                false
+            }
+        });
+        if captured {
+            return;
+        }
+        // Never write to the user's real profile directory from unit tests when un-isolated.
+        if std::env::var_os("KEYCLASH_DATA_DIR").is_none_or(|v| v.is_empty()) {
+            return;
+        }
+    }
     use std::io::Write;
     let p = crate::sources::data_dir().join("hotkey.log");
     if let Some(d) = p.parent() {

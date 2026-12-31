@@ -48,11 +48,11 @@ fn write_stdout(write: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Result<()>) {
     }
 }
 
-/// Extract a required value for `--flag <value>` or `--flag=<value>`, validating every occurrence.
+/// Extract all required values for `--flag <value>` or `--flag=<value>`, validating every occurrence.
 /// Returns `Err` when any occurrence has a missing, empty, or flag-like (`--*`) value.
-fn flag_value_from_args(args: &[String], flag: &str) -> Result<Option<String>, String> {
+fn flag_values_from_args(args: &[String], flag: &str) -> Result<Vec<String>, String> {
     let eq_prefix = format!("{flag}=");
-    let mut found = None;
+    let mut found = Vec::new();
     let mut i = 1;
     while i < args.len() {
         let arg = &args[i];
@@ -61,13 +61,13 @@ fn flag_value_from_args(args: &[String], flag: &str) -> Result<Option<String>, S
                 .get(i + 1)
                 .filter(|v| !v.is_empty() && !v.starts_with("--"))
                 .ok_or_else(|| format!("{flag} requires a value."))?;
-            found = Some(value.clone());
+            found.push(value.clone());
             i += 2;
         } else if let Some(value) = arg.strip_prefix(&eq_prefix) {
             if value.is_empty() || value.starts_with("--") {
                 return Err(format!("{flag} requires a value."));
             }
-            found = Some(value.to_string());
+            found.push(value.to_string());
             i += 1;
         } else {
             i += 1;
@@ -76,14 +76,27 @@ fn flag_value_from_args(args: &[String], flag: &str) -> Result<Option<String>, S
     Ok(found)
 }
 
-pub(crate) fn forced_layout_from_args(args: &[String]) -> Result<Option<String>, String> {
-    flag_value_from_args(args, "--layout")
+/// Extract the last required value for `--flag <value>` or `--flag=<value>`, validating every occurrence.
+fn flag_value_from_args(args: &[String], flag: &str) -> Result<Option<String>, String> {
+    flag_values_from_args(args, flag).map(|mut values| values.pop())
 }
 
-/// Parse `--tool <name> [JSON]` while rejecting unrecognized `--*` flags and preserving
-/// known global flags (`--deep`, `--custom-only`, `--lang`, `--layout`, `--lang=*`, `--layout=*`).
+fn forced_layouts_from_args(args: &[String]) -> Result<Vec<String>, String> {
+    flag_values_from_args(args, "--layout")
+}
+
+pub(crate) fn forced_layout_from_args(args: &[String]) -> Result<Option<String>, String> {
+    forced_layouts_from_args(args).map(|mut values| values.pop())
+}
+
+fn has_tool_flag(args: &[String]) -> bool {
+    args.iter().skip(1).any(|a| a == "--tool" || a.starts_with("--tool="))
+}
+
+/// Parse `--tool <name> [JSON]` or `--tool=<name> [JSON]` while rejecting unrecognized `--*` flags
+/// and preserving known global flags (`--deep`, `--custom-only`, `--lang`, `--layout`, `--lang=*`, `--layout=*`).
 fn parse_tool_args(args: &[String]) -> Result<Option<(String, String)>, String> {
-    if !args.iter().skip(1).any(|a| a == "--tool") {
+    if !has_tool_flag(args) {
         return Ok(None);
     }
     let mut parsed: Option<(String, String)> = None;
@@ -98,7 +111,14 @@ fn parse_tool_args(args: &[String]) -> Result<Option<(String, String)>, String> 
                     .ok_or_else(|| format!("{arg} requires a value."))?;
                 i += 2;
             }
-            a if a.starts_with("--lang=") || a.starts_with("--layout=") => i += 1,
+            a if a.starts_with("--lang=") || a.starts_with("--layout=") => {
+                let value = a.split_once('=').map(|(_, v)| v).unwrap_or("");
+                if value.is_empty() || value.starts_with("--") {
+                    let flag = a.split_once('=').map(|(k, _)| k).unwrap_or(a);
+                    return Err(format!("{flag} requires a value."));
+                }
+                i += 1;
+            }
             "--tool" => {
                 if parsed.is_some() {
                     return Err("Pass --tool only once.".into());
@@ -116,6 +136,23 @@ fn parse_tool_args(args: &[String]) -> Result<Option<(String, String)>, String> 
                 };
                 parsed = Some((name.clone(), input));
             }
+            a if a.starts_with("--tool=") => {
+                if parsed.is_some() {
+                    return Err("Pass --tool only once.".into());
+                }
+                let name = a.strip_prefix("--tool=").unwrap_or("");
+                if name.is_empty() || name.starts_with("--") {
+                    return Err("Use --tool <name> '[JSON arguments]'.".to_string());
+                }
+                i += 1;
+                let input = if let Some(next) = args.get(i).filter(|s| !s.starts_with("--")) {
+                    i += 1;
+                    next.clone()
+                } else {
+                    "{}".to_string()
+                };
+                parsed = Some((name.to_string(), input));
+            }
             other if other.starts_with("--") => {
                 return Err(format!("Unknown flag: {other}"));
             }
@@ -125,6 +162,36 @@ fn parse_tool_args(args: &[String]) -> Result<Option<(String, String)>, String> 
         }
     }
     Ok(parsed)
+}
+
+fn parse_layout_dump_arg(args: &[String]) -> Result<Option<Option<String>>, String> {
+    let mut found: Option<Option<String>> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--layout-dump" {
+            let next = args.get(i + 1).filter(|s| !s.starts_with("--"));
+            if let Some(name) = next {
+                if name.is_empty() {
+                    return Err("--layout-dump requires a non-empty layout name.".into());
+                }
+                found = Some(Some(name.clone()));
+                i += 2;
+            } else {
+                found = Some(None);
+                i += 1;
+            }
+        } else if let Some(value) = arg.strip_prefix("--layout-dump=") {
+            if value.is_empty() || value.starts_with("--") {
+                return Err("--layout-dump requires a non-empty layout name.".into());
+            }
+            found = Some(Some(value.to_string()));
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(found)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -142,26 +209,36 @@ enum CliCommand {
 #[derive(Debug, PartialEq, Eq)]
 struct Cli {
     forced_lang: Option<i18n::LanguagePref>,
-    forced_layout: Option<String>,
+    forced_layouts: Vec<String>,
     deep: bool,
     custom_only: bool,
     command: CliCommand,
 }
 
 /// Validate the entire CLI invocation upfront so malformed or conflicting flags fail before any
-/// command performs filesystem writes or launches the GUI.
+/// command performs filesystem writes, profile migrations, or launches the GUI.
 fn parse_cli(args: &[String], env_lang: Option<&str>) -> Result<Cli, String> {
+    // Reject unexpected `--flag=...` on boolean flags so malformed equals-forms cannot slip past.
+    for arg in args.iter().skip(1) {
+        for bool_flag in ["--install", "--mcp", "--report", "--deep", "--custom-only", "--json", "--dump"] {
+            if arg.starts_with(&format!("{bool_flag}=")) {
+                return Err(format!("{bool_flag} does not take a value."));
+            }
+        }
+    }
+
     let forced_lang = i18n::forced_pref_from_args(args, env_lang)?;
     let screenshot = flag_value_from_args(args, "--screenshot")?.map(PathBuf::from);
     let bundle_dir = flag_value_from_args(args, "--bundle")?.map(PathBuf::from);
     let export_path = flag_value_from_args(args, "--export")?.map(PathBuf::from);
-    let forced_layout = forced_layout_from_args(args)?;
+    let forced_layouts = forced_layouts_from_args(args)?;
+    let layout_dump = parse_layout_dump_arg(args)?;
     let tool = parse_tool_args(args)?;
+    if args.iter().skip(1).any(|a| a == "--renderer" || a.starts_with("--renderer=")) {
+        window::renderer_choice_from_args(args, None)?;
+    }
 
     let install = args.iter().skip(1).any(|a| a == "--install");
-    let layout_dump = args.iter().skip(1).position(|a| a == "--layout-dump").map(|idx| {
-        args.get(idx + 2).filter(|s| !s.starts_with("--")).cloned()
-    });
     let mcp = args.iter().skip(1).any(|a| a == "--mcp");
     let report = args.iter().skip(1).any(|a| a == "--report");
     let json = args.iter().skip(1).any(|a| a == "--json");
@@ -198,7 +275,21 @@ fn parse_cli(args: &[String], env_lang: Option<&str>) -> Result<Cli, String> {
         return Err("Conflicting commands: pass only one subcommand at a time.".into());
     }
     let command = commands.pop().unwrap_or(CliCommand::Gui { screenshot });
-    Ok(Cli { forced_lang, forced_layout, deep, custom_only, command })
+    Ok(Cli { forced_lang, forced_layouts, deep, custom_only, command })
+}
+
+/// Resolve every supplied `--layout` / `--layout=` name upfront so an invalid earlier layout
+/// cannot be masked by a later valid one, and failures occur before any side effect.
+fn resolve_forced_layouts(
+    names: &[String],
+    mut lookup: impl FnMut(&str) -> Option<layout::Layout>,
+) -> Result<Option<layout::Layout>, String> {
+    let mut last = None;
+    for name in names {
+        let found = lookup(name).ok_or_else(|| tr::layout_missing().to_string())?;
+        last = Some(found);
+    }
+    Ok(last)
 }
 
 fn exit_err(message: impl std::fmt::Display) -> ! {
@@ -206,17 +297,26 @@ fn exit_err(message: impl std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
+fn exit_cli_err(args: &[String], message: impl std::fmt::Display) -> ! {
+    if has_tool_flag(args) {
+        eprintln!("{}", serde_json::json!({ "error": message.to_string() }));
+        std::process::exit(1);
+    }
+    exit_err(message)
+}
+
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     let cli = match parse_cli(&args, std::env::var("KEYCLASH_LANG").ok().as_deref()) {
         Ok(cli) => cli,
-        Err(message) => {
-            if args.iter().skip(1).any(|a| a == "--tool") {
-                eprintln!("{}", serde_json::json!({ "error": message }));
-                std::process::exit(1);
-            }
-            exit_err(message);
-        }
+        Err(message) => exit_cli_err(&args, message),
+    };
+
+    // Validate & resolve EVERY `--layout` / `--layout=` argument BEFORE any profile migration
+    // (`move_old_data`) or command dispatch (`--bundle`, `--install`, `--export`, `--tool`, ...).
+    let forced_layout = match resolve_forced_layouts(&cli.forced_layouts, layout::read_named) {
+        Ok(found) => found,
+        Err(message) => exit_cli_err(&args, message),
     };
 
     // The installed app takes the files of earlier versions into its data folder.
@@ -269,14 +369,7 @@ fn main() -> eframe::Result {
         }
         command => {
             // Key names follow the keyboard layout. `--layout <name>` uses an installed layout for this run.
-            let active_layout = match cli.forced_layout {
-                Some(name) => match layout::read_named(&name) {
-                    Some(l) => Some(l),
-                    None => exit_err(tr::layout_missing()),
-                },
-                None => layout::read_current(),
-            };
-            layout::set(active_layout);
+            layout::set(forced_layout.or_else(layout::read_current));
 
             match command {
                 CliCommand::Mcp => {
@@ -396,11 +489,19 @@ mod tests {
     }
 
     #[test]
-    fn tool_arg_parser_allows_known_global_flags_and_rejects_unknown_flags() {
+    fn tool_arg_parser_handles_space_and_equals_forms_and_rejects_unknown_flags() {
         assert_eq!(parse_tool_args(&s(&["keyclash", "--report"])), Ok(None));
         assert_eq!(
             parse_tool_args(&s(&["keyclash", "--tool", "summary"])),
             Ok(Some(("summary".into(), "{}".into())))
+        );
+        assert_eq!(
+            parse_tool_args(&s(&["keyclash", "--tool=summary"])),
+            Ok(Some(("summary".into(), "{}".into())))
+        );
+        assert_eq!(
+            parse_tool_args(&s(&["keyclash", "--tool=conflicts", "{\"active_only\":true}"])),
+            Ok(Some(("conflicts".into(), "{\"active_only\":true}".into())))
         );
         assert_eq!(
             parse_tool_args(&s(&[
@@ -413,6 +514,10 @@ mod tests {
             parse_tool_args(&s(&["keyclash", "--tool", "summary", "--deep"])),
             Ok(Some(("summary".into(), "{}".into())))
         );
+        assert!(parse_tool_args(&s(&["keyclash", "--tool="])).is_err());
+        assert!(parse_tool_args(&s(&["keyclash", "--tool=--deep"])).is_err());
+        assert!(parse_tool_args(&s(&["keyclash", "--tool=help", "--bogus", "--bundle=probe"])).is_err());
+        assert!(parse_tool_args(&s(&["keyclash", "--tool=summary", "--export=report.md"])).is_err());
         assert!(parse_tool_args(&s(&["keyclash", "--tool", "summary", "--unknown"])).is_err());
         assert!(parse_tool_args(&s(&["keyclash", "--bogus", "--tool", "summary"])).is_err());
         assert!(parse_tool_args(&s(&["keyclash", "--tool"])).is_err());
@@ -420,10 +525,19 @@ mod tests {
     }
 
     #[test]
-    fn parse_cli_rejects_conflicting_commands_and_malformed_repeated_flags_before_dispatch() {
-        // Malformed tool + bundle must fail upfront without reaching --bundle.
+    fn parse_cli_rejects_conflicting_commands_and_malformed_equals_and_repeated_flags() {
+        // Malformed tool + bundle/export (both space and equals forms) must fail upfront.
         assert!(parse_cli(&s(&["keyclash", "--tool", "help", "--bogus", "--bundle=probe"]), None).is_err());
-        // Repeated --lang with a flag-like value must fail upfront.
+        assert!(parse_cli(&s(&["keyclash", "--tool=help", "--bogus", "--bundle=probe"]), None).is_err());
+        assert!(parse_cli(&s(&["keyclash", "--tool=summary", "--export=report.md"]), None).is_err());
+        assert!(parse_cli(&s(&["keyclash", "--tool="]), None).is_err());
+        assert!(parse_cli(&s(&["keyclash", "--layout-dump="]), None).is_err());
+        assert!(parse_cli(&s(&["keyclash", "--layout-dump=--deep"]), None).is_err());
+        assert!(parse_cli(&s(&["keyclash", "--renderer="]), None).is_err());
+        assert!(parse_cli(&s(&["keyclash", "--renderer=bogus", "--bundle=probe"]), None).is_err());
+        assert!(parse_cli(&s(&["keyclash", "--install=yes"]), None).is_err());
+        assert!(parse_cli(&s(&["keyclash", "--report=json"]), None).is_err());
+        // Repeated --lang / --layout with malformed second occurrence must fail upfront.
         assert!(parse_cli(&s(&["keyclash", "--tool", "summary", "--lang=en", "--lang", "--bogus"]), None).is_err());
         assert!(parse_cli(&s(&["keyclash", "--tool", "summary", "--lang=en", "--lang", "klingon"]), None).is_err());
         assert!(parse_cli(&s(&["keyclash", "--tool", "summary", "--layout=US", "--layout", "--bogus"]), None).is_err());
@@ -435,12 +549,22 @@ mod tests {
             parse_cli(&s(&["keyclash", "--tool", "summary", "--deep"]), None).unwrap().command,
             CliCommand::Tool { name: "summary".into(), input: "{}".into() }
         );
+        assert_eq!(
+            parse_cli(&s(&["keyclash", "--tool=summary", "--deep"]), None).unwrap().command,
+            CliCommand::Tool { name: "summary".into(), input: "{}".into() }
+        );
         let with_layout = parse_cli(&s(&["keyclash", "--layout", "U.S.", "--tool", "summary"]), None).unwrap();
-        assert_eq!(with_layout.forced_layout.as_deref(), Some("U.S."));
+        assert_eq!(with_layout.forced_layouts, vec!["U.S.".to_string()]);
         let with_eq_layout = parse_cli(&s(&["keyclash", "--layout=Dvorak", "--tool", "summary"]), None).unwrap();
-        assert_eq!(with_eq_layout.forced_layout.as_deref(), Some("Dvorak"));
+        assert_eq!(with_eq_layout.forced_layouts, vec!["Dvorak".to_string()]);
+        let with_two_layouts = parse_cli(&s(&["keyclash", "--layout=Bad", "--layout=Dvorak", "--tool", "summary"]), None).unwrap();
+        assert_eq!(with_two_layouts.forced_layouts, vec!["Bad".to_string(), "Dvorak".to_string()]);
         let with_lang = parse_cli(&s(&["keyclash", "--lang=en", "--tool", "summary"]), None).unwrap();
         assert_eq!(with_lang.forced_lang, Some(i18n::LanguagePref::En));
+        assert_eq!(
+            parse_cli(&s(&["keyclash", "--layout-dump=Dvorak"]), None).unwrap().command,
+            CliCommand::LayoutDump(Some("Dvorak".into()))
+        );
         assert_eq!(
             parse_cli(&s(&["keyclash", "--bundle", "out_dir"]), None).unwrap().command,
             CliCommand::Bundle(PathBuf::from("out_dir"))
@@ -453,5 +577,25 @@ mod tests {
             parse_cli(&s(&["keyclash", "--screenshot", "shot.png"]), None).unwrap().command,
             CliCommand::Gui { screenshot: Some(PathBuf::from("shot.png")) }
         );
+    }
+
+    #[test]
+    fn resolve_forced_layouts_checks_every_occurrence_not_only_the_last() {
+        let dummy = |name: &str| layout::Layout {
+            id: format!("test.{name}"),
+            name: name.to_string(),
+            keys: Default::default(),
+            shifted: Default::default(),
+        };
+        let lookup = |name: &str| (name == "Dvorak" || name == "US").then(|| dummy(name));
+
+        assert_eq!(resolve_forced_layouts(&[], lookup), Ok(None));
+        assert_eq!(
+            resolve_forced_layouts(&s(&["US", "Dvorak"]), lookup).unwrap().unwrap().name,
+            "Dvorak"
+        );
+        // Invalid first layout followed by valid layout must fail.
+        assert!(resolve_forced_layouts(&s(&["NotARealLayout", "Dvorak"]), lookup).is_err());
+        assert!(resolve_forced_layouts(&s(&["Dvorak", "NotARealLayout"]), lookup).is_err());
     }
 }

@@ -3201,31 +3201,17 @@ mod tests {
 
     #[test]
     fn read_json_logs_non_not_found_io_errors_without_renaming() {
-        struct DataDirGuard(Option<std::ffi::OsString>);
-        impl Drop for DataDirGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    match &self.0 {
-                        Some(v) => std::env::set_var("KEYCLASH_DATA_DIR", v),
-                        None => std::env::remove_var("KEYCLASH_DATA_DIR"),
-                    }
-                }
-            }
-        }
-
+        let _logs = crate::hotkey::capture_test_logs();
         let dir = tempfile::tempdir().unwrap();
-        let _guard = DataDirGuard(std::env::var_os("KEYCLASH_DATA_DIR"));
-        unsafe { std::env::set_var("KEYCLASH_DATA_DIR", dir.path()) };
-
         let sub = dir.path().join("not-a-file.json");
         std::fs::create_dir(&sub).unwrap();
-        // Reading a directory returns EISDIR (not NotFound): must return None, log to hotkey.log, and leave the directory untouched.
+        // Reading a directory returns EISDIR (not NotFound): must return None, emit a diagnostic log, and leave the directory untouched.
         assert_eq!(read_json::<Vec<String>>(&sub), None);
         assert!(sub.is_dir());
-        let log_text = std::fs::read_to_string(dir.path().join("hotkey.log")).unwrap();
+        let logs = crate::hotkey::take_test_logs();
         assert!(
-            log_text.contains("could not read") && log_text.contains("not-a-file.json"),
-            "expected diagnostic log entry in hotkey.log, got: {log_text:?}"
+            logs.iter().any(|l| l.contains("could not read") && l.contains("not-a-file.json")),
+            "expected diagnostic log entry, got: {logs:?}"
         );
     }
 
