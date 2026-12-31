@@ -98,7 +98,7 @@ fn cfstr(s: &str) -> Cf {
     Cf(unsafe { CFStringCreateWithCString(ptr::null(), c.as_ptr(), UTF8) })
 }
 
-unsafe fn to_string(v: CFTypeRef) -> Option<String> {
+pub(crate) unsafe fn cf_string(v: CFTypeRef) -> Option<String> {
     unsafe {
         if v.is_null() || CFGetTypeID(v) != CFStringGetTypeID() {
             return None;
@@ -277,12 +277,12 @@ impl Walker {
                 if (0..ATTRS.len() as CFIndex).any(|index| attribute_failed(g(index))) {
                     self.complete = false;
                 }
-                let title = to_string(g(0)).unwrap_or_default();
+                let title = cf_string(g(0)).unwrap_or_default();
                 if !title.trim().is_empty() {
                     self.titles.insert(title.trim().to_owned());
                     self.titles.insert(format!("{path} › {}", title.trim()));
                 }
-                let cmd_char = to_string(g(1)).filter(|s| !s.is_empty());
+                let cmd_char = cf_string(g(1)).filter(|s| !s.is_empty());
                 let modifiers = to_i64(g(2));
                 let virtual_key = to_i64(g(3));
                 let glyph = to_i64(g(4)).filter(|&x| x != 0);
@@ -336,7 +336,7 @@ pub fn read_app_menus(pid: i32, max_items: usize, per_menu_limit: Option<usize>)
             let mut t: CFTypeRef = ptr::null();
             let title = if AXUIElementCopyAttributeValue(top_item, title_attr.0, &mut t) == 0 {
                 let t = Cf(t);
-                to_string(t.0).unwrap_or_default()
+                cf_string(t.0).unwrap_or_default()
             } else {
                 w.complete = false;
                 String::new()
@@ -352,6 +352,78 @@ pub fn read_app_menus(pid: i32, max_items: usize, per_menu_limit: Option<usize>)
             }
         }
         Some(w.finish())
+    }
+}
+
+/// Run a menu item of a running app, as a click on it would: walk the menu bar by titles
+/// ("Edit", "Find", "Find Next…") and press the last one. False when an item is not found
+/// (the menu changed since it was read) or the app refuses.
+pub fn press_menu_item(pid: i32, path: &[String]) -> bool {
+    if pid <= 0 || path.is_empty() {
+        crate::hotkey::log(&format!("press_menu_item: invalid pid ({pid}) or empty path"));
+        return false;
+    }
+    unsafe {
+        let app = Cf(AXUIElementCreateApplication(pid));
+        if app.0.is_null() {
+            crate::hotkey::log(&format!("press_menu_item: AXUIElementCreateApplication({pid}) returned null"));
+            return false;
+        }
+        AXUIElementSetMessagingTimeout(app.0, 1.5);
+        let mut bar: CFTypeRef = ptr::null();
+        let bar_status = AXUIElementCopyAttributeValue(app.0, cfstr("AXMenuBar").0, &mut bar);
+        if bar_status != 0 || bar.is_null() {
+            crate::hotkey::log(&format!("press_menu_item: pid {pid} AXMenuBar failed (status {bar_status})"));
+            return false;
+        }
+        let bar = Cf(bar);
+        let kids_attr = cfstr("AXChildren");
+        let title_attr = cfstr("AXTitle");
+        // The element to search in: the menu bar, then each open menu.
+        let mut parent = Cf(CFRetain(bar.0));
+        for (depth, want) in path.iter().enumerate() {
+            let Some(kids) = children(parent.0, &kids_attr) else {
+                crate::hotkey::log(&format!("press_menu_item: pid {pid} missing children at depth {depth} looking for {want:?}"));
+                return false;
+            };
+            let mut found: Option<Cf> = None;
+            // Index 0 of the menu bar is the Apple menu: the app menu is index 1 and has the app's name.
+            for i in 0..CFArrayGetCount(kids.0) {
+                let item = CFArrayGetValueAtIndex(kids.0, i);
+                let mut t: CFTypeRef = ptr::null();
+                if AXUIElementCopyAttributeValue(item, title_attr.0, &mut t) != 0 {
+                    continue;
+                }
+                let t = Cf(t);
+                if cf_string(t.0).is_some_and(|s| s.trim() == want.trim()) {
+                    found = Some(Cf(CFRetain(item)));
+                    break;
+                }
+            }
+            let Some(item) = found else {
+                crate::hotkey::log(&format!("press_menu_item: pid {pid} menu item {want:?} not found at depth {depth}"));
+                return false;
+            };
+            if depth + 1 == path.len() {
+                let status = AXUIElementPerformAction(item.0, cfstr("AXPress").0);
+                if status != 0 {
+                    crate::hotkey::log(&format!("press_menu_item: pid {pid} AXPress failed for {want:?} (status {status})"));
+                    return false;
+                }
+                return true;
+            }
+            // A menu bar item or a submenu item holds one AXMenu: search in it next.
+            let Some(menus) = children(item.0, &kids_attr) else {
+                crate::hotkey::log(&format!("press_menu_item: pid {pid} submenu missing under {want:?}"));
+                return false;
+            };
+            if CFArrayGetCount(menus.0) == 0 {
+                crate::hotkey::log(&format!("press_menu_item: pid {pid} submenu empty under {want:?}"));
+                return false;
+            }
+            parent = Cf(CFRetain(CFArrayGetValueAtIndex(menus.0, 0)));
+        }
+        false
     }
 }
 
@@ -442,58 +514,5 @@ mod tests {
             assert!(!walker.take_item(&mut menu_budget));
             assert!(!walker.finish().complete);
         }
-    }
-}
-
-/// Run a menu item of a running app, as a click on it would: walk the menu bar by titles
-/// ("Edit", "Find", "Find Next…") and press the last one. False when an item is not found
-/// (the menu changed since it was read) or the app refuses.
-pub fn press_menu_item(pid: i32, path: &[String]) -> bool {
-    if pid <= 0 || path.is_empty() {
-        return false;
-    }
-    unsafe {
-        let app = Cf(AXUIElementCreateApplication(pid));
-        if app.0.is_null() {
-            return false;
-        }
-        AXUIElementSetMessagingTimeout(app.0, 1.5);
-        let mut bar: CFTypeRef = ptr::null();
-        if AXUIElementCopyAttributeValue(app.0, cfstr("AXMenuBar").0, &mut bar) != 0 || bar.is_null() {
-            return false;
-        }
-        let bar = Cf(bar);
-        let kids_attr = cfstr("AXChildren");
-        let title_attr = cfstr("AXTitle");
-        // The element to search in: the menu bar, then each open menu.
-        let mut parent = Cf(CFRetain(bar.0));
-        for (depth, want) in path.iter().enumerate() {
-            let Some(kids) = children(parent.0, &kids_attr) else { return false };
-            let mut found: Option<Cf> = None;
-            // Index 0 of the menu bar is the Apple menu: the app menu is index 1 and has the app's name.
-            for i in 0..CFArrayGetCount(kids.0) {
-                let item = CFArrayGetValueAtIndex(kids.0, i);
-                let mut t: CFTypeRef = ptr::null();
-                if AXUIElementCopyAttributeValue(item, title_attr.0, &mut t) != 0 {
-                    continue;
-                }
-                let t = Cf(t);
-                if to_string(t.0).is_some_and(|s| s.trim() == want.trim()) {
-                    found = Some(Cf(CFRetain(item)));
-                    break;
-                }
-            }
-            let Some(item) = found else { return false };
-            if depth + 1 == path.len() {
-                return AXUIElementPerformAction(item.0, cfstr("AXPress").0) == 0;
-            }
-            // A menu bar item or a submenu item holds one AXMenu: search in it next.
-            let Some(menus) = children(item.0, &kids_attr) else { return false };
-            if CFArrayGetCount(menus.0) == 0 {
-                return false;
-            }
-            parent = Cf(CFRetain(CFArrayGetValueAtIndex(menus.0, 0)));
-        }
-        false
     }
 }

@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 
 /// Real-time conflict verdict for a proposed replacement trigger.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CandidateStatus {
+enum CandidateStatus {
     SameAsCurrent,
     FreeAll,
     FreeInApp { shared_count: usize },
@@ -120,8 +120,9 @@ impl RemapUi {
                     act.preview_for = None;
                     act.cached_status = None;
                 }
-                Err(_) => {
+                Err(reason) => {
                     self.active = None;
+                    self.notice = Some((false, reason, None));
                 }
             },
             None => {
@@ -161,8 +162,13 @@ impl RemapUi {
         used: &HashSet<Trigger>,
     ) {
         let menus = MenuAccess::with_cache(apps, &self.signed_sandbox);
-        let Ok(writer) = remap::writer_for(&target, &menus) else {
-            return;
+        let writer = match remap::writer_for(&target, &menus) {
+            Ok(writer) => writer,
+            Err(reason) => {
+                self.notice = Some((false, reason, None));
+                self.scroll_requested = true;
+                return;
+            }
         };
         let writer_label = writer.label();
         let shortcut_id = crate::agent::shortcut_id(&target);
@@ -346,6 +352,9 @@ impl RemapUi {
                 Ok((undone, restored)) => {
                     self.cached_last_applied = None;
                     self.hidden_undo = None;
+                    if let Some(act) = self.active.as_mut() {
+                        act.preview_for = None;
+                    }
                     let p = undone.plan;
                     let msg = if restored {
                         tr::undo_success(&p.app, &p.action, &p.old_keys)
@@ -689,7 +698,7 @@ impl RemapUi {
 
 /// Strictly parse custom remap text and reject tap/hold words, typos, multiple keys,
 /// bare/Shift-only typing keys, or modifier-only inputs.
-pub fn parse_remap_input(raw: &str) -> Result<Option<Trigger>, String> {
+fn parse_remap_input(raw: &str) -> Result<Option<Trigger>, String> {
     if raw.trim().is_empty() {
         return Ok(None);
     }
@@ -745,7 +754,7 @@ pub fn keycap_choice_button_for(
     let mut resp = ui.add(btn);
     let spoken = match target_hint {
         Some((app, action)) => {
-            tr::suggested_remap(&app, &action, &text)
+            tr::remap_action_to(&app, &action, &text)
         }
         None => {
             tr::remap_to(&text)
@@ -769,7 +778,7 @@ fn localized_writer_label(raw: &'static str) -> &'static str {
 
 /// Check whether moving `target` to `candidate` would collide with any existing shortcut by running
 /// the real `crate::conflicts::find` engine on a simulated copy with `target` moved.
-pub fn check_candidate(target: &Shortcut, candidate: &Trigger, all: &[Shortcut]) -> CandidateStatus {
+fn check_candidate(target: &Shortcut, candidate: &Trigger, all: &[Shortcut]) -> CandidateStatus {
     if candidate == &target.trigger {
         return CandidateStatus::SameAsCurrent;
     }
@@ -838,7 +847,7 @@ pub fn check_candidate(target: &Shortcut, candidate: &Trigger, all: &[Shortcut])
 }
 
 /// Check if a candidate trigger is both safe and syntactically supported by `writer`.
-pub fn trigger_supported_by_writer(
+fn trigger_supported_by_writer(
     writer: &Writer,
     trigger: &Trigger,
     sides: crate::model::ModifierConstraints,
@@ -858,7 +867,7 @@ pub fn trigger_supported_by_writer(
 }
 
 /// Up to `count` conflict-free ergonomic alternatives that the target's writer can actually write.
-pub fn smart_suggestions(
+fn smart_suggestions(
     target: &Shortcut,
     writer: &Writer,
     used: &HashSet<Trigger>,
@@ -1278,5 +1287,56 @@ mod tests {
             assert_eq!(std::fs::read_to_string(cfg_path).unwrap(), orig);
             assert_eq!(ui_state.notice.as_ref().unwrap().2.as_deref(), Some(japanese));
         }
+    }
+
+    #[test]
+    fn open_and_sync_surface_writer_errors_and_undo_invalidates_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("aerospace.toml");
+        std::fs::write(&cfg, "[mode.main.binding]\nalt-h = 'focus left'\n").unwrap();
+        let target = Shortcut::new("AeroSpace", "focus left", Trigger::combo(OPT, "H"), Scope::Global, Origin::ConfigFile)
+            .bundle(Some(remap::AEROSPACE))
+            .detail(format!("{} · [mode.main.binding] alt-h", cfg.display()));
+
+        let unremappable = Shortcut::new("Rectangle", "Left Half", Trigger::combo(CTRL | OPT, "Left"), Scope::Global, Origin::BuiltInDefault)
+            .bundle(Some("com.knollsoft.Rectangle"));
+        let mut ui_state = RemapUi::with_test_storage(dir.path().join("agent"));
+        ui_state.open(unremappable, vec![], None, &[], &HashSet::new());
+        assert!(!ui_state.is_open());
+        assert!(matches!(&ui_state.notice, Some((false, msg, None)) if !msg.is_empty()));
+        assert!(ui_state.take_scroll_request());
+
+        // Open a valid target, then disable it in the next scan: sync_with_scan surfaces the reason.
+        ui_state.open(target.clone(), vec![target.clone()], Some(Trigger::combo(OPT, "J")), &[], &HashSet::new());
+        assert!(ui_state.is_open());
+        let disabled = target.clone().enabled(false);
+        ui_state.sync_with_scan(std::slice::from_ref(&disabled), &[], &HashSet::new());
+        assert!(!ui_state.is_open());
+        assert!(matches!(&ui_state.notice, Some((false, msg, None)) if !msg.is_empty()));
+
+        // Apply a remap, keep an open resolver card with a cached preview, and click Undo: preview_for must clear.
+        let plan = remap::propose(&target, "k1", &Trigger::combo(OPT, "J"), &MenuAccess::new(&[])).unwrap();
+        remap::apply_in(ui_state.test_storage_dir.as_ref().unwrap(), &plan).unwrap();
+        ui_state.cached_last_applied = None;
+        let updated = Shortcut::new("AeroSpace", "focus left", Trigger::combo(OPT, "J"), Scope::Global, Origin::ConfigFile)
+            .bundle(Some(remap::AEROSPACE))
+            .detail(format!("{} · [mode.main.binding] alt-j", cfg.display()));
+        ui_state.open(updated.clone(), vec![updated.clone()], Some(Trigger::combo(OPT, "K")), &[], &HashSet::new());
+        ui_state.active.as_mut().unwrap().preview_for = Some(("k1".into(), Trigger::combo(OPT, "K")));
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui_state.show_undo_and_status_bar(ui);
+        });
+        out1.textures_delta.clear();
+        let nodes = out1.platform_output.accesskit_update.unwrap().nodes;
+        let (undo_id, _) = nodes.iter().find(|(_, n)| n.label() == Some(tr::undo_last_remap())).expect("Undo button");
+        let click = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: *undo_id, data: None };
+        let mut out2 = ctx.run_ui(egui::RawInput { events: vec![egui::Event::AccessKitActionRequest(click)], ..Default::default() }, |ui| {
+            assert!(ui_state.show_undo_and_status_bar(ui).changed());
+        });
+        out2.textures_delta.clear();
+        assert!(ui_state.active.as_ref().unwrap().preview_for.is_none());
     }
 }

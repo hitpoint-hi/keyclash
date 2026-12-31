@@ -175,7 +175,7 @@ fn main() -> eframe::Result {
         let md = report::markdown(&r, custom_only);
         match std::fs::write(path, md) {
             Ok(()) => write_stdout(|out| writeln!(out, "{}", tr::wrote(&path))),
-            Err(e) => eprintln!("{}", tr::write_failed(&path, &e)),
+            Err(e) => eprintln!("{}", tr::file_write_failed(&path, &e)),
         }
         return Ok(());
     }

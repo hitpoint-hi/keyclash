@@ -190,16 +190,6 @@ messages! {
         "{0} geschrieben",
         "Écriture de {0} terminée",
     ],
-    write_failed(a, b) => [
-        "cannot write {0}: {1}",
-        "无法写入 {0}：{1}",
-        "無法寫入 {0}：{1}",
-        "{0}に書き込めません：{1}",
-        "{0} 쓰기 실패: {1}",
-        "No se puede escribir en {0}. {1}",
-        "Schreiben in {0} fehlgeschlagen. {1}",
-        "Écriture dans {0} impossible. {1}",
-    ],
     metal_unavailable(a) => [
         "Metal/WGPU renderer unavailable ({0}); falling back to OpenGL.",
         "Metal/WGPU 不可用（{0}），改用 OpenGL。",

@@ -18,14 +18,29 @@ pub fn data_dir() -> PathBuf {
 
 /// Write a data file through a temporary file and a rename, so a stop in the middle keeps the old file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+    use std::io::Write;
+
+    let target = if path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+        std::fs::canonicalize(path)?
+    } else {
+        path.to_path_buf()
+    };
+    let parent = target
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    let mut temp = tempfile::Builder::new()
+        .prefix(&format!(".{name}.tmp-"))
+        .tempfile_in(parent)?;
+    if let Ok(meta) = std::fs::metadata(&target) {
+        temp.as_file().set_permissions(meta.permissions())?;
     }
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".tmp");
-    let temp = path.with_file_name(name);
-    std::fs::write(&temp, bytes)?;
-    std::fs::rename(temp, path)
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(&target).map_err(|e| e.error)?;
+    Ok(())
 }
 
 /// Read a JSON data file. None when the file is absent.
@@ -159,7 +174,6 @@ fn installed_apps_at(roots: impl IntoIterator<Item = PathBuf>, volumes: &Path) -
             path: canon.to_string_lossy().to_string(),
             running: false,
             background_only: bg,
-            has_menu_file: false,
             has_electron: canon.join("Contents/Resources/app.asar").exists(),
         });
     };
@@ -194,7 +208,7 @@ fn installed_apps_at(roots: impl IntoIterator<Item = PathBuf>, volumes: &Path) -
 
 /// Two different apps can declare the same display name ("ChatGPT.app" and "ChatGPT Classic.app"
 /// both say "ChatGPT"). Finder shows the file name, so use the file name for such apps.
-pub fn use_file_names_for_twins(apps: &mut [AppInfo]) {
+fn use_file_names_for_twins(apps: &mut [AppInfo]) {
     let mut ids: HashMap<String, HashSet<String>> = HashMap::new();
     for a in apps.iter() {
         ids.entry(a.name.to_lowercase()).or_default().insert(a.bundle.clone().unwrap_or_else(|| a.path.clone()));
@@ -230,7 +244,7 @@ pub(crate) fn has_app(apps: &[AppInfo], bundle: &str) -> bool {
 pub const MACOS: &str = "com.apple.macos";
 
 /// "No key" marker in symbolichotkeys parameters (0xffff).
-pub const NO_KEY: i64 = 65535;
+const NO_KEY: i64 = 65535;
 
 const SPACES_PATHS: [&str; 2] = [
     "/System/Library/ExtensionKit/Extensions/KeyboardSettings.appex/Contents/Resources/DefaultSpacesShortcuts.xml",
@@ -805,7 +819,7 @@ fn shortcuts_in_domain(apps: &[AppInfo], domain: &str, v: &plist::Value, file: &
 
 /// Maccy: only "popup" is a system-wide hotkey. Pin, delete and preview act on the open
 /// clipboard list (Maccy's settings name them "in the open window"). Estimated from Maccy's settings.
-pub fn window_only_key(domain: &str, key: &str) -> bool {
+fn window_only_key(domain: &str, key: &str) -> bool {
     domain == "org.p0deje.Maccy" && key.starts_with("KeyboardShortcuts_") && key != "KeyboardShortcuts_popup"
 }
 
@@ -1390,7 +1404,7 @@ fn wispr_flow(home: &Path) -> Vec<Shortcut> {
 
 /// One hotkey found in a JSON settings file: the key path, the stored text and the keys.
 #[derive(Debug, PartialEq)]
-pub struct JsonHotkey {
+struct JsonHotkey {
     pub path: Vec<String>,
     pub text: String,
     pub trigger: Trigger,
@@ -1406,7 +1420,7 @@ fn settings_accelerator(text: &str) -> Option<Trigger> {
 
 /// Find hotkeys in JSON settings. A hotkey is text such as "Alt+Space" below a key whose
 /// name says shortcut, hotkey or accelerator (Todoist: `global_shortcuts.quick_add`).
-pub fn hotkeys_in_json(v: &serde_json::Value) -> Vec<JsonHotkey> {
+fn hotkeys_in_json(v: &serde_json::Value) -> Vec<JsonHotkey> {
     fn walk(v: &serde_json::Value, path: &mut Vec<String>, out: &mut Vec<JsonHotkey>) {
         if path.len() > 8 {
             return;
@@ -1503,6 +1517,7 @@ fn chatgpt_dictation_trigger(key: &str, hold: bool) -> Option<Trigger> {
     let double = match normalized.as_str() {
         "doubleoption" | "doublealt" | "leftoption+rightoption" | "leftalt+rightalt" => Some(OPT),
         "doublecommand" | "leftcommand+rightcommand" | "leftcmd+rightcmd" | "leftmeta+rightmeta" => Some(CMD),
+        "doublecontrol" | "doublectrl" | "leftcontrol+rightcontrol" | "leftctrl+rightctrl" => Some(CTRL),
         "doubleshift" | "leftshift+rightshift" => Some(SHIFT),
         _ => None,
     };
@@ -1793,13 +1808,12 @@ fn menus_of_app(a: &AppInfo) -> Vec<Shortcut> {
     out
 }
 
-pub fn menu_file_shortcuts(apps: &mut [AppInfo]) -> (Vec<Shortcut>, SourceNote) {
+pub fn menu_file_shortcuts(apps: &[AppInfo]) -> (Vec<Shortcut>, SourceNote) {
     let per_app = par_map(apps, 8, menus_of_app);
     let mut out = Vec::new();
     let mut with = 0;
-    for (a, list) in apps.iter_mut().zip(per_app) {
+    for list in per_app {
         if !list.is_empty() {
-            a.has_menu_file = true;
             with += 1;
         }
         out.extend(list);
@@ -1809,7 +1823,7 @@ pub fn menu_file_shortcuts(apps: &mut [AppInfo]) -> (Vec<Shortcut>, SourceNote) 
 }
 
 /// Run `f` over `items` on a few threads, keeping the order.
-pub fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     if items.is_empty() {
         return Vec::new();
     }
@@ -1877,7 +1891,7 @@ pub fn running_programs() -> Vec<(i32, String)> {
     out
 }
 
-pub fn running_apps() -> Vec<(i32, String)> {
+fn running_apps() -> Vec<(i32, String)> {
     running_programs().into_iter().filter_map(|(pid, path)| Some((pid, app_of_program(&path)?.to_owned()))).collect()
 }
 
@@ -1985,13 +1999,13 @@ pub fn live_menu_shortcuts(apps: &[AppInfo]) -> (LiveMenus, SourceNote) {
 
 // ---------------------------------------------------------------- memory of menus
 
-pub fn cache_path() -> PathBuf {
+fn cache_path() -> PathBuf {
     data_dir().join("menus.json")
 }
 
 /// Version of the remembered menus. Version 1 (no number in the file) stored a false Shift
 /// on every letter key, so those files are not used.
-pub const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 3;
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 pub struct MenuCache {
@@ -2098,7 +2112,10 @@ fn load_cache_at(path: &Path) -> std::io::Result<MenuCache> {
 /// Keep one app's live menus so the app stays listed after it quits.
 pub fn remember_menus(bundle: &str, list: Vec<Shortcut>, complete: bool) {
     let apps = installed_apps();
-    let Some(app) = apps.iter().find(|a| a.bundle.as_deref() == Some(bundle)) else { return };
+    let Some(app) = apps.iter().find(|a| a.bundle.as_deref() == Some(bundle)) else {
+        crate::hotkey::log(&format!("remember_menus: skipped unmatched bundle {bundle}"));
+        return;
+    };
     update_menu_cache(|cache| {
         if complete {
             cache.remember(app, now_secs(), list);
@@ -2124,10 +2141,7 @@ fn update_menu_cache_at(path: &Path, change: impl FnOnce(&mut MenuCache)) -> std
     cache.version = CACHE_VERSION;
     change(&mut cache);
     let bytes = serde_json::to_vec(&cache).map_err(std::io::Error::other)?;
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, bytes)?;
-    std::fs::rename(temp, path)?;
-    Ok(())
+    write_atomic(path, &bytes)
 }
 
 pub fn now_secs() -> u64 {
@@ -2838,6 +2852,7 @@ mod tests {
         for (key, mods) in [
             ("Left Option + Right Option", OPT), ("Double-Alt", OPT), ("left_alt+right_alt", OPT),
             ("leftcommand+rightcommand", CMD), ("leftcmd+rightcmd", CMD), ("leftmeta+rightmeta", CMD),
+            ("DoubleControl", CTRL), ("Double-Ctrl", CTRL), ("LeftControl+RightControl", CTRL), ("left_ctrl+right_ctrl", CTRL),
             ("leftshift+rightshift", SHIFT),
         ] {
             assert_eq!(chatgpt_dictation_trigger(key, true), Some(Trigger::ModTap { mods, taps: 2 }), "{key}");
@@ -3121,6 +3136,58 @@ mod tests {
         assert!(kept.iter().any(|n| n.starts_with("favorites.json.bad-")), "{kept:?}");
         assert_eq!(read_json::<Vec<String>>(&dir.join("absent.json")), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_preserves_existing_files_permissions_and_symlinks_and_cleans_up() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target_as_dir = dir.path().join("occupied.json");
+        std::fs::create_dir(&target_as_dir).unwrap();
+        // A preexisting sibling temp file must neither block write_atomic nor be deleted on error.
+        let preexisting = dir.path().join(format!(".occupied.json.tmp-{}-0", std::process::id()));
+        std::fs::write(&preexisting, b"keep me").unwrap();
+
+        // Renaming a file over a directory fails and must clean up ONLY its own temp file.
+        assert!(write_atomic(&target_as_dir, b"{\"ok\":true}").is_err());
+        assert_eq!(std::fs::read(&preexisting).unwrap(), b"keep me");
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            2,
+            "unexpected leftover files in dir: {entries:?}"
+        );
+
+        // Preexisting sibling temp file must not prevent a normal write_atomic or get deleted.
+        let normal = dir.path().join("normal.json");
+        let sibling = dir.path().join(format!(".normal.json.tmp-{}-0", std::process::id()));
+        std::fs::write(&sibling, b"untouched").unwrap();
+        std::fs::write(&normal, b"old").unwrap();
+        std::fs::set_permissions(&normal, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_atomic(&normal, b"new").unwrap();
+        assert_eq!(std::fs::read(&normal).unwrap(), b"new");
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"untouched");
+        assert_eq!(std::fs::metadata(&normal).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // Valid symlink target is updated in place without replacing the symlink.
+        let link = dir.path().join("theme-link");
+        symlink(&normal, &link).unwrap();
+        write_atomic(&link, b"dark").unwrap();
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&normal).unwrap(), b"dark");
+
+        // Read-only directory returns error cleanly.
+        let ro_dir = dir.path().join("readonly");
+        std::fs::create_dir(&ro_dir).unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let res = write_atomic(&ro_dir.join("settings.json"), b"{}");
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(res.is_err());
     }
 
     #[test]

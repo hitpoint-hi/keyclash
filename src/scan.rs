@@ -17,8 +17,6 @@ pub struct ScanResult {
     /// Bundle ids whose latest remembered/watcher read was incomplete (`complete: false`),
     /// kept separate from `incomplete_live_bundles` so freshly observed rows are never marked `retained_menu`.
     pub incomplete_remembered: HashSet<String>,
-    /// Bundle ids with remembered menus, and when (seconds since 1970).
-    pub remembered: Vec<(String, u64)>,
     /// Legacy remembered rows may come from partial scans. Only verified menus replace static rows.
     pub verified_remembered: HashSet<String>,
     pub ax_trusted: bool,
@@ -145,7 +143,7 @@ pub fn quick_scan() -> ScanResult {
         r.shortcuts.extend(js);
     }
 
-    let (menus, n) = menu_file_shortcuts(&mut apps);
+    let (menus, n) = menu_file_shortcuts(&apps);
     lap("menus");
     r.shortcuts.extend(menus);
     r.notes.push(n);
@@ -153,10 +151,11 @@ pub fn quick_scan() -> ScanResult {
     // Menus read live in earlier runs.
     let cache = load_cache();
     let mut remembered = 0;
+    let mut remembered_apps = 0usize;
     for app in &apps {
-        let Some((when, list)) = cache.menus_for(app) else { continue };
+        let Some((_when, list)) = cache.menus_for(app) else { continue };
         let Some(b) = &app.bundle else { continue };
-        r.remembered.push((b.clone(), when));
+        remembered_apps += 1;
         if cache.is_verified(b) {
             r.verified_remembered.insert(b.clone());
         }
@@ -168,7 +167,7 @@ pub fn quick_scan() -> ScanResult {
         }
     }
     if remembered > 0 {
-        r.notes.push(SourceNote { name: "Remembered live menus".into(), count: remembered, status: format!("{} installed app versions read on an earlier scan", r.remembered.len()), ok: true });
+        r.notes.push(SourceNote { name: "Remembered live menus".into(), count: remembered, status: format!("{remembered_apps} installed app versions read on an earlier scan"), ok: true });
     }
     r.apps = apps;
     r
@@ -210,7 +209,7 @@ pub fn deep_scan(base: &ScanResult) -> ScanResult {
 }
 
 /// Keep recently observed menus available during and after a deep scan.
-pub fn remember_in(quick: &mut ScanResult, bundle: &str, list: &[Shortcut], now: u64, complete: bool) {
+fn remember_in(quick: &mut ScanResult, bundle: &str, list: &[Shortcut], complete: bool) {
     let mut remember = list.to_vec();
     for item in &mut remember {
         item.origin = Origin::RememberedMenu;
@@ -221,13 +220,7 @@ pub fn remember_in(quick: &mut ScanResult, bundle: &str, list: &[Shortcut], now:
     });
     quick.shortcuts.extend(remember);
     if complete {
-        quick.remembered.retain(|(b, _)| b != bundle);
         quick.verified_remembered.insert(bundle.to_owned());
-    }
-    if !quick.remembered.iter().any(|(b, _)| b == bundle) {
-        quick.remembered.push((bundle.to_owned(), now));
-    }
-    if complete {
         quick.incomplete_remembered.remove(bundle);
     } else {
         quick.incomplete_remembered.insert(bundle.to_owned());
@@ -235,7 +228,7 @@ pub fn remember_in(quick: &mut ScanResult, bundle: &str, list: &[Shortcut], now:
 }
 
 /// Merge observations from the background watcher into an already visible scan.
-pub fn add_live(deep: &mut ScanResult, bundle: &str, list: Vec<Shortcut>, complete: bool) {
+fn add_live(deep: &mut ScanResult, bundle: &str, list: Vec<Shortcut>, complete: bool) {
     let observations = MenuObservations::new(list.iter());
     reconcile_menus(&mut deep.shortcuts, &observations, complete, |s| {
         s.origin == Origin::LiveMenu && s.bundle.as_deref() == Some(bundle)
@@ -260,7 +253,6 @@ pub fn learn_menu(
     deep: Option<&mut ScanResult>,
     bundle: &str,
     rows: Vec<Shortcut>,
-    now: u64,
     complete: bool,
 ) {
     if let Some(deep) = deep.as_ref()
@@ -269,9 +261,9 @@ pub fn learn_menu(
         let known: Vec<_> = deep.shortcuts.iter().filter(|s| {
             s.origin == Origin::LiveMenu && s.bundle.as_deref() == Some(bundle)
         }).cloned().collect();
-        remember_in(quick, bundle, &known, now, true);
+        remember_in(quick, bundle, &known, true);
     }
-    remember_in(quick, bundle, &rows, now, complete);
+    remember_in(quick, bundle, &rows, complete);
     if let Some(deep) = deep {
         add_live(deep, bundle, rows, complete);
     }
@@ -536,10 +528,10 @@ mod learn_tests {
     #[test]
     fn a_learned_menu_replaces_the_menu_file_before_the_deep_scan_ends() {
         let mut quick = ScanResult { shortcuts: vec![item("From file", Origin::MenuFile), item("Old memory", Origin::RememberedMenu)], ..Default::default() };
-        remember_in(&mut quick, "com.microsoft.Word", &[item("Insert Link", Origin::LiveMenu)], 7, true);
+        remember_in(&mut quick, "com.microsoft.Word", &[item("Insert Link", Origin::LiveMenu)], true);
         let merged = merge(&quick, None);
         assert_eq!(actions(&merged), [("Insert Link".to_string(), Origin::RememberedMenu)]);
-        assert_eq!(quick.remembered, [("com.microsoft.Word".to_string(), 7)]);
+        assert!(quick.verified_remembered.contains("com.microsoft.Word"));
     }
 
     #[test]
@@ -550,7 +542,6 @@ mod learn_tests {
                 item("Save", Origin::RememberedMenu),
                 item("Print", Origin::MenuFile),
             ],
-            remembered: vec![("com.microsoft.Word".into(), 7)],
             ..Default::default()
         };
         let deep = ScanResult {
@@ -583,9 +574,9 @@ mod learn_tests {
         let print = item("Print", Origin::LiveMenu).detail("File › Print");
         let mut quick = ScanResult::default();
         let mut deep = ScanResult::default();
-        remember_in(&mut quick, bundle, &[find.clone(), print.clone()], 7, true);
+        remember_in(&mut quick, bundle, &[find.clone(), print.clone()], true);
         add_live(&mut deep, bundle, vec![find.clone(), print], true);
-        remember_in(&mut quick, bundle, &[find.clone()], 8, false);
+        remember_in(&mut quick, bundle, &[find.clone()], false);
         add_live(&mut deep, bundle, vec![find], false);
         let merged = merge(&quick, Some(&deep));
         assert_eq!(actions(&merged), [("Print".into(), Origin::LiveMenu), ("Find".into(), Origin::LiveMenu)]);
@@ -637,8 +628,8 @@ mod learn_tests {
         add_live(&mut deep, bundle, vec![print, find.clone()], true);
         assert_eq!(merge(&quick, Some(&deep)).shortcuts[0].trigger, Trigger::combo(CMD, "K"));
 
-        learn_menu(&mut quick, Some(&mut deep), bundle, vec![find.clone()], 8, false);
-        learn_menu(&mut quick, Some(&mut deep), bundle, vec![find], 9, false);
+        learn_menu(&mut quick, Some(&mut deep), bundle, vec![find.clone()], false);
+        learn_menu(&mut quick, Some(&mut deep), bundle, vec![find], false);
         let merged = merge(&quick, Some(&deep));
         assert_eq!(actions(&merged), [("Print".into(), Origin::LiveMenu), ("Find".into(), Origin::LiveMenu)]);
         assert_eq!(merged.shortcuts[0].trigger, Trigger::combo(CMD, "K"));
@@ -673,7 +664,7 @@ mod learn_tests {
         let mut quick = ScanResult { shortcuts: vec![item("From file", Origin::MenuFile)], ..Default::default() };
         let mut deep = ScanResult { shortcuts: vec![item("Early read", Origin::LiveMenu)], live_bundles: vec!["com.microsoft.Word".into()], ..Default::default() };
         let new = [item("Insert Link", Origin::LiveMenu), item("Find", Origin::LiveMenu)];
-        remember_in(&mut quick, "com.microsoft.Word", &new, 7, true);
+        remember_in(&mut quick, "com.microsoft.Word", &new, true);
         add_live(&mut deep, "com.microsoft.Word", new.to_vec(), true);
         let merged = merge(&quick, Some(&deep));
         assert_eq!(actions(&merged), [("Insert Link".to_string(), Origin::LiveMenu), ("Find".to_string(), Origin::LiveMenu)]);

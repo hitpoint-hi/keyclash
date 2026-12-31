@@ -39,12 +39,15 @@ impl Store {
 
     /// Presses from `from_day` on (None: all days), summed per keys and app.
     pub fn rows(&self, from_day: Option<&str>) -> Vec<Row> {
+        static BAD_CODE_LOGGED: AtomicBool = AtomicBool::new(false);
         let mut sum: HashMap<(Trigger, String), u32> = HashMap::new();
         for (_, apps) in self.days.iter().filter(|(d, _)| from_day.is_none_or(|f| d.as_str() >= f)) {
             for (bundle, keys) in apps {
                 for (c, n) in keys {
                     if let Some(t) = decode(c) {
                         *sum.entry((t, bundle.clone())).or_default() += n;
+                    } else if !BAD_CODE_LOGGED.swap(true, Ordering::Relaxed) {
+                        crate::hotkey::log(&format!("usage: skipped undecodable trigger key {c:?}"));
                     }
                 }
             }
@@ -81,7 +84,7 @@ pub fn decode(s: &str) -> Option<Trigger> {
 }
 
 /// True for a key press that is a shortcut and not typing: ⌘, ⌃, ⌥ or 🌐 is held, or the key is F1 to F20.
-pub fn countable(t: &Trigger) -> bool {
+fn countable(t: &Trigger) -> bool {
     match t {
         Trigger::Combo { mods, key } => mods & (CMD | CTRL | OPT | FN) != 0 || is_f_key(key),
         _ => true,
@@ -228,7 +231,7 @@ unsafe extern "C" {
 }
 
 /// The local date of a moment, as "2026-11-09".
-pub fn day_key(secs: u64) -> String {
+fn day_key(secs: u64) -> String {
     let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
     let t = secs as i64;
     let tm = unsafe {
@@ -364,15 +367,18 @@ fn save(g: &mut State) {
         return;
     }
     let p = path();
-    if let Some(d) = p.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    // Write a new file, then swap it in: a stop in the middle keeps the old counts.
-    let tmp = p.with_extension("json.tmp");
-    if let Ok(b) = serde_json::to_vec(&g.store) {
-        if std::fs::write(&tmp, b).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
-            g.dirty = false;
-            g.last_save = Instant::now();
+    match serde_json::to_vec(&g.store) {
+        Ok(b) => match crate::sources::write_atomic(&p, &b) {
+            Ok(()) => {
+                g.dirty = false;
+                g.last_save = Instant::now();
+            }
+            Err(e) => {
+                crate::hotkey::log(&format!("could not save {}: {e}", p.display()));
+            }
+        },
+        Err(e) => {
+            crate::hotkey::log(&format!("could not encode {}: {e}", p.display()));
         }
     }
 }
@@ -401,6 +407,18 @@ enum Msg {
 }
 
 static TX: OnceLock<Sender<Msg>> = OnceLock::new();
+static WORKER_LOST_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn send_usage(msg: Msg) {
+    if let Some(tx) = TX.get()
+        && tx.send(msg).is_err()
+    {
+        COUNTING.store(false, Ordering::Relaxed);
+        if !WORKER_LOST_LOGGED.swap(true, Ordering::Relaxed) {
+            crate::hotkey::log("usage: background worker disconnected; counting stopped");
+        }
+    }
+}
 
 /// From the key listener, for each key press that is not a repeat. Only a press with ⌘, ⌃, ⌥ or 🌐
 /// (arrows and F-keys carry the 🌐 flag) is passed on. Plain typing stops here.
@@ -408,9 +426,7 @@ pub fn key_down(code: i64, flags: i64, pid: i32) {
     if flags & (NS_CONTROL | NS_OPTION | NS_COMMAND | NS_FN) == 0 || PAUSED.load(Ordering::Relaxed) {
         return;
     }
-    if let Some(tx) = TX.get() {
-        let _ = tx.send(Msg::Key { code, flags, pid });
-    }
+    send_usage(Msg::Key { code, flags, pid });
 }
 
 /// From the key listener: a modifier-only trigger was pressed (⌘ twice).
@@ -418,9 +434,7 @@ pub fn trigger_pressed(t: Trigger, bundle: Option<String>) {
     if PAUSED.load(Ordering::Relaxed) {
         return;
     }
-    if let Some(tx) = TX.get() {
-        let _ = tx.send(Msg::Trigger(t, bundle));
-    }
+    send_usage(Msg::Trigger(t, bundle));
 }
 
 /// The app that owns a process: `lsappinfo info -only bundleid <pid>` prints `bundleID="com.apple.Safari"`.

@@ -121,7 +121,7 @@ fn kind_counts(c: &[Conflict]) -> Value {
     Value::Object(m)
 }
 
-pub fn summary_json(r: &ScanResult, deep: bool) -> Value {
+fn summary_json(r: &ScanResult, deep: bool) -> Value {
     let (name, id) = crate::layout::report_identity();
     summary_for_rows(r, &r.shortcuts, &conflicts::for_view(&r.shortcuts, false, &r.not_running(), true), deep, &name, id.as_deref())
 }
@@ -134,8 +134,20 @@ fn summary_for_rows(
     name: &str,
     id: Option<&str>,
 ) -> Value {
+    summary_for_rows_with_log(r, rows, conflicts, deep, name, id, remap::applied_log())
+}
+
+fn summary_for_rows_with_log(
+    r: &ScanResult,
+    rows: &[Shortcut],
+    conflicts: &[Conflict],
+    deep: bool,
+    name: &str,
+    id: Option<&str>,
+    applied_log: Result<Vec<remap::Applied>, String>,
+) -> Value {
     let apps: HashSet<String> = rows.iter().map(|s| s.owner()).collect();
-    json!({
+    let mut out = json!({
         "shortcuts": rows.iter().filter(|s| s.enabled).count(),
         "apps_and_tools": apps.len(),
         "conflicts": kind_counts(conflicts),
@@ -146,9 +158,22 @@ fn summary_for_rows(
         "live_menu_apps": r.live_bundles.len(),
         "accessibility_permission": r.ax_trusted,
         "use_counter_on": !crate::usage::paused(),
-        "applied_changes": remap::applied_log().ok().map(|log| log.iter().filter(|a| !a.pending).count()),
-        "sources": r.notes.iter().map(|n| json!({ "name": n.name, "count": n.count, "status": n.status })).collect::<Vec<_>>(),
-    })
+        "applied_changes": Value::Null,
+        "sources": r.notes.iter().map(|n| json!({ "name": n.name, "count": n.count, "status": n.status, "ok": n.ok })).collect::<Vec<_>>(),
+    });
+    let obj = out.as_object_mut().expect("object");
+    match applied_log {
+        Ok(log) => {
+            obj.insert("applied_changes".into(), json!(log.iter().filter(|a| !a.pending).count()));
+            if log.last().is_some_and(|a| a.pending) {
+                obj.insert("pending_recovery".into(), json!(true));
+            }
+        }
+        Err(err) => {
+            obj.insert("applied_changes_error".into(), json!(err));
+        }
+    }
+    out
 }
 
 /// The inventory and conflicts for `--report --json`.
@@ -181,7 +206,7 @@ pub fn report_json(r: &ScanResult, deep: bool, custom_only: bool) -> Value {
 }
 
 /// Modifier words or symbols ("ctrl opt", "⌃⌥", "hyper") to modifier bits.
-pub fn parse_mods(text: &str) -> Result<u8, String> {
+fn parse_mods(text: &str) -> Result<u8, String> {
     let mut m = 0;
     let mut rest = String::new();
     for c in text.chars() {
@@ -244,14 +269,6 @@ impl Session {
     fn rescan(&mut self) {
         self.scan = run_scan(self.deep);
         self.signed_sandbox.get_mut().clear();
-    }
-
-    fn find(&self, id: &str) -> Result<&Shortcut, String> {
-        self.scan
-            .shortcuts
-            .iter()
-            .find(|s| shortcut_id(s) == id)
-            .ok_or_else(|| format!("No shortcut has the id {id}. Ids change when keys change; list or look up the shortcut again."))
     }
 
     /// Conflicts that involve one shortcut: (kind, keys, other members).
@@ -371,7 +388,10 @@ impl Session {
             "propose_change" => {
                 let id = need_str(args, "id")?;
                 let new = check_typed(need_str(args, "new_keys")?)?;
-                let idx = list.iter().position(|s| shortcut_id(s) == id).ok_or_else(|| self.find(id).err().unwrap_or_default())?;
+                let idx = list
+                    .iter()
+                    .position(|s| shortcut_id(s) == id)
+                    .ok_or_else(|| format!("No shortcut has the id {id}. Ids change when keys change; list or look up the shortcut again."))?;
                 let s = &list[idx];
                 let plan = remap::propose(s, id, &new, &menus)?;
                 remap::save_plan(&plan)?;
@@ -785,5 +805,44 @@ mod tests {
         assert_eq!(lookup["used_by"].as_array().unwrap().len(), 2);
         let free = s.call("free_keys", &json!({"modifiers":"ctrl opt", "near":"j"})).unwrap();
         assert!(free["free"].as_array().unwrap().iter().any(|v| v["typed"] == "ctrl opt j"));
+    }
+
+    #[test]
+    fn summary_reports_source_ok_applied_error_and_pending_recovery() {
+        let scan = ScanResult {
+            notes: vec![
+                SourceNote { name: "Ok source".into(), count: 2, status: "read".into(), ok: true },
+                SourceNote { name: "Failed source".into(), count: 0, status: "denied".into(), ok: false },
+            ],
+            ..Default::default()
+        };
+        let err_summary = summary_for_rows_with_log(&scan, &[], &[], false, "U.S.", None, Err("corrupt log".into()));
+        assert_eq!(err_summary["sources"][0]["ok"], true);
+        assert_eq!(err_summary["sources"][1]["ok"], false);
+        assert_eq!(err_summary["applied_changes"], Value::Null);
+        assert_eq!(err_summary["applied_changes_error"], "corrupt log");
+        assert!(err_summary.get("pending_recovery").is_none());
+
+        let plan = remap::Plan {
+            plan_id: "p1".into(),
+            shortcut_id: "k1".into(),
+            app: "AeroSpace".into(),
+            action: "focus left".into(),
+            old_keys: "⌥H".into(),
+            new_keys: "⌥J".into(),
+            new_typed: "opt j".into(),
+            writer: "AeroSpace config file".into(),
+            change: remap::Change::File { path: "/tmp/a.toml".into(), before: "a".into(), after: "b".into() },
+            after_apply: "reload".into(),
+            created: 1,
+        };
+        let log = vec![
+            remap::Applied { plan: plan.clone(), applied_at: 1, backup: None, pending: false },
+            remap::Applied { plan, applied_at: 2, backup: None, pending: true },
+        ];
+        let pending_summary = summary_for_rows_with_log(&scan, &[], &[], false, "U.S.", None, Ok(log));
+        assert_eq!(pending_summary["applied_changes"], 1);
+        assert_eq!(pending_summary["pending_recovery"], true);
+        assert!(pending_summary.get("applied_changes_error").is_none());
     }
 }

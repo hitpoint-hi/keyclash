@@ -205,6 +205,7 @@ pub struct AtlasApp {
     rx: Option<mpsc::Receiver<Msg>>,
     loaded: bool,
     scanning: bool,
+    scan_failed: bool,
     tab: Tab,
     settings_open: bool,
     updates: crate::updates::Checker,
@@ -243,7 +244,7 @@ pub struct AtlasApp {
     shot_asked: bool,
     started: std::time::Instant,
     last_trust_check: std::time::Instant,
-    install_msg: Option<String>,
+    install_msg: Option<(bool, String)>,
     keyboard: crate::keyboard::KeyboardMap,
     selected_app: Option<String>,
     app_filter: String,
@@ -264,7 +265,7 @@ pub struct AtlasApp {
     used: HashSet<Trigger>,
     /// Installed apps that are not open now (bundle ids).
     not_running: HashSet<String>,
-    export_msg: Option<String>,
+    export_msg: Option<(bool, String)>,
     remap_ui: crate::remap_ui::RemapUi,
     rescan_pending: bool,
     raycast_import: crate::welcome::RaycastImportUi,
@@ -294,6 +295,8 @@ pub struct AtlasApp {
     show_welcome: bool,
     /// The tick box for the use counter on the welcome page.
     welcome_count: bool,
+    #[cfg(test)]
+    test_scan_launcher: Option<Box<dyn FnMut(&egui::Context) -> mpsc::Receiver<Msg>>>,
 }
 
 impl AtlasApp {
@@ -322,6 +325,7 @@ impl AtlasApp {
             rx: None,
             loaded,
             scanning: false,
+            scan_failed: false,
             tab: Tab::Conflicts,
             settings_open: false,
             updates: Default::default(),
@@ -384,6 +388,8 @@ impl AtlasApp {
             in_app_remaps: Vec::new(),
             show_welcome: false,
             welcome_count: false,
+            #[cfg(test)]
+            test_scan_launcher: None,
             logo: crate::bundle::decode_png(crate::bundle::LOGO_PNG).map(|(rgba, w, h)| {
                 let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
                 cc.egui_ctx.load_texture("logo", img, egui::TextureOptions::LINEAR)
@@ -462,6 +468,13 @@ impl AtlasApp {
 
     /// Read files, then app code and live menus, on a background thread.
     fn start_scan(&mut self, ctx: &egui::Context) {
+        #[cfg(test)]
+        if let Some(launcher) = self.test_scan_launcher.as_mut() {
+            self.rx = Some(launcher(ctx));
+            self.scanning = true;
+            self.scan_failed = false;
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -474,6 +487,7 @@ impl AtlasApp {
         });
         self.rx = Some(rx);
         self.scanning = true;
+        self.scan_failed = false;
     }
 
     /// Build the list on screen again from the scan results.
@@ -514,7 +528,24 @@ impl AtlasApp {
 
     /// Messages from the background watcher: which apps are open, and menus read from an app that started.
     fn poll_learn(&mut self) {
-        let msgs: Vec<crate::learn::LearnMsg> = self.learn_rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        let mut msgs = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.learn_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(m) => msgs.push(m),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.learn_rx = None;
+            crate::hotkey::log("learn: watcher channel disconnected");
+        }
         if msgs.is_empty() {
             return;
         }
@@ -549,7 +580,7 @@ impl AtlasApp {
                         continue;
                     }
                     let count = shortcuts.len();
-                    scan::learn_menu(&mut self.quick, self.deep.as_mut(), &bundle, shortcuts, crate::sources::now_secs(), complete);
+                    scan::learn_menu(&mut self.quick, self.deep.as_mut(), &bundle, shortcuts, complete);
                     let msg = tr::learned_shortcuts(&count, &name);
                     self.learned = Some((msg, std::time::Instant::now()));
                 }
@@ -659,7 +690,7 @@ impl AtlasApp {
     }
 
     fn is_clean_slate_conflicts(&self) -> bool {
-        if !self.is_unfiltered_real_view() || self.enabled_shortcuts == 0 || self.scanned_apps == 0 || self.has_incomplete_menus() {
+        if !self.is_unfiltered_real_view() || self.scan_failed || self.enabled_shortcuts == 0 || self.scanned_apps == 0 || self.has_incomplete_menus() {
             return false;
         }
         if self.include_inactive {
@@ -684,17 +715,8 @@ impl AtlasApp {
 
     /// Write the clash list to the Downloads folder and show it in Finder.
     fn export_markdown(&mut self) {
-        let path = crate::sources::home().join("Downloads/Keyclash report.md");
         let md = crate::report::markdown_groups(&self.data.shortcuts, self.custom_only, &self.visible_conflicts());
-        self.export_msg = Some(match std::fs::write(&path, md) {
-            Ok(()) => {
-                let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(&path).spawn();
-                tr::saved(&path.display())
-            }
-            Err(e) => {
-                tr::save_failed(&path.display(), &e)
-            }
-        });
+        self.export_msg = Some(save_download("Keyclash report.md", &md));
     }
 
     fn count(&self, k: Kind) -> usize {
@@ -823,6 +845,8 @@ impl AtlasApp {
                 let mut p = crate::panel::Panel::open(app, &self.data.shortcuts, crate::ax::is_trusted(), &self.not_running);
                 p.wants_focus = true;
                 self.set_panel(Some(p));
+            } else {
+                crate::hotkey::log("peek: Try it clicked, no target app found");
             }
         }
         if roomy && on {
@@ -849,6 +873,13 @@ impl AtlasApp {
 
     // ------------------------------------------------------------ permission
 
+    fn on_permission_granted(&mut self, ctx: &egui::Context) {
+        self.data.ax_trusted = true;
+        self.quick.ax_trusted = true;
+        self.install_msg = Some((true, tr::permission_on().into()));
+        self.request_rescan(ctx);
+    }
+
     /// Steps to turn on live menus. A plain program cannot be listed in Accessibility
     /// by its own name, so step 1 makes a real app first.
     fn permission_panel(&mut self, ui: &mut egui::Ui) {
@@ -858,12 +889,7 @@ impl AtlasApp {
         if self.screenshot.is_none() && self.last_trust_check.elapsed().as_secs_f32() > 2.0 {
             self.last_trust_check = std::time::Instant::now();
             if crate::ax::is_trusted() {
-                self.data.ax_trusted = true;
-                self.quick.ax_trusted = true;
-                self.install_msg = Some(tr::permission_on().into());
-                if !self.scanning {
-                    self.start_scan(&ctx);
-                }
+                self.on_permission_granted(&ctx);
                 return;
             }
             ctx.request_repaint_after(std::time::Duration::from_secs(2));
@@ -890,7 +916,9 @@ impl AtlasApp {
                         .on_hover_text(tr::repair_tip())
                         .clicked()
                     {
-                        self.install_msg = Some(crate::bundle::repair_permission());
+                        let msg = crate::bundle::repair_permission();
+                        let ok = msg != tr::permission_reset_failed();
+                        self.install_msg = Some((ok, msg));
                     }
                 } else if ui
                     .button(tr::install_app())
@@ -898,12 +926,8 @@ impl AtlasApp {
                     .clicked()
                 {
                     self.install_msg = Some(match crate::bundle::install_and_open() {
-                        Ok(p) => {
-                            tr::installed_prompt(&p.display())
-                        }
-                        Err(e) => {
-                            tr::install_error(&e)
-                        }
+                        Ok(p) => (true, tr::installed_prompt(&p.display())),
+                        Err(e) => (false, tr::install_failed(&e)),
                     });
                 }
                 ui.add_space(6.0);
@@ -920,8 +944,11 @@ impl AtlasApp {
                     self.last_trust_check = std::time::Instant::now() - std::time::Duration::from_secs(10);
                 }
             });
-            if let Some(m) = &self.install_msg {
-                ui.label(RichText::new(m).color(t.good));
+            if let Some((ok, m)) = &self.install_msg {
+                let lbl = ui.label(RichText::new(m).color(if *ok { t.good } else { t.clash }));
+                ui.ctx().accesskit_node_builder(lbl.id, |n| {
+                    n.set_live(egui::accesskit::Live::Polite);
+                });
             } else if !as_app {
                 ui.label(
                     RichText::new(tr::embedded_copy())
@@ -975,8 +1002,11 @@ impl AtlasApp {
             if ui.button(tr::save_markdown()).on_hover_text(tr::save_conflicts_tip()).clicked() {
                 self.export_markdown();
             }
-            if let Some(m) = &self.export_msg {
-                ui.label(RichText::new(m).color(t.good).size(12.0));
+            if let Some((ok, m)) = &self.export_msg {
+                let lbl = ui.label(RichText::new(m).color(if *ok { t.good } else { t.clash }).size(12.0));
+                ui.ctx().accesskit_node_builder(lbl.id, |n| {
+                    n.set_live(egui::accesskit::Live::Polite);
+                });
             }
         });
         ui.add_space(8.0);
@@ -998,7 +1028,7 @@ impl AtlasApp {
                     empty(ui, tr::checking_conflicts(), tr::scanning());
                 } else if self.enabled_shortcuts == 0 && self.is_unfiltered_real_view() {
                     empty(ui, tr::no_enabled_shortcuts(), &tr::check_scan_permissions(tr::sources(), tr::scan_again()));
-                } else if self.has_incomplete_menus() && self.is_unfiltered_real_view() {
+                } else if (self.has_incomplete_menus() || self.scan_failed) && self.is_unfiltered_real_view() {
                     empty(ui, tr::partial_menus(), &tr::verify_menu_shortcuts(tr::scan_again()));
                 } else if self.is_clean_slate_conflicts() {
                     let total_real = Self::real_conflict_count(&self.conflicts);
@@ -1083,10 +1113,9 @@ impl AtlasApp {
                         for &i in members.iter().take(limit) {
                             let can_remap = self.remap_ui.can_remap(&list[i], &self.data.apps);
                             if let Some(a) = member_row(ui, &list[i], c.kind == Kind::SameModifier, self.is_idle(&list[i]), action_w, can_remap) {
-                                if let RowAct::Remap(target) = a {
-                                    open_remap = Some((target, remappable_members.clone(), None));
-                                } else {
-                                    action = Some(a);
+                                match a {
+                                    MemberAct::Remap(target) => open_remap = Some((target, remappable_members.clone(), None)),
+                                    MemberAct::Fix(fix) => action = Some(RowAct::Fix(fix)),
                                 }
                             }
                             ui.end_row();
@@ -1210,20 +1239,11 @@ impl AtlasApp {
                 #[cfg(not(target_os = "macos"))]
                 let fn_flags = [];
                 let (got, egui_mods) = ui.ctx().input_mut(|i| (self.lookup_recorder.capture(&mut i.events, held, &fn_flags), i.modifiers));
-                let mut mods = held;
-                for (on, bit) in [(egui_mods.ctrl, CTRL), (egui_mods.alt, OPT), (egui_mods.shift, SHIFT), (egui_mods.mac_cmd || egui_mods.command, CMD)] {
-                    if on {
-                        mods |= bit;
-                    }
-                }
+                let mut mods = held | crate::keyboard::input_modifiers(egui_mods);
                 if let Some(RecordedLookup::Modifiers(mods)) = got {
                     self.apply_lookup(Some(modifier_text(mods)));
                 } else if let Some(RecordedLookup::Key(key, m)) = got {
-                    for (on, bit) in [(m.ctrl, CTRL), (m.alt, OPT), (m.shift, SHIFT), (m.mac_cmd || m.command, CMD)] {
-                        if on {
-                            mods |= bit;
-                        }
-                    }
+                    mods |= crate::keyboard::input_modifiers(m);
                     if key == egui::Key::Escape && mods == 0 {
                         self.recording = false;
                         #[cfg(target_os = "macos")]
@@ -1449,9 +1469,6 @@ impl AtlasApp {
                 self.apply_lookup(Some(typed_text(&tr)));
                 self.tab = Tab::Lookup;
             }
-            RowAct::Remap(target) => {
-                self.remap_ui.open(target.clone(), vec![target], None, &self.data.apps, &self.used);
-            }
         }
     }
 
@@ -1521,8 +1538,11 @@ impl AtlasApp {
                     }
                 });
                 ui.label(RichText::new(browse_count(rows.len(), self.custom_only)).size(12.5).color(t.muted));
-                if let Some(m) = &self.export_msg {
-                    ui.add(egui::Label::new(RichText::new(m).color(t.good).size(12.0)).truncate());
+                if let Some((ok, m)) = &self.export_msg {
+                    let lbl = ui.add(egui::Label::new(RichText::new(m).color(if *ok { t.good } else { t.clash }).size(12.0)).truncate());
+                    ui.ctx().accesskit_node_builder(lbl.id, |n| {
+                        n.set_live(egui::accesskit::Live::Polite);
+                    });
                 }
             });
             rows
@@ -1699,7 +1719,7 @@ impl AtlasApp {
                             });
                             for r in part {
                                 let sel = self.selected_app.as_deref() == Some(r.id.as_str());
-                                let resp = app_row(ui, &r.name, r.count, r.open, sel);
+                                let resp = app_row(ui, Some(&r.id), &r.name, r.count, r.open, sel);
                                 if resp.clicked() {
                                     self.selected_app = Some(r.id.clone());
                                 }
@@ -1787,10 +1807,14 @@ impl AtlasApp {
                 });
             });
         });
-        if let Some(front) = open_peek.and_then(|b| crate::hotkey::running_app(&b)) {
-            let mut p = crate::panel::Panel::open(front, &self.data.shortcuts, crate::ax::is_trusted(), &self.not_running);
-            p.wants_focus = true;
-            self.set_panel(Some(p));
+        if let Some(bundle) = open_peek {
+            if let Some(front) = crate::hotkey::running_app(&bundle) {
+                let mut p = crate::panel::Panel::open(front, &self.data.shortcuts, crate::ax::is_trusted(), &self.not_running);
+                p.wants_focus = true;
+                self.set_panel(Some(p));
+            } else {
+                crate::hotkey::log(&format!("peek: Open in Peek clicked for {bundle}, app not running"));
+            }
         }
         if held != 0 || ui.ui_contains_pointer() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
@@ -2035,7 +2059,7 @@ fn app_pane_owner<'a>(ui: &mut egui::Ui, visible: &[&AppEntry], selected: Option
 }
 
 /// One app in the list of the By app tab.
-fn app_row(ui: &mut egui::Ui, name: &str, n: usize, running: bool, selected: bool) -> egui::Response {
+fn app_row(ui: &mut egui::Ui, bundle: Option<&str>, name: &str, n: usize, running: bool, selected: bool) -> egui::Response {
     let t = th();
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
     let spoken = tr::app_summary(&name, &n, &if running { tr::open_now() } else { tr::not_open() });
@@ -2053,7 +2077,7 @@ fn app_row(ui: &mut egui::Ui, name: &str, n: usize, running: bool, selected: boo
         let g = theme::fit(ui, text, count_x - rect.left() - 54.0);
         ui.painter().galley(egui::pos2(rect.left() + 44.0, rect.center().y - g.size().y / 2.0), g, t.text);
         let icon = egui::Rect::from_center_size(egui::pos2(rect.left() + 27.0, rect.center().y), egui::vec2(18.0, 18.0));
-        crate::icons::paint(ui, icon, None, name);
+        crate::icons::paint(ui, icon, bundle, name);
         // A green dot marks an app that is open now. The "Open now" heading above says it in words.
         if running {
             ui.painter().circle_filled(egui::pos2(rect.left() + 8.0, rect.center().y), 3.0, t.good);
@@ -2087,7 +2111,12 @@ fn scope_tag(ui: &mut egui::Ui, s: &Shortcut) {
     }
 }
 
-fn member_row(ui: &mut egui::Ui, s: &Shortcut, show_keys: bool, idle: bool, action_w: f32, can_remap: bool) -> Option<RowAct> {
+enum MemberAct {
+    Fix(crate::fix::FixAction),
+    Remap(Shortcut),
+}
+
+fn member_row(ui: &mut egui::Ui, s: &Shortcut, show_keys: bool, idle: bool, action_w: f32, can_remap: bool) -> Option<MemberAct> {
     let t = th();
     let fg = if s.enabled { t.text } else { t.muted };
     fixed(ui, MEMBER_APP, |ui| {
@@ -2129,12 +2158,12 @@ fn member_row(ui: &mut egui::Ui, s: &Shortcut, show_keys: bool, idle: bool, acti
                 n.set_label(spoken);
             });
             if remap_btn.clicked() {
-                act = Some(RowAct::Remap(s.clone()));
+                act = Some(MemberAct::Remap(s.clone()));
             }
         } else if fix.action == crate::fix::FixAction::Nothing {
             ui.label("");
         } else if ui.link(RichText::new(format!("{} ›", fix.label)).color(t.accent).size(12.0)).on_hover_text(&fix.how).clicked() {
-            act = Some(RowAct::Fix(fix.action));
+            act = Some(MemberAct::Fix(fix.action));
         }
     });
     act
@@ -2291,18 +2320,23 @@ fn list_csv(rows: &[&Shortcut]) -> String {
     out
 }
 
-/// Write a file to the Downloads folder and show it in Finder. Returns the note for the window.
-fn save_download(name: &str, text: &str) -> String {
-    let path = crate::sources::home().join("Downloads").join(name);
+/// Write a file to `dir` and return `(ok, note)`.
+fn save_download_in(dir: &std::path::Path, name: &str, text: &str) -> (bool, String) {
+    let path = dir.join(name);
     match std::fs::write(&path, text) {
-        Ok(()) => {
-            let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(&path).spawn();
-            tr::saved(&path.display())
-        }
-        Err(e) => {
-            tr::save_failed(&path.display(), &e)
-        }
+        Ok(()) => (true, tr::saved(&path.display())),
+        Err(e) => (false, tr::save_failed(&path.display(), &e)),
     }
+}
+
+/// Write a file to the Downloads folder and show it in Finder. Returns `(ok, note)` for the window.
+fn save_download(name: &str, text: &str) -> (bool, String) {
+    let dir = crate::sources::home().join("Downloads");
+    let (ok, msg) = save_download_in(&dir, name, text);
+    if ok {
+        let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(dir.join(name)).spawn();
+    }
+    (ok, msg)
 }
 
 /// What a list row asks the tab to do.
@@ -2310,7 +2344,6 @@ enum RowAct {
     Fix(crate::fix::FixAction),
     ShowApp(String),
     LookUp(Trigger),
-    Remap(Shortcut),
 }
 
 /// Columns of a shortcut list, with their widths. None leaves the column out.
@@ -2756,7 +2789,25 @@ impl AtlasApp {
 
     /// Messages from the ⌘ ⌘ watcher. Runs even while the main window is hidden.
     fn poll_hotkey(&mut self, ctx: &egui::Context) {
-        let msgs: Vec<crate::hotkey::HotkeyMsg> = self.hk_rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        let mut msgs = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.hk_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(m) => msgs.push(m),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.hk_rx = None;
+            crate::hotkey::mark_listener_off();
+            crate::hotkey::log("hotkey: watcher channel disconnected");
+        }
         for m in msgs {
             match m {
                 crate::hotkey::HotkeyMsg::Toggle(front) => {
@@ -2879,15 +2930,24 @@ impl AtlasApp {
 }
 
 impl AtlasApp {
-    fn main_ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.draw_main_ui(ui);
-    }
-
     fn draw_main_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let t = th();
         // Background results.
-        let msgs: Vec<Msg> = self.rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        let mut msgs = Vec::new();
+        let mut scan_disconnected = false;
+        if let Some(rx) = &self.rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(m) => msgs.push(m),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        scan_disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
         for m in msgs {
             match m {
                 Msg::Quick(q) => {
@@ -2903,6 +2963,17 @@ impl AtlasApp {
                     self.rx = None;
                     self.apply();
                 }
+            }
+        }
+        if scan_disconnected && self.rx.is_some() {
+            self.scanning = false;
+            self.rx = None;
+            crate::hotkey::log("scan: background scan thread disconnected unexpectedly");
+            if self.rescan_pending {
+                self.rescan_pending = false;
+                self.start_scan(&ctx);
+            } else {
+                self.scan_failed = true;
             }
         }
         if self.scanning {
@@ -2931,17 +3002,7 @@ impl AtlasApp {
                     self.focus_search = true;
                 }
                 if lists {
-                    let font = crate::settings::get().panel_font;
-                    let (lo, hi) = crate::settings::PANEL_FONT_RANGE;
-                    if i.consume_key(Modifiers::COMMAND, Key::Equals) || i.consume_key(Modifiers::COMMAND, Key::Plus) || i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Equals) {
-                        crate::settings::update(|s| s.panel_font = (font + 1.0).min(hi));
-                    }
-                    if i.consume_key(Modifiers::COMMAND, Key::Minus) {
-                        crate::settings::update(|s| s.panel_font = (font - 1.0).max(lo));
-                    }
-                    if i.consume_key(Modifiers::COMMAND, Key::Num0) {
-                        crate::settings::update(|s| s.panel_font = crate::settings::DEFAULT_PANEL_FONT);
-                    }
+                    crate::panel::handle_panel_font_keys(i);
                 }
             });
         }
@@ -2968,13 +3029,17 @@ impl AtlasApp {
                     node.set_label(tr::shortcut_content());
                 });
                 if !self.loaded {
-                    ui.add_space(90.0);
-                    ui.vertical_centered(|ui| {
-                        ui.spinner();
-                        ui.add_space(6.0);
-                        ui.label(medium(tr::reading_shortcuts()).size(16.0).color(t.text2));
-                        ui.label(RichText::new(tr::scan_sources()).color(t.muted));
-                    });
+                    if self.scanning {
+                        ui.add_space(90.0);
+                        ui.vertical_centered(|ui| {
+                            ui.spinner();
+                            ui.add_space(6.0);
+                            ui.label(medium(tr::reading_shortcuts()).size(16.0).color(t.text2));
+                            ui.label(RichText::new(tr::scan_sources()).color(t.muted));
+                        });
+                    } else {
+                        empty(ui, tr::no_enabled_shortcuts(), &tr::check_scan_permissions(tr::sources(), tr::scan_again()));
+                    }
                     return;
                 }
                 match self.tab {
@@ -3113,11 +3178,7 @@ impl AtlasApp {
         let mut close = false;
         ctx.show_viewport_immediate(settings_viewport(), builder, |ui, _class| {
             theme::sync(ui.ctx());
-            close = ui.input_mut(|i| {
-                i.viewport().close_requested()
-                    || i.consume_key(egui::Modifiers::COMMAND, egui::Key::W)
-                    || i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-            });
+            close = settings_should_close(ui);
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(th().bg).inner_margin(egui::Margin::symmetric(20, 14)))
                 .show(ui, |ui| change = crate::welcome::settings_content(ui, self.screenshot.is_none(), &self.updates, &mut self.raycast_import));
@@ -3139,6 +3200,15 @@ impl AtlasApp {
             self.settings_open = false;
         }
     }
+}
+
+fn settings_should_close(ui: &egui::Ui) -> bool {
+    let any_popup = egui::Popup::is_any_open(ui.ctx());
+    ui.input_mut(|i| {
+        i.viewport().close_requested()
+            || i.consume_key(egui::Modifiers::COMMAND, egui::Key::W)
+            || (!any_popup && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    })
 }
 
 fn settings_viewport() -> egui::ViewportId {
@@ -3163,7 +3233,8 @@ fn run_later(app: crate::hotkey::FrontApp, s: Option<Shortcut>, keys: Option<Tri
                 crate::hotkey::log(&format!("peek run {:?} in {}: menu {pressed}, keys {sent}", s.action, app.bundle));
             }
         } else if let Some(t) = keys {
-            crate::hotkey::post_keys(&t, Some(app.pid));
+            let sent = crate::hotkey::post_keys(&t, Some(app.pid));
+            crate::hotkey::log(&format!("peek pass {:?} to {}: keys {sent}", t, app.bundle));
         }
     });
 }
@@ -3190,8 +3261,11 @@ impl eframe::App for AtlasApp {
         }
     }
 
-    /// Counts that are still only in memory go to the file.
+    /// Counts and Peek placement still only in memory go to disk.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(p) = &self.panel {
+            p.save_place();
+        }
         crate::usage::flush();
     }
 
@@ -3254,7 +3328,7 @@ impl eframe::App for AtlasApp {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         theme::sync(&ctx);
         // `--screenshot … --panel <bundle id>`: draw the panel in the main window to photograph it.
@@ -3270,7 +3344,7 @@ impl eframe::App for AtlasApp {
                 return;
             }
         }
-        self.main_ui(ui, frame);
+        self.draw_main_ui(ui);
         self.show_settings(&ctx);
         // Draw Peek last. Both windows share one texture of letter shapes. Letters first drawn in a
         // pass go to the GPU with the next window that paints. When Peek paints last, it sends every
@@ -3673,6 +3747,10 @@ mod tests {
         assert_eq!(browse_count(5, true), "5 个自定义快捷键");
         assert_eq!(Kind::Clash.title(), "冲突");
         assert_eq!(Origin::LiveMenu.label(), "实时菜单");
+        drop(_guard);
+        assert_eq!(browse_count(5, true), "5 custom shortcuts");
+        assert_eq!(Kind::Clash.title(), "Clash");
+        assert_eq!(Origin::LiveMenu.label(), "Live menu");
     }
 
     fn test_app(shortcuts: Vec<Shortcut>, storage: PathBuf) -> AtlasApp {
@@ -3692,6 +3770,7 @@ mod tests {
             rx: None,
             loaded: true,
             scanning: false,
+            scan_failed: false,
             tab: Tab::Conflicts,
             settings_open: false,
             updates: Default::default(),
@@ -3754,6 +3833,7 @@ mod tests {
             in_app_remaps: Vec::new(),
             show_welcome: false,
             welcome_count: false,
+            test_scan_launcher: None,
             logo: None,
         };
         app.apply();
@@ -4135,8 +4215,8 @@ mod tests {
             .bundle(Some("com.example.closedb"));
         app.quick.ax_trusted = true;
         app.quick.apps = vec![
-            AppInfo { name: "ClosedA".into(), bundle: Some("com.example.closeda".into()), path: "/Applications/ClosedA.app".into(), running: false, has_menu_file: false, has_electron: false, background_only: false },
-            AppInfo { name: "ClosedB".into(), bundle: Some("com.example.closedb".into()), path: "/Applications/ClosedB.app".into(), running: true, has_menu_file: false, has_electron: false, background_only: false },
+            AppInfo { name: "ClosedA".into(), bundle: Some("com.example.closeda".into()), path: "/Applications/ClosedA.app".into(), running: false, has_electron: false, background_only: false },
+            AppInfo { name: "ClosedB".into(), bundle: Some("com.example.closedb".into()), path: "/Applications/ClosedB.app".into(), running: true, has_electron: false, background_only: false },
         ];
         app.quick.shortcuts = vec![aero_moved, other, closed_a, closed_b];
         app.apply();
@@ -4402,8 +4482,8 @@ mod tests {
 
         app.search.clear();
         app.quick.apps = vec![
-            AppInfo { name: "ToolA".into(), bundle: Some("com.example.toola".into()), path: "/Applications/ToolA.app".into(), running: false, has_menu_file: false, has_electron: false, background_only: false },
-            AppInfo { name: "ToolB".into(), bundle: Some("com.example.toolb".into()), path: "/Applications/ToolB.app".into(), running: true, has_menu_file: false, has_electron: false, background_only: false },
+            AppInfo { name: "ToolA".into(), bundle: Some("com.example.toola".into()), path: "/Applications/ToolA.app".into(), running: false, has_electron: false, background_only: false },
+            AppInfo { name: "ToolB".into(), bundle: Some("com.example.toolb".into()), path: "/Applications/ToolB.app".into(), running: true, has_electron: false, background_only: false },
         ];
         app.apply();
         let mut out2 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -4548,8 +4628,8 @@ mod tests {
         mixed_h.in_app_remaps.push(VerifiedRemap { plan_id: "pa".into(), applied_at: 10, buckets: app_buckets });
         let app_s_j = Shortcut::new("AppS", "Open", Trigger::combo(CMD, "J"), Scope::App, Origin::LiveMenu).bundle(Some("com.example.apps"));
         mixed_h.quick.apps = vec![
-            AppInfo { name: "GA".into(), bundle: Some("com.example.ga".into()), path: "/Applications/GA.app".into(), running: false, has_menu_file: false, has_electron: false, background_only: false },
-            AppInfo { name: "GB".into(), bundle: Some("com.example.gb".into()), path: "/Applications/GB.app".into(), running: true, has_menu_file: false, has_electron: false, background_only: false },
+            AppInfo { name: "GA".into(), bundle: Some("com.example.ga".into()), path: "/Applications/GA.app".into(), running: false, has_electron: false, background_only: false },
+            AppInfo { name: "GB".into(), bundle: Some("com.example.gb".into()), path: "/Applications/GB.app".into(), running: true, has_electron: false, background_only: false },
         ];
         mixed_h.quick.shortcuts = vec![ga, gb, app_s_j];
         mixed_h.apply();
@@ -4575,5 +4655,145 @@ mod tests {
         multi.quick.shortcuts = vec![x1, x2, y1_moved, y2];
         multi.apply();
         assert_eq!(multi.verified_resolved_count(), 1);
+    }
+
+    #[test]
+    fn disconnected_scan_prevents_false_all_clear_unwedges_loading_and_preserves_rescan() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _logs = crate::hotkey::capture_test_logs();
+        fn node_text(n: &egui::accesskit::Node) -> Option<&str> {
+            n.label().or_else(|| n.value())
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+
+        // (a) Msg::Quick with 1 conflict-free shortcut then drop tx -> must NOT announce "All clear" across frames.
+        let mut partial_fail = test_app(vec![], dir.path().join("agent-a"));
+        partial_fail.loaded = false;
+        let (tx_a, rx_a) = mpsc::channel::<Msg>();
+        let quick = ScanResult {
+            shortcuts: vec![
+                Shortcut::new("Safari", "New Tab", Trigger::combo(CMD, "T"), Scope::App, Origin::MenuFile)
+                    .bundle(Some("com.apple.Safari")),
+            ],
+            ..Default::default()
+        };
+        tx_a.send(Msg::Quick(quick)).unwrap();
+        drop(tx_a);
+        partial_fail.rx = Some(rx_a);
+        partial_fail.scanning = true;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| partial_fail.draw_main_ui(ui));
+            out.textures_delta.clear();
+            let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+            assert!(
+                !nodes.iter().any(|(_, n)| node_text(n).is_some_and(|t| t.contains("All clear"))),
+                "failed deep scan must never render All clear"
+            );
+        }
+        assert!(partial_fail.scan_failed);
+        assert!(!partial_fail.scanning);
+        assert!(!partial_fail.is_clean_slate_conflicts());
+
+        // (b) Drop tx before Msg::Quick -> must NOT wedge on "Reading shortcuts".
+        let mut early_fail = test_app(vec![], dir.path().join("agent-b"));
+        early_fail.loaded = false;
+        let (tx_b, rx_b) = mpsc::channel::<Msg>();
+        drop(tx_b);
+        early_fail.rx = Some(rx_b);
+        early_fail.scanning = true;
+        let mut out_b = ctx.run_ui(egui::RawInput::default(), |ui| early_fail.draw_main_ui(ui));
+        out_b.textures_delta.clear();
+        let nodes_b = out_b.platform_output.accesskit_update.unwrap().nodes;
+        assert!(
+            !nodes_b.iter().any(|(_, n)| node_text(n).is_some_and(|t| t.contains("Reading shortcuts"))),
+            "failed quick scan must not remain wedged on Reading shortcuts"
+        );
+        assert!(nodes_b.iter().any(|(_, n)| node_text(n) == Some(tr::scan_again())));
+        assert!(early_fail.scan_failed);
+        assert!(!early_fail.scanning);
+
+        // (c) Permission grant while scanning queues rescan_pending, and disconnect launches via injected hook (no profile writes).
+        let launches = Arc::new(AtomicUsize::new(0));
+        let held_senders: Arc<Mutex<Vec<mpsc::Sender<Msg>>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut queued = test_app(vec![], dir.path().join("agent-c"));
+        let launches_clone = launches.clone();
+        let senders_clone = held_senders.clone();
+        queued.test_scan_launcher = Some(Box::new(move |_| {
+            launches_clone.fetch_add(1, Ordering::SeqCst);
+            let (tx, rx) = mpsc::channel();
+            senders_clone.lock().unwrap().push(tx);
+            rx
+        }));
+        let (tx_c, rx_c) = mpsc::channel::<Msg>();
+        queued.rx = Some(rx_c);
+        queued.scanning = true;
+        queued.rescan_pending = false;
+        queued.on_permission_granted(&ctx);
+        assert!(queued.rescan_pending);
+        assert!(queued.data.ax_trusted);
+        assert!(matches!(queued.install_msg, Some((true, _))));
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+        drop(tx_c);
+        let mut out_c = ctx.run_ui(egui::RawInput::default(), |ui| queued.draw_main_ui(ui));
+        out_c.textures_delta.clear();
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        assert!(!queued.rescan_pending);
+        assert!(queued.scanning);
+        assert!(queued.rx.is_some());
+        assert!(!queued.scan_failed);
+
+        let logs = crate::hotkey::take_test_logs();
+        assert!(
+            logs.iter().any(|l| l.contains("disconnected unexpectedly")),
+            "expected disconnect log in test sink, got: {logs:?}"
+        );
+    }
+
+    #[test]
+    fn save_download_in_surfaces_errors_and_writes_in_temp_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        // Missing directory surfaces (false, error message) without touching ~/Downloads.
+        let (ok, msg) = save_download_in(&dir.path().join("missing-dir"), "report.md", "hi");
+        assert!(!ok, "expected failure, got: {msg}");
+        assert!(!msg.is_empty());
+        let (ok_write, ok_msg) = save_download_in(dir.path(), "report.md", "hi");
+        assert!(ok_write, "expected success, got: {ok_msg}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("report.md")).unwrap(), "hi");
+    }
+
+    #[test]
+    fn settings_escape_respects_open_popup() {
+        let ctx = egui::Context::default();
+        let esc = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+
+        // Without an open popup, Escape closes Settings.
+        let mut closed_without_popup = false;
+        let mut out = ctx.run_ui(esc.clone(), |ui| {
+            closed_without_popup = settings_should_close(ui);
+        });
+        out.textures_delta.clear();
+        assert!(closed_without_popup);
+
+        // With an open popup (e.g. Language combo box), Escape must NOT close Settings.
+        let popup_id = egui::Id::unique("test-settings-popup");
+        egui::Popup::open_id(&ctx, popup_id);
+        let mut closed_with_popup = true;
+        let mut out2 = ctx.run_ui(esc, |ui| {
+            closed_with_popup = settings_should_close(ui);
+        });
+        out2.textures_delta.clear();
+        assert!(!closed_with_popup);
     }
 }

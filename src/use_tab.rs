@@ -371,14 +371,14 @@ impl UseView {
 }
 
 /// Shortcuts with the same keys and the same action name in several apps ("⌘V Paste"), as one row.
-pub struct KeyGroup {
+struct KeyGroup {
     /// (index in the shortcut list, presses), most pressed first.
     pub members: Vec<(usize, u32)>,
     pub total: u32,
 }
 
 /// Put rows with the same keys and action name together. A system-wide shortcut stays by itself.
-pub fn group_same_keys(list: &[Shortcut], rows: &[(usize, u32)]) -> Vec<KeyGroup> {
+fn group_same_keys(list: &[Shortcut], rows: &[(usize, u32)]) -> Vec<KeyGroup> {
     let mut groups: Vec<KeyGroup> = Vec::new();
     let mut at: std::collections::HashMap<(Trigger, String), usize> = std::collections::HashMap::new();
     for &(i, n) in rows {
@@ -405,7 +405,7 @@ pub fn group_same_keys(list: &[Shortcut], rows: &[(usize, u32)]) -> Vec<KeyGroup
 }
 
 /// Keys that do the same thing in each Mac app: Copy, Paste, Cut, Undo, Redo, Select All.
-pub fn is_universal(t: &Trigger) -> bool {
+fn is_universal(t: &Trigger) -> bool {
     match t {
         Trigger::Combo { mods, key } if *mods == CMD => matches!(key.as_str(), "C" | "V" | "X" | "Z" | "A"),
         Trigger::Combo { mods, key } => *mods == CMD | SHIFT && key == "Z",

@@ -12,19 +12,6 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use zeroize::{Zeroize, Zeroizing};
 
-/// One sentence that says what the app is for.
-pub fn purpose() -> &'static str {
-    tr::purpose()
-}
-
-fn count_label() -> &'static str {
-    tr::count_label()
-}
-
-fn count_detail() -> &'static str {
-    tr::count_detail()
-}
-
 /// The welcome page. `count` is the tick box for the use counter. True when "Start" was clicked.
 pub fn show(ui: &mut egui::Ui, count: &mut bool, logo: Option<&egui::TextureHandle>) -> bool {
     let t = th();
@@ -51,7 +38,7 @@ pub fn show(ui: &mut egui::Ui, count: &mut bool, logo: Option<&egui::TextureHand
                     });
                 });
                 ui.add_space(10.0);
-                ui.label(RichText::new(purpose()).size(15.0).color(t.text));
+                ui.label(RichText::new(tr::purpose()).size(15.0).color(t.text));
                 ui.add_space(12.0);
                 for (title, text) in [
                     (
@@ -77,8 +64,8 @@ pub fn show(ui: &mut egui::Ui, count: &mut bool, logo: Option<&egui::TextureHand
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(overline(tr::choice()));
-                    ui.checkbox(count, medium(count_label()).size(14.0).color(t.text));
-                    let detail = tr::counter_opt_in(&count_detail());
+                    ui.checkbox(count, medium(tr::count_label()).size(14.0).color(t.text));
+                    let detail = tr::counter_opt_in(&tr::count_detail());
                     ui.label(RichText::new(detail).size(13.0).color(t.text2));
                 });
                 ui.add_space(14.0);
@@ -557,10 +544,10 @@ pub fn settings_content(
             ui.set_width(ui.available_width());
             ui.label(semi(tr::counter()).size(15.0).color(t.text));
             let mut on = s.count_keys;
-            if ui.checkbox(&mut on, medium(count_label()).size(14.0).color(t.text)).changed() {
+            if ui.checkbox(&mut on, medium(tr::count_label()).size(14.0).color(t.text)).changed() {
                 usage::set_paused(!on);
             }
-            let detail = tr::counter_location(&count_detail());
+            let detail = tr::counter_location(&tr::count_detail());
             ui.label(RichText::new(detail).size(13.0).color(t.text2));
             if on && !usage::counting() {
                 ui.horizontal(|ui| {
@@ -594,7 +581,7 @@ pub fn settings_content(
             ui.set_width(ui.available_width());
             ui.label(semi(tr::about()).size(15.0).color(t.text));
             ui.label(RichText::new(format!("Keyclash {}", crate::bundle::VERSION)).size(13.5).color(t.text));
-            ui.label(RichText::new(purpose()).size(13.0).color(t.text2));
+            ui.label(RichText::new(tr::purpose()).size(13.0).color(t.text2));
             ui.add_space(4.0);
             if ui.add(egui::Button::new(RichText::new(tr::welcome_again()).size(12.5)).small()).clicked() {
                 change = Change::ShowWelcome;

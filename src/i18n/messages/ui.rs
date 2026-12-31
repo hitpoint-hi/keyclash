@@ -90,16 +90,6 @@ messages! {
         "{0} installiert. Klicke im neuen Keyclash-Fenster auf „macOS um Erlaubnis bitten“. Dieses Fenster kannst du schließen.",
         "{0} installé. Cliquez sur « Demander l’autorisation à macOS » dans la nouvelle fenêtre Keyclash. Vous pouvez fermer celle-ci.",
     ],
-    install_error(a) => [
-        "Could not install: {0}",
-        "安装失败：{0}",
-        "安裝失敗：{0}",
-        "インストールに失敗しました：{0}",
-        "설치 실패: {0}",
-        "Error de instalación. {0}",
-        "Installation fehlgeschlagen. {0}",
-        "Échec de l’installation. {0}",
-    ],
     may_be_blocked_by(a) => [
         "May be blocked by {0}",
         "可能被 {0} 拦截",
@@ -1246,9 +1236,9 @@ messages! {
         "沒有符合的自訂快速鍵。",
         "カスタムショートカットに一致しません。",
         "일치하는 사용자 설정 단축키가 없습니다.",
-        "No hay atajos personalizados para estas teclas.",
-        "Keine eigenen Kurzbefehle für diese Tasten.",
-        "Aucun raccourci personnalisé pour ces touches.",
+        "No hay atajos personalizados coincidentes.",
+        "Keine passenden eigenen Kurzbefehle.",
+        "Aucun raccourci personnalisé correspondant.",
     ],
     adjust_custom_filters => [
         "Change the other filters or turn off Custom only.",
@@ -1773,7 +1763,7 @@ messages! {
     row_navigation => [
         "↑ ↓ select a row · Return shows its app · right-click for more",
         "↑ ↓ 选择行 · 回车查看所属应用 · 右键查看更多操作",
-        "↑ ↓ 選擇行 · Return檢視所屬 App · 右鍵檢視更多操作",
+        "↑ ↓ 選擇行 · Return 檢視所屬 App · 右鍵檢視更多操作",
         "↑ ↓ 行を選択 · Return アプリを表示 · 右クリックで詳細",
         "↑ ↓ 행 선택 · Return 앱 보기 · 우클릭 추가 옵션",
         "↑ ↓ seleccionar · Intro ver app · clic derecho para más",

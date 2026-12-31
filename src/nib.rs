@@ -14,14 +14,11 @@ pub struct NibMenuItem {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 enum Val {
     Int(i64),
-    Bool(bool),
-    Float(f64),
     Data(Vec<u8>),
-    Nil,
     Obj(usize),
+    Other,
 }
 
 struct Archive {
@@ -119,15 +116,19 @@ fn parse_nib_archive(bytes: &[u8]) -> Option<Archive> {
             1 => Val::Int(i16::from_le_bytes(take(values_data, &mut pos, 2)?.try_into().ok()?) as i64),
             2 => Val::Int(i32::from_le_bytes(take(values_data, &mut pos, 4)?.try_into().ok()?) as i64),
             3 => Val::Int(i64::from_le_bytes(take(values_data, &mut pos, 8)?.try_into().ok()?)),
-            4 => Val::Bool(false),
-            5 => Val::Bool(true),
-            6 => Val::Float(f32::from_le_bytes(take(values_data, &mut pos, 4)?.try_into().ok()?) as f64),
-            7 => Val::Float(f64::from_le_bytes(take(values_data, &mut pos, 8)?.try_into().ok()?)),
+            4 | 5 | 9 => Val::Other,
+            6 => {
+                take(values_data, &mut pos, 4)?;
+                Val::Other
+            }
+            7 => {
+                take(values_data, &mut pos, 8)?;
+                Val::Other
+            }
             8 => {
                 let len = varint(values_data, &mut pos)?;
                 Val::Data(take(values_data, &mut pos, len)?.to_vec())
             }
-            9 => Val::Nil,
             10 => Val::Obj(u32le(values_data, &mut pos)? as usize),
             _ => return None,
         };

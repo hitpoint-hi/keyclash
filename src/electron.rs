@@ -15,9 +15,6 @@ const OVERLAP: usize = 1024;
 /// Electron accelerator text to a trigger.
 pub fn parse_accelerator(acc: &str) -> Option<Trigger> {
     let parts: Vec<&str> = acc.split('+').collect();
-    if parts.is_empty() {
-        return None;
-    }
     let mut mods = 0u8;
     let mut key = None;
     let n = parts.len();
@@ -31,9 +28,8 @@ pub fn parse_accelerator(acc: &str) -> Option<Trigger> {
         }
         if i < n - 1 {
             mods |= modifier_word(p)?;
-        } else if let Some(m) = modifier_word(p) {
+        } else if modifier_word(p).is_some() {
             // Only modifiers: not a usable accelerator.
-            let _ = m;
             return None;
         } else {
             // A backslash is written escaped in the app's code.

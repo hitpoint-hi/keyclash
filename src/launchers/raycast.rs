@@ -144,7 +144,7 @@ pub(super) fn read(
             true,
         )
     } else {
-        let saw_global_key = primary.saw_global_key || (!primary.saw_global_key && v1.saw_global_key);
+        let saw_global_key = primary.saw_global_key || v1.saw_global_key;
         let status = if saw_global_key {
             "Stored launcher hotkey is empty or uses an unsupported format"
         } else if primary.unreadable {
@@ -163,9 +163,6 @@ pub(super) fn parse_classic_hotkey(hotkey: &str) -> Option<Trigger> {
         return None;
     }
     let parts: Vec<&str> = hotkey.split('-').collect();
-    if parts.is_empty() {
-        return None;
-    }
 
     // Form 1: Double-tap encoded as repeated modifier name ("Command-Command", "Option-Option", ...).
     if parts.len() == 2 && parts[0] == parts[1] {
@@ -209,13 +206,7 @@ fn classic_modifier_bit(name: &str) -> Option<u8> {
 }
 
 fn classic_modifier_keycode_bit(code: i64) -> Option<u8> {
-    match code {
-        54 | 55 => Some(CMD),
-        56 | 60 => Some(SHIFT),
-        58 | 61 => Some(OPT),
-        59 | 62 => Some(CTRL),
-        _ => None,
-    }
+    crate::keys::keycode_modifier(code).filter(|&b| b != FN)
 }
 
 fn parse_hyper_key_plist(value: &Value) -> Option<(Trigger, ModifierConstraints, bool)> {

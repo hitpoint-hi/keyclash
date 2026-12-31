@@ -483,11 +483,7 @@ enum V2HotkeyKind {
     SingleKey {
         shortcut: V2SingleKey,
     },
-    MultiStep {
-        #[serde(default)]
-        #[allow(dead_code)]
-        shortcut: serde::de::IgnoredAny,
-    },
+    MultiStep,
     #[serde(other)]
     Other,
 }
@@ -774,7 +770,7 @@ fn parse_v2_hotkey(hk: &V2Hotkey) -> ParsedHotkey {
             }
             V2SingleKey::Other => ParsedHotkey::Unsupported,
         },
-        V2HotkeyKind::MultiStep { .. } => ParsedHotkey::MultiStep,
+        V2HotkeyKind::MultiStep => ParsedHotkey::MultiStep,
         V2HotkeyKind::Other => ParsedHotkey::Unsupported,
     }
 }
@@ -859,7 +855,7 @@ struct ClassicExportPayload {
     #[serde(default, rename = "builtin_package_quicklinks")]
     quicklinks_pkg: Option<serde_json::Value>,
     #[serde(default, rename = "builtin_package_windowManagement")]
-    window_mgmt_pkg: Option<serde_json::Value>,
+    window_mgmt_pkg: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize, Default)]

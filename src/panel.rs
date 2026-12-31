@@ -20,7 +20,7 @@ use std::time::Instant;
 pub const NAME: &str = "Peek";
 
 /// The most columns Peek uses.
-pub const COLUMNS: usize = 4;
+const COLUMNS: usize = 4;
 /// The widest Peek gets: 0.8 of the screen.
 pub const WIDTH_SHARE: f32 = 0.8;
 /// The tallest Peek gets: 0.6875 of the screen.
@@ -36,7 +36,7 @@ pub const FLASH_MS: u128 = 450;
 /// "Any key" matches any held modifier key.
 /// "Includes" matches all held keys, and allows more.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum HighlightMode {
+enum HighlightMode {
     Exact = 0,
     Includes = 1,
     Any = 2,
@@ -63,7 +63,7 @@ impl HighlightMode {
 static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(HighlightMode::Exact as u8);
 static MODE_LOADED: std::sync::Once = std::sync::Once::new();
 
-pub fn mode() -> HighlightMode {
+fn mode() -> HighlightMode {
     // The saved choice, read once. Tests do not read the file.
     #[cfg(not(test))]
     MODE_LOADED.call_once(|| MODE.store(crate::settings::get().highlight_mode.min(2), std::sync::atomic::Ordering::Relaxed));
@@ -75,7 +75,7 @@ pub fn mode() -> HighlightMode {
 }
 
 /// Change the mode and keep the choice.
-pub fn set_mode(m: HighlightMode) {
+fn set_mode(m: HighlightMode) {
     MODE_LOADED.call_once(|| {});
     MODE.store(m as u8, std::sync::atomic::Ordering::Relaxed);
     #[cfg(not(test))]
@@ -83,9 +83,9 @@ pub fn set_mode(m: HighlightMode) {
 }
 
 /// Flags closer than this count as the same modifier set.
-pub const HIGHLIGHT_TOLERANCE: i64 = 512;
+const HIGHLIGHT_TOLERANCE: i64 = 512;
 
-pub fn matches_held(t: &Trigger, held: u8) -> bool {
+fn matches_held(t: &Trigger, held: u8) -> bool {
     let m = t.mods();
     if held == 0 || m & held == 0 {
         return false;
@@ -123,17 +123,17 @@ pub fn mode_picker(ui: &mut egui::Ui) {
 }
 
 /// "1 match", "3 matches".
-pub fn matches_text(n: usize) -> String {
+fn matches_text(n: usize) -> String {
     if n == 1 { tr::one_match(&n) } else { tr::matches(&n) }
 }
 
 /// The modifier keys that are not held yet, for the "Add … to narrow" hint.
-pub fn not_held(held: u8) -> String {
+fn not_held(held: u8) -> String {
     [(CTRL, "⌃"), (OPT, "⌥"), (SHIFT, "⇧"), (CMD, "⌘")].iter().filter(|(b, _)| held & b == 0).map(|(_, s)| *s).collect::<Vec<_>>().join(" ")
 }
 
 /// All of one app's shortcuts (menus, settings, config files), turned on.
-pub fn app_items(all: &[Shortcut], bundle: &str) -> Vec<Shortcut> {
+pub(crate) fn app_items(all: &[Shortcut], bundle: &str) -> Vec<Shortcut> {
     all.iter()
         .filter(|s| s.enabled && s.scope != Scope::Mode && (s.bundle.as_deref() == Some(bundle) || s.bundle.as_deref() == Some("*")))
         .cloned()
@@ -255,12 +255,12 @@ fn group_of(s: &Shortcut) -> (String, Option<String>) {
     (s.origin.label().to_string(), None)
 }
 
-pub const STARRED: &str = "★ Starred";
-pub const ALSO_ACTIVE: &str = "Also active here";
-pub const HIDDEN: &str = "Hidden";
+const STARRED: &str = "★ Starred";
+const ALSO_ACTIVE: &str = "Also active here";
+const HIDDEN: &str = "Hidden";
 
 /// One row and where it goes.
-pub struct Entry<'a> {
+struct Entry<'a> {
     pub s: &'a Shortcut,
     group: String,
     sub: Option<String>,
@@ -270,7 +270,7 @@ pub struct Entry<'a> {
 
 /// One line of a column.
 #[derive(Debug, PartialEq)]
-pub enum Line {
+enum Line {
     Head(String),
     /// A group that goes on from the column before. Empty when the list has one group:
     /// then only a space keeps the rows level with the first column.
@@ -282,7 +282,7 @@ pub enum Line {
 
 /// The rows to show, in groups: starred first, then system-wide, the menus, other tools, hidden rows.
 /// `query` keeps the rows whose action, menu or keys contain each of its words.
-pub fn entries<'a>(items: &'a [Shortcut], extra: &'a [Shortcut], query: &str, show_hidden: bool) -> Vec<Entry<'a>> {
+fn entries<'a>(items: &'a [Shortcut], extra: &'a [Shortcut], query: &str, show_hidden: bool) -> Vec<Entry<'a>> {
     entries_with(items, extra, query, show_hidden, crate::favorites::is_starred, crate::favorites::is_hidden)
 }
 
@@ -360,13 +360,13 @@ fn entries_with<'a>(
 }
 
 /// How many columns `n` entries in `groups` groups need, from 1 to `max`.
-pub fn columns_for(n: usize, groups: usize, max: usize) -> usize {
+fn columns_for(n: usize, groups: usize, max: usize) -> usize {
     (n + groups * 2).div_ceil(LINES_PER_COLUMN).clamp(1, max.max(1))
 }
 
 /// Flow the groups down the columns like text, so every column gets the same share.
 /// A long group continues at the top of the next column.
-pub fn layout(entries: &[Entry], columns: usize) -> Vec<Vec<Line>> {
+fn layout(entries: &[Entry], columns: usize) -> Vec<Vec<Line>> {
     let columns = columns.max(1);
     let groups = entries.iter().map(|e| &e.group).collect::<HashSet<_>>().len();
     let one_group = groups == 1;
@@ -422,7 +422,7 @@ fn row_height(font: f32) -> f32 {
 }
 
 /// The height of the tallest column, in points.
-pub fn columns_height(cols: &[Vec<Line>], font: f32) -> f32 {
+fn columns_height(cols: &[Vec<Line>], font: f32) -> f32 {
     cols.iter()
         .map(|col| {
             col.iter()
@@ -438,14 +438,14 @@ pub fn columns_height(cols: &[Vec<Line>], font: f32) -> f32 {
 }
 
 /// What happened in the rows this frame.
-pub enum RowEvent {
+enum RowEvent {
     /// Run this entry (a click or Return).
     Run(usize),
     Select(usize),
 }
 
 /// Everything the rows need to draw.
-pub struct RowsView<'a> {
+struct RowsView<'a> {
     pub entries: &'a [Entry<'a>],
     pub cols: &'a [Vec<Line>],
     pub taken: &'a HashMap<Trigger, Vec<Taker>>,
@@ -475,7 +475,7 @@ fn group_display(g: &str) -> &str {
 }
 
 /// Shortcuts grouped by menu, in columns, with held-key highlighting.
-pub fn draw_rows(ui: &mut egui::Ui, v: &RowsView) -> Option<RowEvent> {
+fn draw_rows(ui: &mut egui::Ui, v: &RowsView) -> Option<RowEvent> {
     let t = th();
     let mut event = None;
     let row_h = row_height(v.font);
@@ -670,13 +670,13 @@ fn row(ui: &mut egui::Ui, v: &RowsView, i: usize, row_h: f32, cap_size: f32) -> 
 }
 
 /// The narrowest column of the By app tab, for a text size.
-pub fn min_column_width(font: f32) -> f32 {
+fn min_column_width(font: f32) -> f32 {
     360.0 + (font - 13.0) * 18.0
 }
 
 /// The fewest columns, up to what the width allows, that show the rows without scrolling.
 /// Few rows get wide columns, so their actions are not cut.
-pub fn fit_columns(list: &[Entry], width: f32, height: f32, font: f32) -> usize {
+fn fit_columns(list: &[Entry], width: f32, height: f32, font: f32) -> usize {
     let max = (((width + 18.0) / (min_column_width(font) + 18.0)).floor() as usize).clamp(1, COLUMNS);
     (1..=max).find(|&n| columns_height(&layout(list, n), font) <= height).unwrap_or(max)
 }
@@ -725,7 +725,7 @@ pub fn star_button(ui: &mut egui::Ui, s: &Shortcut) {
 static HIGH_CONTRAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// macOS Accessibility › Display › Increase contrast, as last read.
-pub fn high_contrast() -> bool {
+fn high_contrast() -> bool {
     HIGH_CONTRAST.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -765,6 +765,25 @@ fn saved_place() -> Option<egui::Rect> {
     Some(egui::Rect::from_min_size(egui::pos2(p[0], p[1]), egui::vec2(z[0].max(480.0), z[1].max(220.0))))
 }
 
+/// Handle `⌘+`, `⌘-`, and `⌘0` to adjust the shared list / Peek text size.
+pub(crate) fn handle_panel_font_keys(i: &mut egui::InputState) {
+    use egui::{Key, Modifiers};
+    let font = crate::settings::get().panel_font;
+    let (lo, hi) = crate::settings::PANEL_FONT_RANGE;
+    if i.consume_key(Modifiers::COMMAND, Key::Equals)
+        || i.consume_key(Modifiers::COMMAND, Key::Plus)
+        || i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Equals)
+    {
+        crate::settings::update(|s| s.panel_font = (font + 1.0).min(hi));
+    }
+    if i.consume_key(Modifiers::COMMAND, Key::Minus) {
+        crate::settings::update(|s| s.panel_font = (font - 1.0).max(lo));
+    }
+    if i.consume_key(Modifiers::COMMAND, Key::Num0) {
+        crate::settings::update(|s| s.panel_font = crate::settings::DEFAULT_PANEL_FONT);
+    }
+}
+
 /// The shortcut that a key press inside Peek makes, or None. A modifier key by itself is not one:
 /// egui reports Shift, Control, Option and Command as key presses too, and holding ⌘ then adding ⇧
 /// to highlight must not count as a shortcut.
@@ -773,21 +792,9 @@ fn shortcut_from_egui(key: egui::Key, modifiers: egui::Modifiers, filter_focused
     if matches!(key, Key::ShiftLeft | Key::ShiftRight | Key::ControlLeft | Key::ControlRight | Key::AltLeft | Key::AltRight | Key::SuperLeft | Key::SuperRight) {
         return None;
     }
-    if !(modifiers.mac_cmd || modifiers.command || modifiers.ctrl) {
+    let m = crate::keyboard::input_modifiers(modifiers);
+    if m & (CMD | CTRL) == 0 {
         return None;
-    }
-    let mut m = 0;
-    if modifiers.mac_cmd || modifiers.command {
-        m |= CMD;
-    }
-    if modifiers.ctrl {
-        m |= CTRL;
-    }
-    if modifiers.alt {
-        m |= OPT;
-    }
-    if modifiers.shift {
-        m |= SHIFT;
     }
     let name = match key {
         Key::ArrowLeft => "Left".to_string(),
@@ -926,6 +933,8 @@ impl Panel {
                     let name = if a.name.is_empty() { &a.bundle } else { &a.name };
                     let rows = crate::sources::live_items_to_shortcuts(name, &a.bundle, read.items);
                     let _ = tx.send((rows, read.complete, read.titles));
+                } else {
+                    crate::hotkey::log(&format!("peek live menu read returned none for {} (pid {})", a.bundle, a.pid));
                 }
             });
             rx
@@ -972,6 +981,10 @@ impl Panel {
                         self.items.retain(|s| crate::scan::observed_override(s, &titles));
                     }
                     if live.is_empty() {
+                        if !complete {
+                            crate::hotkey::log(&format!("peek live menu read incomplete with 0 shortcuts for {}", self.app.bundle));
+                            self.source = PanelSource::Partial;
+                        }
                         return;
                     }
                     let (bundle, copy) = (self.app.bundle.clone(), live.clone());
@@ -985,7 +998,10 @@ impl Panel {
                     self.selected = None;
                     self.selected_key = None;
                 }
-                Err(mpsc::TryRecvError::Disconnected) => self.live_rx = None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    crate::hotkey::log(&format!("peek live menu read disconnected for {}", self.app.bundle));
+                    self.live_rx = None;
+                }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
@@ -1050,17 +1066,7 @@ impl Panel {
         let mut moved = false;
         ui.input_mut(|i| {
             // Text size: ⌘ + and ⌘ − (before egui uses them to zoom every window).
-            let font = crate::settings::get().panel_font;
-            let (lo, hi) = crate::settings::PANEL_FONT_RANGE;
-            if i.consume_key(Modifiers::COMMAND, Key::Equals) || i.consume_key(Modifiers::COMMAND, Key::Plus) || i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Equals) {
-                crate::settings::update(|s| s.panel_font = (font + 1.0).min(hi));
-            }
-            if i.consume_key(Modifiers::COMMAND, Key::Minus) {
-                crate::settings::update(|s| s.panel_font = (font - 1.0).max(lo));
-            }
-            if i.consume_key(Modifiers::COMMAND, Key::Num0) {
-                crate::settings::update(|s| s.panel_font = crate::settings::DEFAULT_PANEL_FONT);
-            }
+            handle_panel_font_keys(i);
             if i.consume_key(Modifiers::NONE, Key::Tab) {
                 set_mode(mode().next());
             }

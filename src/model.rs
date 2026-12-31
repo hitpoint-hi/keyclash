@@ -240,7 +240,6 @@ impl Shortcut {
             | Origin::BuiltInDefault => false,
         }
     }
-    #[allow(dead_code)]
     pub fn enabled(mut self, e: bool) -> Self {
         self.enabled = e;
         self
@@ -381,7 +380,6 @@ pub struct AppInfo {
     pub path: String,
     pub running: bool,
     pub background_only: bool,
-    pub has_menu_file: bool,
     pub has_electron: bool,
 }
 
