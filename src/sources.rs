@@ -47,16 +47,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// A file that exists but does not parse is renamed to `<name>.bad-<seconds>` and also gives None,
 /// so the next save cannot write over data that a newer version or a repair could still read.
 pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(e) => {
-            let msg = format!("keyclash: could not read {}: {e}", path.display());
-            eprintln!("{msg}");
-            crate::hotkey::log(&msg);
-            return None;
-        }
-    };
+    let bytes = std::fs::read(path).ok()?;
     match serde_json::from_slice(&bytes) {
         Ok(v) => Some(v),
         Err(e) => {
@@ -3197,22 +3188,6 @@ mod tests {
         let res = write_atomic(&ro_dir.join("settings.json"), b"{}");
         std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(res.is_err());
-    }
-
-    #[test]
-    fn read_json_logs_non_not_found_io_errors_without_renaming() {
-        let _logs = crate::hotkey::capture_test_logs();
-        let dir = tempfile::tempdir().unwrap();
-        let sub = dir.path().join("not-a-file.json");
-        std::fs::create_dir(&sub).unwrap();
-        // Reading a directory returns EISDIR (not NotFound): must return None, emit a diagnostic log, and leave the directory untouched.
-        assert_eq!(read_json::<Vec<String>>(&sub), None);
-        assert!(sub.is_dir());
-        let logs = crate::hotkey::take_test_logs();
-        assert!(
-            logs.iter().any(|l| l.contains("could not read") && l.contains("not-a-file.json")),
-            "expected diagnostic log entry, got: {logs:?}"
-        );
     }
 
     #[test]

@@ -234,25 +234,13 @@ pub fn forced_pref_from_args(args: &[String], env_value: Option<&str>) -> Result
             .map(Some)
             .ok_or_else(|| messages::invalid_language(&format!("{value:?}")))
     };
-    let mut found = None;
-    let mut i = 1;
-    while i < args.len() {
-        if args[i] == "--lang" {
-            let value = args
-                .get(i + 1)
-                .filter(|v| !v.starts_with("--"))
-                .ok_or_else(|| messages::language_usage().to_owned())?;
-            found = parse(value)?;
-            i += 2;
-        } else if let Some(value) = args[i].strip_prefix("--lang=") {
-            found = parse(value)?;
-            i += 1;
-        } else {
-            i += 1;
+    for (i, arg) in args.iter().enumerate().skip(1) {
+        if arg == "--lang" {
+            return parse(args.get(i + 1).ok_or_else(|| messages::language_usage().to_owned())?);
         }
-    }
-    if found.is_some() {
-        return Ok(found);
+        if let Some(value) = arg.strip_prefix("--lang=") {
+            return parse(value);
+        }
     }
     env_value.filter(|s| !s.is_empty()).map_or(Ok(None), parse)
 }

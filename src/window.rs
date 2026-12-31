@@ -148,25 +148,16 @@ fn parse_renderer_choice(value: &str) -> Result<RendererChoice, String> {
 }
 
 pub fn renderer_choice_from_args(args: &[String], env_value: Option<&str>) -> Result<RendererChoice, String> {
-    let mut found = None;
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--renderer" {
-            let value = args
-                .get(i + 1)
-                .filter(|v| !v.starts_with("--"))
-                .ok_or_else(|| tr::renderer_usage().to_owned())?;
-            found = Some(parse_renderer_choice(value)?);
-            i += 2;
-        } else if let Some(value) = args[i].strip_prefix("--renderer=") {
-            found = Some(parse_renderer_choice(value)?);
-            i += 1;
-        } else {
-            i += 1;
+            let value = args.get(i + 1).ok_or_else(|| tr::renderer_usage().to_owned())?;
+            return parse_renderer_choice(value);
         }
-    }
-    if let Some(choice) = found {
-        return Ok(choice);
+        if let Some(value) = args[i].strip_prefix("--renderer=") {
+            return parse_renderer_choice(value);
+        }
+        i += 1;
     }
     if let Some(value) = env_value.map(str::trim).filter(|s| !s.is_empty()) {
         return parse_renderer_choice(value);

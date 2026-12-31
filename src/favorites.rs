@@ -42,15 +42,11 @@ impl KeySet {
             match serde_json::to_vec_pretty(&*g) {
                 Ok(b) => {
                     if let Err(e) = crate::sources::write_atomic(&path, &b) {
-                        let msg = format!("keyclash: could not save {}: {e}", path.display());
-                        eprintln!("{msg}");
-                        crate::hotkey::log(&msg);
+                        crate::hotkey::log(&format!("could not save {}: {e}", path.display()));
                     }
                 }
                 Err(e) => {
-                    let msg = format!("keyclash: could not encode {}: {e}", path.display());
-                    eprintln!("{msg}");
-                    crate::hotkey::log(&msg);
+                    crate::hotkey::log(&format!("could not encode {}: {e}", path.display()));
                 }
             }
         }

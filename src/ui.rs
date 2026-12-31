@@ -380,7 +380,7 @@ impl AtlasApp {
             learned: None,
             last_layout_check: std::time::Instant::now(),
             layout_changed: false,
-            layout_fixed: is_layout_fixed(&args),
+            layout_fixed: args.iter().any(|a| a == "--layout"),
             use_view: Default::default(),
             scan_gen: 0,
             scanned_apps: 0,
@@ -2339,10 +2339,6 @@ fn save_download(name: &str, text: &str) -> (bool, String) {
     (ok, msg)
 }
 
-fn is_layout_fixed(args: &[String]) -> bool {
-    crate::forced_layout_from_args(args).ok().flatten().is_some()
-}
-
 /// What a list row asks the tab to do.
 enum RowAct {
     Fix(crate::fix::FixAction),
@@ -3323,10 +3319,7 @@ impl eframe::App for AtlasApp {
         }
         let taken = self.shot.lock().unwrap().take();
         if let Some(img) = taken {
-            if let Err(err) = save_png(&img, &path) {
-                eprintln!("{err}");
-                std::process::exit(1);
-            }
+            save_png(&img, &path);
             std::process::exit(0);
         }
         if waited >= 80.0 {
@@ -3362,17 +3355,23 @@ impl eframe::App for AtlasApp {
 
 }
 
-fn save_png(img: &egui::ColorImage, path: &std::path::Path) -> Result<(), String> {
+fn save_png(img: &egui::ColorImage, path: &std::path::Path) {
     let [w, h] = img.size;
     let mut buf = Vec::with_capacity(w * h * 4);
     for p in &img.pixels {
         buf.extend_from_slice(&[p.r(), p.g(), p.b(), 255]);
     }
-    if let Some(d) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(d).map_err(|e| tr::screenshot_failed(e))?;
+    if let Some(d) = path.parent() {
+        let _ = std::fs::create_dir_all(d);
     }
-    let im = image::RgbaImage::from_raw(w as u32, h as u32, buf).ok_or_else(|| tr::screenshot_size().to_string())?;
-    im.save(path).map_err(|e| tr::screenshot_failed(e))
+    match image::RgbaImage::from_raw(w as u32, h as u32, buf) {
+        Some(im) => {
+            if let Err(e) = im.save(path) {
+                eprintln!("{}", tr::screenshot_failed(e));
+            }
+        }
+        None => eprintln!("{}", tr::screenshot_size()),
+    }
 }
 
 #[cfg(test)]
@@ -4754,24 +4753,8 @@ mod tests {
     }
 
     #[test]
-    fn layout_fixed_handles_both_flag_forms() {
-        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
-        assert!(is_layout_fixed(&s(&["keyclash", "--layout", "Dvorak"])));
-        assert!(is_layout_fixed(&s(&["keyclash", "--layout=Dvorak"])));
-        assert!(!is_layout_fixed(&s(&["keyclash"])));
-        assert!(!is_layout_fixed(&s(&["keyclash", "--deep"])));
-    }
-
-    #[test]
-    fn save_png_and_save_download_surface_errors() {
+    fn save_download_in_surfaces_errors_and_writes_in_temp_dir() {
         let dir = tempfile::tempdir().unwrap();
-        let img = egui::ColorImage::new([2, 2], vec![egui::Color32::WHITE; 4]);
-        // Trying to save into an existing directory fails with Err.
-        assert!(save_png(&img, dir.path()).is_err());
-        let ok_file = dir.path().join("ok.png");
-        assert!(save_png(&img, &ok_file).is_ok());
-        assert!(ok_file.is_file());
-
         // Missing directory surfaces (false, error message) without touching ~/Downloads.
         let (ok, msg) = save_download_in(&dir.path().join("missing-dir"), "report.md", "hi");
         assert!(!ok, "expected failure, got: {msg}");

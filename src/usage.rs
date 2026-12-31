@@ -374,15 +374,11 @@ fn save(g: &mut State) {
                 g.last_save = Instant::now();
             }
             Err(e) => {
-                let msg = format!("keyclash: could not save {}: {e}", p.display());
-                eprintln!("{msg}");
-                crate::hotkey::log(&msg);
+                crate::hotkey::log(&format!("could not save {}: {e}", p.display()));
             }
         },
         Err(e) => {
-            let msg = format!("keyclash: could not encode {}: {e}", p.display());
-            eprintln!("{msg}");
-            crate::hotkey::log(&msg);
+            crate::hotkey::log(&format!("could not encode {}: {e}", p.display()));
         }
     }
 }

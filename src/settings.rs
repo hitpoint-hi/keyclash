@@ -157,15 +157,11 @@ pub fn update(change: impl FnOnce(&mut Settings)) {
         match serde_json::to_vec_pretty(&*g) {
             Ok(b) => {
                 if let Err(e) = crate::sources::write_atomic(&p, &b) {
-                    let msg = format!("keyclash: could not save {}: {e}", p.display());
-                    eprintln!("{msg}");
-                    crate::hotkey::log(&msg);
+                    crate::hotkey::log(&format!("could not save {}: {e}", p.display()));
                 }
             }
             Err(e) => {
-                let msg = format!("keyclash: could not encode {}: {e}", p.display());
-                eprintln!("{msg}");
-                crate::hotkey::log(&msg);
+                crate::hotkey::log(&format!("could not encode {}: {e}", p.display()));
             }
         }
     }

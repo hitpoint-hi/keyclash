@@ -231,9 +231,7 @@ pub fn set_pref(ctx: &egui::Context, p: Pref, save: bool) {
             Pref::Dark => "dark",
         };
         if let Err(e) = crate::sources::write_atomic(&path, name.as_bytes()) {
-            let msg = format!("keyclash: could not save {}: {e}", path.display());
-            eprintln!("{msg}");
-            crate::hotkey::log(&msg);
+            crate::hotkey::log(&format!("could not save {}: {e}", path.display()));
         }
     }
 }
