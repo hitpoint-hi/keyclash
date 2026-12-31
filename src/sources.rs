@@ -19,27 +19,28 @@ pub fn data_dir() -> PathBuf {
 /// Write a data file through a temporary file and a rename, so a stop in the middle keeps the old file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
+    let target = if path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+        std::fs::canonicalize(path)?
+    } else {
+        path.to_path_buf()
+    };
+    let parent = target
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    let mut temp = tempfile::Builder::new()
+        .prefix(&format!(".{name}.tmp-"))
+        .tempfile_in(parent)?;
+    if let Ok(meta) = std::fs::metadata(&target) {
+        temp.as_file().set_permissions(meta.permissions())?;
     }
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let temp = path.with_file_name(format!(".{name}.tmp-{}-{seq}", std::process::id()));
-    let result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temp, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(&target).map_err(|e| e.error)?;
+    Ok(())
 }
 
 /// Read a JSON data file. None when the file is absent.
@@ -3147,22 +3148,49 @@ mod tests {
     }
 
     #[test]
-    fn write_atomic_cleans_up_temp_files_and_surfaces_dir_errors() {
-        use std::os::unix::fs::PermissionsExt;
+    fn write_atomic_preserves_existing_files_permissions_and_symlinks_and_cleans_up() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
 
         let dir = tempfile::tempdir().unwrap();
         let target_as_dir = dir.path().join("occupied.json");
         std::fs::create_dir(&target_as_dir).unwrap();
-        // Renaming a file over a directory fails and must clean up the unique temp file.
+        // A preexisting sibling temp file must neither block write_atomic nor be deleted on error.
+        let preexisting = dir.path().join(format!(".occupied.json.tmp-{}-0", std::process::id()));
+        std::fs::write(&preexisting, b"keep me").unwrap();
+
+        // Renaming a file over a directory fails and must clean up ONLY its own temp file.
         assert!(write_atomic(&target_as_dir, b"{\"ok\":true}").is_err());
-        let leftover: Vec<_> = std::fs::read_dir(dir.path())
+        assert_eq!(std::fs::read(&preexisting).unwrap(), b"keep me");
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.contains(".tmp-"))
             .collect();
-        assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
+        assert_eq!(
+            entries.len(),
+            2,
+            "unexpected leftover files in dir: {entries:?}"
+        );
 
+        // Preexisting sibling temp file must not prevent a normal write_atomic or get deleted.
+        let normal = dir.path().join("normal.json");
+        let sibling = dir.path().join(format!(".normal.json.tmp-{}-0", std::process::id()));
+        std::fs::write(&sibling, b"untouched").unwrap();
+        std::fs::write(&normal, b"old").unwrap();
+        std::fs::set_permissions(&normal, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_atomic(&normal, b"new").unwrap();
+        assert_eq!(std::fs::read(&normal).unwrap(), b"new");
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"untouched");
+        assert_eq!(std::fs::metadata(&normal).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // Valid symlink target is updated in place without replacing the symlink.
+        let link = dir.path().join("theme-link");
+        symlink(&normal, &link).unwrap();
+        write_atomic(&link, b"dark").unwrap();
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&normal).unwrap(), b"dark");
+
+        // Read-only directory returns error cleanly.
         let ro_dir = dir.path().join("readonly");
         std::fs::create_dir(&ro_dir).unwrap();
         std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
@@ -3172,13 +3200,33 @@ mod tests {
     }
 
     #[test]
-    fn read_json_handles_non_not_found_io_errors_without_renaming() {
+    fn read_json_logs_non_not_found_io_errors_without_renaming() {
+        struct DataDirGuard(Option<std::ffi::OsString>);
+        impl Drop for DataDirGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.0 {
+                        Some(v) => std::env::set_var("KEYCLASH_DATA_DIR", v),
+                        None => std::env::remove_var("KEYCLASH_DATA_DIR"),
+                    }
+                }
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
+        let _guard = DataDirGuard(std::env::var_os("KEYCLASH_DATA_DIR"));
+        unsafe { std::env::set_var("KEYCLASH_DATA_DIR", dir.path()) };
+
         let sub = dir.path().join("not-a-file.json");
         std::fs::create_dir(&sub).unwrap();
-        // Reading a directory returns EISDIR (not NotFound): must return None and leave the directory untouched.
+        // Reading a directory returns EISDIR (not NotFound): must return None, log to hotkey.log, and leave the directory untouched.
         assert_eq!(read_json::<Vec<String>>(&sub), None);
         assert!(sub.is_dir());
+        let log_text = std::fs::read_to_string(dir.path().join("hotkey.log")).unwrap();
+        assert!(
+            log_text.contains("could not read") && log_text.contains("not-a-file.json"),
+            "expected diagnostic log entry in hotkey.log, got: {log_text:?}"
+        );
     }
 
     #[test]

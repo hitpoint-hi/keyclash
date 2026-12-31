@@ -205,6 +205,7 @@ pub struct AtlasApp {
     rx: Option<mpsc::Receiver<Msg>>,
     loaded: bool,
     scanning: bool,
+    scan_failed: bool,
     tab: Tab,
     settings_open: bool,
     updates: crate::updates::Checker,
@@ -322,6 +323,7 @@ impl AtlasApp {
             rx: None,
             loaded,
             scanning: false,
+            scan_failed: false,
             tab: Tab::Conflicts,
             settings_open: false,
             updates: Default::default(),
@@ -376,7 +378,7 @@ impl AtlasApp {
             learned: None,
             last_layout_check: std::time::Instant::now(),
             layout_changed: false,
-            layout_fixed: args.iter().any(|a| a == "--layout"),
+            layout_fixed: is_layout_fixed(&args),
             use_view: Default::default(),
             scan_gen: 0,
             scanned_apps: 0,
@@ -474,6 +476,7 @@ impl AtlasApp {
         });
         self.rx = Some(rx);
         self.scanning = true;
+        self.scan_failed = false;
     }
 
     /// Build the list on screen again from the scan results.
@@ -676,7 +679,7 @@ impl AtlasApp {
     }
 
     fn is_clean_slate_conflicts(&self) -> bool {
-        if !self.is_unfiltered_real_view() || self.enabled_shortcuts == 0 || self.scanned_apps == 0 || self.has_incomplete_menus() {
+        if !self.is_unfiltered_real_view() || self.scan_failed || self.enabled_shortcuts == 0 || self.scanned_apps == 0 || self.has_incomplete_menus() {
             return false;
         }
         if self.include_inactive {
@@ -859,6 +862,13 @@ impl AtlasApp {
 
     // ------------------------------------------------------------ permission
 
+    fn on_permission_granted(&mut self, ctx: &egui::Context) {
+        self.data.ax_trusted = true;
+        self.quick.ax_trusted = true;
+        self.install_msg = Some((true, tr::permission_on().into()));
+        self.request_rescan(ctx);
+    }
+
     /// Steps to turn on live menus. A plain program cannot be listed in Accessibility
     /// by its own name, so step 1 makes a real app first.
     fn permission_panel(&mut self, ui: &mut egui::Ui) {
@@ -868,10 +878,7 @@ impl AtlasApp {
         if self.screenshot.is_none() && self.last_trust_check.elapsed().as_secs_f32() > 2.0 {
             self.last_trust_check = std::time::Instant::now();
             if crate::ax::is_trusted() {
-                self.data.ax_trusted = true;
-                self.quick.ax_trusted = true;
-                self.install_msg = Some((true, tr::permission_on().into()));
-                self.request_rescan(&ctx);
+                self.on_permission_granted(&ctx);
                 return;
             }
             ctx.request_repaint_after(std::time::Duration::from_secs(2));
@@ -927,7 +934,10 @@ impl AtlasApp {
                 }
             });
             if let Some((ok, m)) = &self.install_msg {
-                ui.label(RichText::new(m).color(if *ok { t.good } else { t.clash }));
+                let lbl = ui.label(RichText::new(m).color(if *ok { t.good } else { t.clash }));
+                ui.ctx().accesskit_node_builder(lbl.id, |n| {
+                    n.set_live(egui::accesskit::Live::Polite);
+                });
             } else if !as_app {
                 ui.label(
                     RichText::new(tr::embedded_copy())
@@ -1007,7 +1017,7 @@ impl AtlasApp {
                     empty(ui, tr::checking_conflicts(), tr::scanning());
                 } else if self.enabled_shortcuts == 0 && self.is_unfiltered_real_view() {
                     empty(ui, tr::no_enabled_shortcuts(), &tr::check_scan_permissions(tr::sources(), tr::scan_again()));
-                } else if self.has_incomplete_menus() && self.is_unfiltered_real_view() {
+                } else if (self.has_incomplete_menus() || self.scan_failed) && self.is_unfiltered_real_view() {
                     empty(ui, tr::partial_menus(), &tr::verify_menu_shortcuts(tr::scan_again()));
                 } else if self.is_clean_slate_conflicts() {
                     let total_real = Self::real_conflict_count(&self.conflicts);
@@ -2299,16 +2309,27 @@ fn list_csv(rows: &[&Shortcut]) -> String {
     out
 }
 
-/// Write a file to the Downloads folder and show it in Finder. Returns `(ok, note)` for the window.
-fn save_download(name: &str, text: &str) -> (bool, String) {
-    let path = crate::sources::home().join("Downloads").join(name);
+/// Write a file to `dir` and return `(ok, note)`.
+fn save_download_in(dir: &std::path::Path, name: &str, text: &str) -> (bool, String) {
+    let path = dir.join(name);
     match std::fs::write(&path, text) {
-        Ok(()) => {
-            let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(&path).spawn();
-            (true, tr::saved(&path.display()))
-        }
+        Ok(()) => (true, tr::saved(&path.display())),
         Err(e) => (false, tr::save_failed(&path.display(), &e)),
     }
+}
+
+/// Write a file to the Downloads folder and show it in Finder. Returns `(ok, note)` for the window.
+fn save_download(name: &str, text: &str) -> (bool, String) {
+    let dir = crate::sources::home().join("Downloads");
+    let (ok, msg) = save_download_in(&dir, name, text);
+    if ok {
+        let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(dir.join(name)).spawn();
+    }
+    (ok, msg)
+}
+
+fn is_layout_fixed(args: &[String]) -> bool {
+    crate::forced_layout_from_args(args).ok().flatten().is_some()
 }
 
 /// What a list row asks the tab to do.
@@ -2940,8 +2961,13 @@ impl AtlasApp {
         if scan_disconnected && self.rx.is_some() {
             self.scanning = false;
             self.rx = None;
-            self.rescan_pending = false;
             crate::hotkey::log("scan: background scan thread disconnected unexpectedly");
+            if self.rescan_pending {
+                self.rescan_pending = false;
+                self.start_scan(&ctx);
+            } else {
+                self.scan_failed = true;
+            }
         }
         if self.scanning {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
@@ -2996,13 +3022,17 @@ impl AtlasApp {
                     node.set_label(tr::shortcut_content());
                 });
                 if !self.loaded {
-                    ui.add_space(90.0);
-                    ui.vertical_centered(|ui| {
-                        ui.spinner();
-                        ui.add_space(6.0);
-                        ui.label(medium(tr::reading_shortcuts()).size(16.0).color(t.text2));
-                        ui.label(RichText::new(tr::scan_sources()).color(t.muted));
-                    });
+                    if self.scanning {
+                        ui.add_space(90.0);
+                        ui.vertical_centered(|ui| {
+                            ui.spinner();
+                            ui.add_space(6.0);
+                            ui.label(medium(tr::reading_shortcuts()).size(16.0).color(t.text2));
+                            ui.label(RichText::new(tr::scan_sources()).color(t.muted));
+                        });
+                    } else {
+                        empty(ui, tr::no_enabled_shortcuts(), &tr::check_scan_permissions(tr::sources(), tr::scan_again()));
+                    }
                     return;
                 }
                 match self.tab {
@@ -3730,6 +3760,7 @@ mod tests {
             rx: None,
             loaded: true,
             scanning: false,
+            scan_failed: false,
             tab: Tab::Conflicts,
             settings_open: false,
             updates: Default::default(),
@@ -4616,26 +4647,86 @@ mod tests {
     }
 
     #[test]
-    fn disconnected_scan_channel_clears_scanning_and_permission_rescan_queues() {
+    fn disconnected_scan_prevents_false_all_clear_unwedges_loading_and_preserves_rescan() {
+        fn node_text(n: &egui::accesskit::Node) -> Option<&str> {
+            n.label().or_else(|| n.value())
+        }
         let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app(vec![], dir.path().join("agent"));
-        let (tx, rx) = mpsc::channel::<Msg>();
-        app.rx = Some(rx);
-        app.scanning = true;
-        app.rescan_pending = false;
-
         let ctx = egui::Context::default();
-        // Permission grant while scanning must queue rescan_pending via request_rescan.
-        app.request_rescan(&ctx);
-        assert!(app.rescan_pending);
+        ctx.enable_accesskit();
 
-        // If the scan thread panics / drops its sender, draw_main_ui recovers cleanly.
-        drop(tx);
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.draw_main_ui(ui));
-        out.textures_delta.clear();
-        assert!(!app.scanning);
-        assert!(app.rx.is_none());
-        assert!(!app.rescan_pending);
+        // (a) Msg::Quick with 1 conflict-free shortcut then drop tx -> must NOT announce "All clear" across frames.
+        let mut partial_fail = test_app(vec![], dir.path().join("agent-a"));
+        partial_fail.loaded = false;
+        let (tx_a, rx_a) = mpsc::channel::<Msg>();
+        let quick = ScanResult {
+            shortcuts: vec![
+                Shortcut::new("Safari", "New Tab", Trigger::combo(CMD, "T"), Scope::App, Origin::MenuFile)
+                    .bundle(Some("com.apple.Safari")),
+            ],
+            ..Default::default()
+        };
+        tx_a.send(Msg::Quick(quick)).unwrap();
+        drop(tx_a);
+        partial_fail.rx = Some(rx_a);
+        partial_fail.scanning = true;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| partial_fail.draw_main_ui(ui));
+            out.textures_delta.clear();
+            let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+            assert!(
+                !nodes.iter().any(|(_, n)| node_text(n).is_some_and(|t| t.contains("All clear"))),
+                "failed deep scan must never render All clear"
+            );
+        }
+        assert!(partial_fail.scan_failed);
+        assert!(!partial_fail.scanning);
+        assert!(!partial_fail.is_clean_slate_conflicts());
+
+        // (b) Drop tx before Msg::Quick -> must NOT wedge on "Reading shortcuts".
+        let mut early_fail = test_app(vec![], dir.path().join("agent-b"));
+        early_fail.loaded = false;
+        let (tx_b, rx_b) = mpsc::channel::<Msg>();
+        drop(tx_b);
+        early_fail.rx = Some(rx_b);
+        early_fail.scanning = true;
+        let mut out_b = ctx.run_ui(egui::RawInput::default(), |ui| early_fail.draw_main_ui(ui));
+        out_b.textures_delta.clear();
+        let nodes_b = out_b.platform_output.accesskit_update.unwrap().nodes;
+        assert!(
+            !nodes_b.iter().any(|(_, n)| node_text(n).is_some_and(|t| t.contains("Reading shortcuts"))),
+            "failed quick scan must not remain wedged on Reading shortcuts"
+        );
+        assert!(nodes_b.iter().any(|(_, n)| node_text(n) == Some(tr::scan_again())));
+        assert!(early_fail.scan_failed);
+        assert!(!early_fail.scanning);
+
+        // (c) Permission grant while scanning queues rescan_pending, and disconnect immediately starts the queued rescan.
+        let mut queued = test_app(vec![], dir.path().join("agent-c"));
+        let (tx_c, rx_c) = mpsc::channel::<Msg>();
+        queued.rx = Some(rx_c);
+        queued.scanning = true;
+        queued.rescan_pending = false;
+        queued.on_permission_granted(&ctx);
+        assert!(queued.rescan_pending);
+        assert!(queued.data.ax_trusted);
+        assert!(matches!(queued.install_msg, Some((true, _))));
+        drop(tx_c);
+        let mut out_c = ctx.run_ui(egui::RawInput::default(), |ui| queued.draw_main_ui(ui));
+        out_c.textures_delta.clear();
+        assert!(!queued.rescan_pending);
+        assert!(queued.scanning);
+        assert!(queued.rx.is_some());
+        assert!(!queued.scan_failed);
+    }
+
+    #[test]
+    fn layout_fixed_handles_both_flag_forms() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert!(is_layout_fixed(&s(&["keyclash", "--layout", "Dvorak"])));
+        assert!(is_layout_fixed(&s(&["keyclash", "--layout=Dvorak"])));
+        assert!(!is_layout_fixed(&s(&["keyclash"])));
+        assert!(!is_layout_fixed(&s(&["keyclash", "--deep"])));
     }
 
     #[test]
@@ -4648,10 +4739,13 @@ mod tests {
         assert!(save_png(&img, &ok_file).is_ok());
         assert!(ok_file.is_file());
 
-        // Invalid path inside Downloads surfaces (false, error message) from save_download.
-        let (ok, msg) = save_download("nonexistent-dir-for-test/report.md", "hi");
+        // Missing directory surfaces (false, error message) without touching ~/Downloads.
+        let (ok, msg) = save_download_in(&dir.path().join("missing-dir"), "report.md", "hi");
         assert!(!ok, "expected failure, got: {msg}");
         assert!(!msg.is_empty());
+        let (ok_write, ok_msg) = save_download_in(dir.path(), "report.md", "hi");
+        assert!(ok_write, "expected success, got: {ok_msg}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("report.md")).unwrap(), "hi");
     }
 
     #[test]
