@@ -130,7 +130,12 @@ fn bundled_binary_validates_before_migration() {
     f.tool_error(&["--layout=NotARealLayout", "--layout=Dvorak", "--tool", "summary"]);
     f.tool_error(&["--tool=lookup", "{bad"]);
     f.tool_error(&["--tool", "summary", "--lang=en", "--lang", "--bogus"]);
+    f.failure(&["--layout-dump="]);
+    f.failure(&["--layout-dump=   "]);
+    f.failure(&["--layout-dump=--json"]);
     f.failure(&["--layout-dump=NotARealLayout"]);
+    f.failure(&["--layout-dump", "--bundle=probe"]);
+    f.failure(&["--layout-dump", "--layout-dump"]);
     f.failure(&["--layout-dump=NotARealLayout", "--layout-dump=Dvorak"]);
     f.failure(&["--layout-dump=Dvorak", "--layout=NotARealLayout"]);
     f.failure(&["--layout=   ", "--bundle=probe"]);
@@ -142,6 +147,17 @@ fn bundled_binary_validates_before_migration() {
     f.success(&["--tool=help"]);
     assert!(!old.exists());
     assert_eq!(fs::read_to_string(f.path(DATA).join("legacy.json")).unwrap(), "legacy");
+}
+
+#[test]
+fn bare_layout_dump_uses_the_current_layout_and_leaves_following_flags_alone() {
+    let f = Fixture::new();
+    let summary: Value = serde_json::from_str(&f.success(&["--tool", "summary"])).unwrap();
+    let id = summary["keyboard_layout_id"].as_str().unwrap();
+    let current = f.success(&["--layout-dump"]);
+    assert!(current.lines().next().unwrap().ends_with(&format!("({id})")));
+    assert!(current.contains(" US A "));
+    assert_eq!(f.success(&["--layout-dump", "--lang=ja"]), current);
 }
 
 #[test]

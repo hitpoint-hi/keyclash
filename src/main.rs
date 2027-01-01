@@ -44,7 +44,7 @@ enum Command<'a> {
     Screenshot(&'a str),
     Bundle(&'a str),
     Install,
-    LayoutDump(&'a str),
+    LayoutDump(Option<&'a str>),
     Mcp,
     Tool(&'a str, serde_json::Value),
     Report,
@@ -85,11 +85,12 @@ impl<'a> Cli<'a> {
         // Preserve the first renderer override while checking every occurrence.
         let mut renderer = None;
         let mut args = args.iter().map(String::as_str).peekable();
+        let valid_value = |s: &str| !s.trim().is_empty() && !s.trim_start().starts_with('-');
         while let Some(arg) = args.next() {
             let (flag, inline) = arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v)));
             let mut value = || {
                 inline.or_else(|| args.next())
-                    .filter(|s| !s.trim().is_empty() && !s.trim_start().starts_with('-'))
+                    .filter(|s| valid_value(s))
                     .ok_or_else(|| match flag {
                         "--renderer" => tr::renderer_usage().to_owned(),
                         "--tool" => "Use --tool <name> '[JSON arguments]'.".to_owned(),
@@ -112,7 +113,13 @@ impl<'a> Cli<'a> {
                     renderer.get_or_insert(window::parse_renderer_choice(value()?)?);
                 }
                 "--layout" => cli.layouts.push(value()?),
-                "--layout-dump" => command(Command::LayoutDump(value()?))?,
+                "--layout-dump" => {
+                    let name = inline.or_else(|| args.next_if(|s| !s.starts_with('-')));
+                    if name.is_some_and(|s| !valid_value(s)) {
+                        return Err(tr::invalid_option_value(flag));
+                    }
+                    command(Command::LayoutDump(name))?;
+                }
                 "--bundle" => command(Command::Bundle(value()?))?,
                 "--export" => command(Command::Export(value()?))?,
                 "--screenshot" => command(Command::Screenshot(value()?))?,
@@ -151,6 +158,10 @@ impl<'a> Cli<'a> {
                 "--lock" => cli.lock = modifiers(value()?, flag)?,
                 // Only the options above take values, including inline ones.
                 _ if inline.is_some() => return Err(tr::unexpected_argument(arg)),
+                // LaunchServices can supply a process serial number when opening the app.
+                _ if flag.strip_prefix("-psn_").is_some_and(|rest| {
+                    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+                }) => {}
                 "--install" => command(Command::Install)?,
                 "--mcp" => command(Command::Mcp)?,
                 "--report" => command(Command::Report)?,
@@ -177,13 +188,15 @@ impl<'a> Cli<'a> {
 
     /// Resolve all names on the main thread. Keep a dump separate from the layout used by scans.
     fn prepare_layout(&self) -> Result<Option<layout::Layout>, String> {
-        let named = |name: &str| layout::read_named(name).ok_or_else(|| tr::layout_missing().to_owned());
+        let read = |name: Option<&str>| {
+            name.map_or_else(layout::read_current, layout::read_named).ok_or_else(|| tr::layout_missing().to_owned())
+        };
         let mut forced = None;
         for name in &self.layouts {
-            forced.get_or_insert(named(name)?);
+            forced.get_or_insert(read(Some(name))?);
         }
         if let Command::LayoutDump(name) = self.command {
-            return named(name).map(Some);
+            return read(name).map(Some);
         }
         if !matches!(self.command, Command::Bundle(_) | Command::Install) {
             layout::set(forced.or_else(layout::read_current));
@@ -335,9 +348,37 @@ mod tests {
     }
 
     #[test]
-    fn all_value_options_require_a_non_flag_value() {
+    fn launch_services_serial_numbers_leave_gui_options_intact() {
+        let launch = args(&["-psn_0_123456"]);
+        assert!(matches!(Cli::parse(&launch, None).unwrap().command, Command::Gui));
+        let launch = args(&["--welcome", "-psn_0_123456", "--renderer=glow"]);
+        let cli = Cli::parse(&launch, None).unwrap();
+        assert!(matches!(cli.command, Command::Gui) && cli.welcome && cli.renderer == RendererChoice::Glow);
+        for invalid in ["-psn_", "-psn_foo", "-psn_=1", "-psn_0_1=2", "-psn_0-1", "--psn_0_1"] {
+            assert!(Cli::parse(&args(&[invalid]), None).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn layout_dump_only_defaults_to_current_when_the_name_is_omitted() {
+        for values in [&["--layout-dump"][..], &["--layout-dump", "--lang=ja"]] {
+            assert!(matches!(Cli::parse(&args(values), None).unwrap().command, Command::LayoutDump(None)));
+        }
+        for values in [&["--layout-dump=Dvorak"][..], &["--layout-dump", "Dvorak"]] {
+            assert!(matches!(Cli::parse(&args(values), None).unwrap().command, Command::LayoutDump(Some("Dvorak"))));
+        }
+        for invalid in [
+            &["--layout-dump="][..], &["--layout-dump=   "], &["--layout-dump=--json"],
+            &["--layout-dump", ""], &["--layout-dump", "   "], &["--layout-dump", "--bogus"],
+        ] {
+            assert!(Cli::parse(&args(invalid), None).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn required_values_cannot_be_missing_or_flags() {
         for flag in [
-            "--lang", "--renderer", "--layout", "--layout-dump", "--tool", "--bundle", "--export",
+            "--lang", "--renderer", "--layout", "--tool", "--bundle", "--export",
             "--screenshot", "--theme", "--tab", "--lookup", "--app", "--panel", "--query", "--hold", "--lock",
         ] {
             for invalid in [
@@ -361,7 +402,7 @@ mod tests {
     #[test]
     fn exactly_one_command_can_be_selected() {
         let commands = [
-            "--tool=help", "--report", "--mcp", "--bundle=dir", "--install", "--layout-dump=Dvorak",
+            "--tool=help", "--report", "--mcp", "--bundle=dir", "--install", "--layout-dump", "--layout-dump=Dvorak",
             "--export=report.md", "--screenshot=shot.png",
         ];
         for first in commands {
