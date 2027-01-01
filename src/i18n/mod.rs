@@ -166,6 +166,11 @@ pub(crate) fn resolve_with(pref: LanguagePref, system: Lang) -> Lang {
     }
 }
 
+/// Localize argument errors without loading preferences. Protocols also use this to restore English.
+pub fn init_cli(forced: Option<LanguagePref>) {
+    *STATE.write().unwrap() = LangState::from_init(forced, LanguagePref::En, Lang::En);
+}
+
 pub fn init(forced: Option<LanguagePref>, saved: LanguagePref) {
     let next = LangState::from_init(forced, saved, detect_system_lang());
     *STATE.write().unwrap() = next;
@@ -229,20 +234,24 @@ pub fn parse_pref(value: &str) -> Option<LanguagePref> {
 }
 
 pub fn forced_pref_from_args(args: &[String], env_value: Option<&str>) -> Result<Option<LanguagePref>, String> {
-    let parse = |value: &str| {
-        parse_pref(value)
-            .map(Some)
-            .ok_or_else(|| messages::invalid_language(&format!("{value:?}")))
-    };
+    let parse = |value: &str| parse_pref(value).ok_or_else(|| messages::invalid_language(&format!("{value:?}")));
+    let mut forced = None;
     for (i, arg) in args.iter().enumerate().skip(1) {
-        if arg == "--lang" {
-            return parse(args.get(i + 1).ok_or_else(|| messages::language_usage().to_owned())?);
-        }
-        if let Some(value) = arg.strip_prefix("--lang=") {
-            return parse(value);
-        }
+        let value = if arg == "--lang" {
+            args.get(i + 1).map(String::as_str)
+        } else if let Some(value) = arg.strip_prefix("--lang=") {
+            Some(value)
+        } else {
+            continue;
+        };
+        let value = value.filter(|s| !s.trim().is_empty() && !s.trim_start().starts_with('-'))
+            .ok_or_else(|| messages::language_usage().to_owned())?;
+        forced.get_or_insert(parse(value)?);
     }
-    env_value.filter(|s| !s.is_empty()).map_or(Ok(None), parse)
+    if forced.is_some() {
+        return Ok(forced);
+    }
+    env_value.filter(|s| !s.is_empty()).map(parse).transpose()
 }
 
 #[cfg(test)]
@@ -361,6 +370,10 @@ mod tests {
         );
         assert!(forced_pref_from_args(&args(&["keyclash", "--lang"]), Some("zh")).is_err());
         assert!(forced_pref_from_args(&args(&["keyclash", "--lang", "klingon"]), Some("zh")).is_err());
+        for bad in ["--lang=", "--lang=bad", "--lang=--report", "--lang"] {
+            assert!(forced_pref_from_args(&args(&["keyclash", "--lang=en", bad]), None).is_err());
+        }
+        assert!(forced_pref_from_args(&args(&["keyclash", "--lang=en", "--lang", "--bogus"]), None).is_err());
         assert!(forced_pref_from_args(&args(&["keyclash"]), Some("klingon")).is_err());
         assert!(forced_pref_from_args(&args(&["keyclash"]), Some("   ")).is_err());
         assert_eq!(forced_pref_from_args(&args(&["keyclash"]), Some("")), Ok(None));

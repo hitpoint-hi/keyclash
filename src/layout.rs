@@ -156,6 +156,9 @@ pub fn read_current() -> Option<Layout> {
 /// A name that is equal wins over a name that only contains the text.
 pub fn read_named(text: &str) -> Option<Layout> {
     let want = text.trim().to_lowercase();
+    if want.is_empty() {
+        return None;
+    }
     unsafe {
         let list = TISCreateInputSourceList(std::ptr::null(), 1);
         if list.is_null() {
@@ -262,6 +265,13 @@ mod tests {
     fn colemak_dh() -> Layout {
         let keys = [(14, "F"), (15, "P"), (17, "B"), (16, "J"), (32, "L"), (34, "U"), (31, "Y"), (35, ";"), (1, "R"), (2, "S"), (3, "T"), (4, "M"), (38, "N"), (40, "E"), (37, "I"), (41, "O")];
         Layout { id: "test.colemak-dh".into(), name: "Colemak DH".into(), keys: keys.into_iter().map(|(c, k)| (c, k.to_string())).collect(), shifted: HashMap::new() }
+    }
+
+    #[test]
+    fn blank_names_never_match_an_installed_layout() {
+        for name in ["", "   ", "\t\n"] {
+            assert!(read_named(name).is_none());
+        }
     }
 
     #[test]

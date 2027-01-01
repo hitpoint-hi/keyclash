@@ -101,9 +101,10 @@ impl LookupRecorder {
     }
 }
 
-#[derive(PartialEq, Clone, Copy)]
-enum Tab {
+#[derive(PartialEq, Clone, Copy, Default)]
+pub(super) enum Tab {
     Keyboard,
+    #[default]
     Conflicts,
     Lookup,
     All,
@@ -277,7 +278,7 @@ pub struct AtlasApp {
     last_layout_check: std::time::Instant,
     /// The layout changed: scan again, because hotkeys stored as key codes get new letters.
     layout_changed: bool,
-    /// `--layout <name>` was given: keep that layout for this run.
+    /// Keep the CLI layout override for this run.
     layout_fixed: bool,
     /// The "Use" tab, and the press counts for the keyboard map.
     use_view: crate::use_tab::UseView,
@@ -300,11 +301,12 @@ pub struct AtlasApp {
 }
 
 impl AtlasApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>) -> Self {
-        let args: Vec<String> = std::env::args().collect();
-        // `--theme light|dark|system`: use this theme for this run only.
-        let forced = args.iter().position(|a| a == "--theme").and_then(|i| args.get(i + 1)).and_then(|t| theme::parse_pref(t));
-        theme::setup(&cc.egui_ctx, forced);
+    pub fn new(cc: &eframe::CreationContext<'_>, cli: &crate::Cli<'_>) -> Self {
+        theme::setup(&cc.egui_ctx, cli.theme);
+        let screenshot = match cli.command {
+            crate::Command::Screenshot(path) => Some(PathBuf::from(path)),
+            _ => None,
+        };
         // Screenshot mode reads the files first so the first frames show real data.
         let loaded = screenshot.is_some();
         let quick = if loaded { scan::quick_scan() } else { ScanResult::default() };
@@ -380,7 +382,7 @@ impl AtlasApp {
             learned: None,
             last_layout_check: std::time::Instant::now(),
             layout_changed: false,
-            layout_fixed: args.iter().any(|a| a == "--layout"),
+            layout_fixed: false,
             use_view: Default::default(),
             scan_gen: 0,
             scanned_apps: 0,
@@ -398,61 +400,13 @@ impl AtlasApp {
         // The welcome page: at the first start, and with `--welcome` (for a screenshot).
         let s = crate::settings::get();
         app.welcome_count = s.count_keys;
-        app.show_welcome = (!s.welcomed && app.screenshot.is_none()) || args.iter().any(|a| a == "--welcome");
-        // `--heat`: start the keyboard map with the Use colors.
-        app.keyboard.heat = args.iter().any(|a| a == "--heat");
+        app.show_welcome = !s.welcomed && app.screenshot.is_none();
         app.reindex();
-        // `--tab lookup|all|apps|sources` opens another tab first.
-        if let Some(t) = args.iter().position(|a| a == "--tab").and_then(|i| args.get(i + 1)) {
-            app.tab = match t.as_str() {
-                "lookup" => Tab::Lookup,
-                "keyboard" => Tab::Keyboard,
-                "all" => Tab::All,
-                "apps" => Tab::Apps,
-                "use" => Tab::Usage,
-                "sources" => Tab::Sources,
-                "settings" => {
-                    app.settings_open = true;
-                    Tab::Conflicts
-                }
-                _ => Tab::Conflicts,
-            };
-        }
+        app.apply_cli(cli);
         if app.screenshot.is_some() && app.settings_open {
             cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(560.0, 420.0)));
             cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(680.0, 760.0)));
             cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Title(tr::keyclash_settings().into()));
-        }
-        // Start a screenshot with its browse filters set.
-        app.custom_only = app.screenshot.is_some() && args.iter().any(|a| a == "--custom-only");
-        // `--lookup <text>` and `--app <id>`: start Look up keys or By app with this text or app (screenshots).
-        if let Some(l) = args.iter().position(|a| a == "--lookup").and_then(|i| args.get(i + 1)) {
-            app.lookup = l.clone();
-            app.lookup_edit = std::time::Instant::now() - std::time::Duration::from_secs(5);
-        }
-        if let Some(b) = args.iter().position(|a| a == "--app").and_then(|i| args.get(i + 1)) {
-            app.selected_app = Some(b.clone());
-        }
-        if let Some(b) = args.iter().position(|a| a == "--panel").and_then(|i| args.get(i + 1)) {
-            let front = crate::hotkey::FrontApp { bundle: b.clone(), pid: 0, name: crate::sources::app_name_for(&app.data.apps, b), path: None };
-            let mut p = crate::panel::Panel::open(front, &app.data.shortcuts, false, &app.not_running);
-            // `--hold "cmd shift"` and `--query <text>`: photograph Peek with keys held or a filter typed.
-            if let Some(h) = args.iter().position(|a| a == "--hold").and_then(|i| args.get(i + 1)) {
-                p.fake_held = h.split_whitespace().filter_map(crate::keys::modifier_word).fold(0, |a, b| a | b);
-            }
-            if let Some(q) = args.iter().position(|a| a == "--query").and_then(|i| args.get(i + 1)) {
-                p.set_query(q);
-            }
-            p.wants_focus = true;
-            app.set_panel(Some(p));
-        }
-        // `--lock "cmd shift"`: start the keyboard map with these modifiers switched on.
-        if let Some(l) = args.iter().position(|a| a == "--lock").and_then(|i| args.get(i + 1)) {
-            for w in l.split_whitespace() {
-                if let Some(m) = crate::keys::modifier_word(w) {
-                    app.keyboard.locked |= m;
-                }
-            }
         }
         if app.screenshot.is_none() {
             app.start_scan(&cc.egui_ctx);
@@ -464,6 +418,34 @@ impl AtlasApp {
             app.learn_rx = Some(rx);
         }
         app
+    }
+
+    fn apply_cli(&mut self, cli: &crate::Cli<'_>) {
+        self.tab = cli.tab;
+        self.settings_open = cli.settings;
+        self.layout_fixed = cli.layout_fixed();
+        self.show_welcome |= cli.welcome;
+        self.keyboard.heat = cli.heat;
+        // Start a screenshot with its browse filters set.
+        self.custom_only = self.screenshot.is_some() && cli.custom_only;
+        if let Some(lookup) = cli.lookup {
+            self.lookup = lookup.to_owned();
+            self.lookup_edit = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        }
+        self.selected_app = cli.app.map(str::to_owned);
+        if let Some(bundle) = cli.panel {
+            let front = crate::hotkey::FrontApp {
+                bundle: bundle.to_owned(), pid: 0, name: crate::sources::app_name_for(&self.data.apps, bundle), path: None,
+            };
+            let mut p = crate::panel::Panel::open(front, &self.data.shortcuts, false, &self.not_running);
+            p.fake_held = cli.hold;
+            if let Some(query) = cli.query {
+                p.set_query(query);
+            }
+            p.wants_focus = true;
+            self.set_panel(Some(p));
+        }
+        self.keyboard.locked = cli.lock;
     }
 
     /// Read files, then app code and live menus, on a background thread.
@@ -3319,7 +3301,10 @@ impl eframe::App for AtlasApp {
         }
         let taken = self.shot.lock().unwrap().take();
         if let Some(img) = taken {
-            save_png(&img, &path);
+            if let Err(message) = save_png(&img, &path) {
+                eprintln!("{message}");
+                std::process::exit(1);
+            }
             std::process::exit(0);
         }
         if waited >= 80.0 {
@@ -3355,28 +3340,33 @@ impl eframe::App for AtlasApp {
 
 }
 
-fn save_png(img: &egui::ColorImage, path: &std::path::Path) {
+fn save_png(img: &egui::ColorImage, path: &std::path::Path) -> Result<(), String> {
     let [w, h] = img.size;
     let mut buf = Vec::with_capacity(w * h * 4);
     for p in &img.pixels {
         buf.extend_from_slice(&[p.r(), p.g(), p.b(), 255]);
     }
+    let im = image::RgbaImage::from_raw(w as u32, h as u32, buf).ok_or_else(|| tr::screenshot_size().to_owned())?;
     if let Some(d) = path.parent() {
-        let _ = std::fs::create_dir_all(d);
+        std::fs::create_dir_all(d).map_err(tr::screenshot_failed)?;
     }
-    match image::RgbaImage::from_raw(w as u32, h as u32, buf) {
-        Some(im) => {
-            if let Err(e) = im.save(path) {
-                eprintln!("{}", tr::screenshot_failed(e));
-            }
-        }
-        None => eprintln!("{}", tr::screenshot_size()),
-    }
+    im.save(path).map_err(tr::screenshot_failed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_reports_directory_and_image_write_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = egui::ColorImage::filled([1, 1], egui::Color32::WHITE);
+        let png = dir.path().join("nested/shot.png");
+        save_png(&img, &png).unwrap();
+        assert_eq!(image::open(&png).unwrap().width(), 1);
+        assert!(save_png(&img, &png.join("blocked.png")).is_err());
+        assert!(save_png(&img, &dir.path().join("invalid.format")).is_err());
+    }
 
     #[test]
     fn update_banner_exposes_the_release_and_responds_to_accessible_actions() {
@@ -3838,6 +3828,39 @@ mod tests {
         };
         app.apply();
         app
+    }
+
+    #[test]
+    fn either_layout_override_keeps_the_gui_from_polling_macos() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = test_app(Vec::new(), dir.path().to_owned());
+        app.apply_cli(&crate::Cli::parse(&[], None).unwrap());
+        assert!(!app.layout_fixed);
+        for args in [vec!["--layout".into(), "Dvorak".into()], vec!["--layout=Dvorak".into()]] {
+            let cli = crate::Cli::parse(&args, None).unwrap();
+            app.apply_cli(&cli);
+            assert!(app.layout_fixed);
+            let due = std::time::Instant::now() - std::time::Duration::from_secs(3);
+            app.last_layout_check = due;
+            app.follow_layout(&ctx);
+            assert_eq!(app.last_layout_check, due);
+        }
+    }
+
+    #[test]
+    fn welcome_flag_exposes_first_run_controls_after_setup() {
+        use egui::accesskit::Role;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = test_app(Vec::new(), dir.path().to_owned());
+        app.apply_cli(&crate::Cli::parse(&["--welcome".into()], None).unwrap());
+        let mut output = ctx.run_ui(Default::default(), |ui| app.draw_main_ui(ui));
+        output.textures_delta.clear();
+        let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+        assert!(nodes.iter().any(|(_, n)| n.role() == Role::CheckBox && n.label() == Some(tr::count_label())));
+        assert!(nodes.iter().any(|(_, n)| n.role() == Role::Button && n.label() == Some(tr::start())));
     }
 
     #[test]
