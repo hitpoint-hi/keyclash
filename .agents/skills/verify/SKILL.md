@@ -29,46 +29,53 @@ LOG_HASH="$(shasum -a 256 "$PROFILE_DIR/hotkey.log" | awk '{print $1}')"
 Run the full Rust suites under the isolated `HOME` (single-threaded for the binary suite because theme/panel/layout tests share process globals) and require zero compiler warnings:
 
 ```sh
+set -euo pipefail
 HOME="$VERIFY_HOME" CFFIXED_USER_HOME="$VERIFY_HOME" \
   XDG_CONFIG_HOME="$VERIFY_HOME/.config" \
   CARGO_HOME="$REAL_CARGO_HOME" RUSTUP_HOME="$REAL_RUSTUP_HOME" \
-  env -u KEYCLASH_DATA_DIR -u KEYCLASH_RENDERER -u KEYCLASH_LANG \
-  cargo test --locked --bin keyclash -- --test-threads=1 && \
+  env -u KEYCLASH_DATA_DIR -u KEYCLASH_RENDERER -u KEYCLASH_LANG -u SA_USAGE_FILE \
+  cargo test --locked --bin keyclash -- --test-threads=1
+
 HOME="$VERIFY_HOME" CFFIXED_USER_HOME="$VERIFY_HOME" \
   XDG_CONFIG_HOME="$VERIFY_HOME/.config" \
   CARGO_HOME="$REAL_CARGO_HOME" RUSTUP_HOME="$REAL_RUSTUP_HOME" \
-  env -u KEYCLASH_DATA_DIR -u KEYCLASH_RENDERER -u KEYCLASH_LANG \
-  cargo test --locked --test cli_validation && \
+  env -u KEYCLASH_DATA_DIR -u KEYCLASH_RENDERER -u KEYCLASH_LANG -u SA_USAGE_FILE \
+  cargo test --locked --test cli_validation
+
 HOME="$VERIFY_HOME" CFFIXED_USER_HOME="$VERIFY_HOME" \
   XDG_CONFIG_HOME="$VERIFY_HOME/.config" \
   CARGO_HOME="$REAL_CARGO_HOME" RUSTUP_HOME="$REAL_RUSTUP_HOME" \
-  env -u KEYCLASH_DATA_DIR -u KEYCLASH_RENDERER -u KEYCLASH_LANG \
-  cargo test --locked --test custom_only && \
+  env -u KEYCLASH_DATA_DIR -u KEYCLASH_RENDERER -u KEYCLASH_LANG -u SA_USAGE_FILE \
+  cargo test --locked --test custom_only
+
 cargo build --release --locked
 ```
 
-Confirm profile silence immediately after the Rust tests (chained with `&&` so any mismatch fails even outside `set -e`):
+Confirm profile silence immediately after the Rust tests:
 
 ```sh
-test "$(shasum -a 256 "$PROFILE_DIR/menus.json" | awk '{print $1}')" = "$MENUS_HASH" && \
-test "$(shasum -a 256 "$PROFILE_DIR/hotkey.log" | awk '{print $1}')" = "$LOG_HASH" && \
+set -euo pipefail
+test "$(shasum -a 256 "$PROFILE_DIR/menus.json" | awk '{print $1}')" = "$MENUS_HASH"
+test "$(shasum -a 256 "$PROFILE_DIR/hotkey.log" | awk '{print $1}')" = "$LOG_HASH"
 test ! -e "$PROFILE_DIR/menus.lock"
 ```
 
 ## 3. Rendered native app and accessibility tree
 
-When UI, layout, theme, or localization changed, render native screenshots into `$VERIFY_HOME/shots/` using the release binary under the isolated `HOME` (clearing inherited `KEYCLASH_RENDERER` and `KEYCLASH_LANG`) and visually inspect every PNG before declaring a pass (check for clipping, overlap, and contrast at the default `1240×820` capture size):
+When UI, layout, theme, or localization changed, render native screenshots into `$VERIFY_HOME/shots/` using the release binary under the isolated `HOME` (clearing inherited `KEYCLASH_RENDERER`, `KEYCLASH_LANG`, and `SA_USAGE_FILE`) and visually inspect every PNG before declaring a pass (check for clipping, overlap, and contrast at the default `1240×820` capture size):
 
 ```sh
+set -euo pipefail
 HOME="$VERIFY_HOME" CFFIXED_USER_HOME="$VERIFY_HOME" \
   XDG_CONFIG_HOME="$VERIFY_HOME/.config" \
   KEYCLASH_DATA_DIR="$VERIFY_HOME/shot-data" \
-  env -u KEYCLASH_RENDERER -u KEYCLASH_LANG \
-  target/release/keyclash --screenshot "$VERIFY_HOME/shots/conflicts-light.png" --theme light && \
+  env -u KEYCLASH_RENDERER -u KEYCLASH_LANG -u SA_USAGE_FILE \
+  target/release/keyclash --screenshot "$VERIFY_HOME/shots/conflicts-light.png" --theme light
+
 HOME="$VERIFY_HOME" CFFIXED_USER_HOME="$VERIFY_HOME" \
   XDG_CONFIG_HOME="$VERIFY_HOME/.config" \
   KEYCLASH_DATA_DIR="$VERIFY_HOME/shot-data" \
-  env -u KEYCLASH_RENDERER -u KEYCLASH_LANG \
+  env -u KEYCLASH_RENDERER -u KEYCLASH_LANG -u SA_USAGE_FILE \
   target/release/keyclash --welcome --screenshot "$VERIFY_HOME/shots/welcome-dark.png" --theme dark
 ```
 
@@ -79,11 +86,12 @@ Add targeted captures for the surface you changed (`--tab <conflicts|lookup|keyb
 
 ## 4. CLI, MCP agent, and pre-migration isolation
 
-Run the full CLI + JSON-RPC MCP round-trip under the disposable `HOME` (preventing reads of the caller's real `~/Library/Preferences/pbs.plist` and clearing inherited language/renderer overrides):
+Run the full CLI + JSON-RPC MCP round-trip under the disposable `HOME` (preventing reads of the caller's real `~/Library/Preferences/pbs.plist` and clearing inherited language, renderer, and usage-file overrides):
 
 ```sh
+set -euo pipefail
 HOME="$VERIFY_HOME" CFFIXED_USER_HOME="$VERIFY_HOME" \
-  env -u KEYCLASH_RENDERER -u KEYCLASH_LANG \
+  env -u KEYCLASH_RENDERER -u KEYCLASH_LANG -u SA_USAGE_FILE \
   PYTHONDONTWRITEBYTECODE=1 python3 scripts/check-agent.py target/release/keyclash
 ```
 
@@ -97,7 +105,8 @@ For changes touching `src/main.rs`, `src/layout.rs`, `src/sources.rs`, `src/agen
 Run whenever `site/` or `scripts/` changed (and before opening any PR):
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 scripts/check-site-seo.py && \
+set -euo pipefail
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/check-site-seo.py
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_*.py' -v
 ```
 
@@ -106,8 +115,9 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_*.py'
 Remove the disposable directory after inspecting any screenshots and check repository cleanliness:
 
 ```sh
-rm -rf "$VERIFY_HOME" && \
-git diff --check && \
+set -euo pipefail
+rm -rf "$VERIFY_HOME"
+git diff --check
 git status -sb
 ```
 
