@@ -131,38 +131,21 @@ pub fn peek_rect(saved: Option<Rect>, size_hint: Vec2, screens: &[Rect], anchor:
     Rect::from_min_size(pos, size)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RendererChoice {
+    #[default]
     Auto,
     Wgpu,
     Glow,
 }
 
-fn parse_renderer_choice(value: &str) -> Result<RendererChoice, String> {
+pub fn parse_renderer_choice(value: &str) -> Result<RendererChoice, String> {
     match value.trim().to_ascii_lowercase().as_str() {
         "auto" => Ok(RendererChoice::Auto),
         "wgpu" | "metal" => Ok(RendererChoice::Wgpu),
         "glow" | "opengl" | "gl" => Ok(RendererChoice::Glow),
         other => Err(tr::unknown_renderer(&format!("{other:?}"))),
     }
-}
-
-pub fn renderer_choice_from_args(args: &[String], env_value: Option<&str>) -> Result<RendererChoice, String> {
-    let mut i = 1;
-    while i < args.len() {
-        if args[i] == "--renderer" {
-            let value = args.get(i + 1).ok_or_else(|| tr::renderer_usage().to_owned())?;
-            return parse_renderer_choice(value);
-        }
-        if let Some(value) = args[i].strip_prefix("--renderer=") {
-            return parse_renderer_choice(value);
-        }
-        i += 1;
-    }
-    if let Some(value) = env_value.map(str::trim).filter(|s| !s.is_empty()) {
-        return parse_renderer_choice(value);
-    }
-    Ok(RendererChoice::Auto)
 }
 
 #[cfg(target_os = "macos")]
@@ -256,16 +239,5 @@ mod tests {
         );
         assert_eq!(renderer_plan(RendererChoice::Wgpu, false), vec![eframe::Renderer::Wgpu]);
         assert_eq!(renderer_plan(RendererChoice::Glow, true), vec![eframe::Renderer::Glow]);
-    }
-
-    #[test]
-    fn renderer_choice_parses_cli_and_env_overrides() {
-        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        assert_eq!(renderer_choice_from_args(&args(&["keyclash"]), None), Ok(RendererChoice::Auto));
-        assert_eq!(renderer_choice_from_args(&args(&["keyclash"]), Some("opengl")), Ok(RendererChoice::Glow));
-        assert_eq!(renderer_choice_from_args(&args(&["keyclash", "--renderer", "glow"]), Some("wgpu")), Ok(RendererChoice::Glow));
-        assert_eq!(renderer_choice_from_args(&args(&["keyclash", "--renderer=metal"]), None), Ok(RendererChoice::Wgpu));
-        assert!(renderer_choice_from_args(&args(&["keyclash", "--renderer"]), None).is_err());
-        assert!(renderer_choice_from_args(&args(&["keyclash", "--renderer", "vulkan"]), None).is_err());
     }
 }

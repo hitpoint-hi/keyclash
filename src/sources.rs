@@ -47,15 +47,25 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// A file that exists but does not parse is renamed to `<name>.bad-<seconds>` and also gives None,
 /// so the next save cannot write over data that a newer version or a repair could still read.
 pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            crate::hotkey::log(&format!("Could not read {}: {e}", path.display()));
+            return None;
+        }
+    };
     match serde_json::from_slice(&bytes) {
         Ok(v) => Some(v),
         Err(e) => {
             let mut name = path.file_name().unwrap_or_default().to_os_string();
             name.push(format!(".bad-{}", now_secs()));
             let aside = path.with_file_name(name);
-            eprintln!("keyclash: {} does not parse ({e}); kept as {}", path.display(), aside.display());
-            let _ = std::fs::rename(path, aside);
+            let outcome = match std::fs::rename(path, &aside) {
+                Ok(()) => format!("kept as {}", aside.display()),
+                Err(err) => format!("could not move aside ({err})"),
+            };
+            crate::hotkey::log(&format!("{} does not parse ({e}), {outcome}", path.display()));
             None
         }
     }
@@ -3124,7 +3134,26 @@ mod tests {
     }
 
     #[test]
+    fn read_json_only_logs_real_read_errors_and_leaves_unreadable_paths_in_place() {
+        let _logs = crate::hotkey::capture_test_logs();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        assert!(read_json::<serde_json::Value>(&path).is_none());
+        assert!(crate::hotkey::take_test_logs().is_empty());
+
+        // A directory fails to read even when the test runner can bypass file permissions.
+        std::fs::create_dir(&path).unwrap();
+        let error = std::fs::read(&path).unwrap_err();
+        assert!(read_json::<serde_json::Value>(&path).is_none());
+        assert!(path.is_dir());
+        let logs = crate::hotkey::take_test_logs();
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].contains("settings.json") && logs[0].contains(&error.to_string()), "{logs:?}");
+    }
+
+    #[test]
     fn a_damaged_data_file_is_kept_aside() {
+        let _logs = crate::hotkey::capture_test_logs();
         let dir = std::env::temp_dir().join(format!("keyclash-test-{}-{}", std::process::id(), now_secs()));
         let file = dir.join("favorites.json");
         write_atomic(&file, b"[\"a\"]").unwrap();
@@ -3134,6 +3163,9 @@ mod tests {
         assert!(!file.exists(), "the damaged file moves aside");
         let kept: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         assert!(kept.iter().any(|n| n.starts_with("favorites.json.bad-")), "{kept:?}");
+        let logs = crate::hotkey::take_test_logs();
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].contains("does not parse") && logs[0].contains("favorites.json.bad-"), "{logs:?}");
         assert_eq!(read_json::<Vec<String>>(&dir.join("absent.json")), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
