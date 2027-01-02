@@ -114,7 +114,7 @@ pub(super) enum Tab {
 }
 
 /// The "Works" choice of the All shortcuts tab.
-#[derive(PartialEq, Clone, Copy, Debug)]
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
 enum ScopeFilter {
     All,
     Global,
@@ -156,7 +156,7 @@ impl<'a> ShortcutSearch<'a> {
 }
 
 /// The column the All shortcuts table is sorted by.
-#[derive(PartialEq, Clone, Copy, Debug)]
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
 enum SortCol {
     Keys,
     App,
@@ -166,11 +166,113 @@ enum SortCol {
 }
 
 /// The order of the By app list.
-#[derive(PartialEq, Clone, Copy)]
+#[derive(PartialEq, Eq, Clone, Copy)]
 enum AppSort {
     Name,
     Count,
     Use,
+}
+
+#[derive(PartialEq, Eq)]
+struct AllTabKey {
+    scan_gen: u64,
+    scope_filter: ScopeFilter,
+    only_mine: bool,
+    custom_only: bool,
+    search: String,
+    sort_col: SortCol,
+    sort_desc: bool,
+    lang: crate::i18n::Lang,
+    layout_gen: u64,
+    uses_month_gen: u64,
+}
+
+struct AllTabCache {
+    key: AllTabKey,
+    rows: Vec<usize>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ConflictsTabKey {
+    scan_gen: u64,
+    custom_only: bool,
+    include_inactive: bool,
+    show_kind_mask: u8,
+    hide_standard: bool,
+    search: String,
+    lang: crate::i18n::Lang,
+    layout_gen: u64,
+}
+
+struct PreparedConflictCard {
+    conflict_idx: usize,
+    grid_key: String,
+    blocker_idx: Option<usize>,
+    title: String,
+    /// `(shortcut_idx, can_remap, idle)` sorted by `(scope != Global, app.to_lowercase())`.
+    members: Vec<(usize, bool, bool)>,
+    remappable_indices: Vec<usize>,
+    /// `(free_trigger, Option<target_shortcut_idx>)`.
+    free_keys: Vec<(Trigger, Option<usize>)>,
+    any_clickable_free: bool,
+}
+
+struct ConflictsTabCache {
+    key: ConflictsTabKey,
+    cards: Vec<PreparedConflictCard>,
+}
+
+#[derive(PartialEq, Eq)]
+struct AppsListKey {
+    scan_gen: u64,
+    custom_only: bool,
+    app_sort: AppSort,
+    app_filter: String,
+    uses_month_gen: u64,
+}
+
+struct AppsListCache {
+    key: AppsListKey,
+    open_rows: Vec<AppEntry>,
+    closed_rows: Vec<AppEntry>,
+    none_indices: Vec<usize>,
+    running_bundles: HashSet<String>,
+    default_app: Option<String>,
+}
+
+#[derive(PartialEq, Eq)]
+struct AppsOwnerKey {
+    scan_gen: u64,
+    owner: String,
+    custom_only: bool,
+    lang: crate::i18n::Lang,
+}
+
+struct AppsOwnerCache {
+    key: AppsOwnerKey,
+    items: Vec<Shortcut>,
+    taken: HashMap<Trigger, Vec<crate::panel::Taker>>,
+    name: String,
+}
+
+#[derive(PartialEq, Eq)]
+struct AppsLayoutKey {
+    scan_gen: u64,
+    owner: String,
+    custom_only: bool,
+    pane_filter: String,
+    fav_gen: u64,
+    lang: crate::i18n::Lang,
+    layout_gen: u64,
+    font_bits: u32,
+    avail_w: i32,
+    avail_h: i32,
+}
+
+struct AppsLayoutCache {
+    key: AppsLayoutKey,
+    entries: Vec<crate::panel::OwnedEntry>,
+    cols: Vec<Vec<crate::panel::Line>>,
 }
 
 enum Msg {
@@ -203,6 +305,13 @@ pub struct AtlasApp {
     live_conflicts: Vec<Conflict>,
     filtered_conflicts: Vec<Conflict>,
     conflict_filters: Option<(bool, bool)>,
+    kind_counts: [usize; 5],
+    shared_standard_count: usize,
+    conflicts_cache: Option<ConflictsTabCache>,
+    all_cache: Option<AllTabCache>,
+    apps_list_cache: Option<AppsListCache>,
+    apps_owner_cache: Option<AppsOwnerCache>,
+    apps_layout_cache: Option<AppsLayoutCache>,
     rx: Option<mpsc::Receiver<Msg>>,
     loaded: bool,
     scanning: bool,
@@ -257,9 +366,14 @@ pub struct AtlasApp {
     /// The filter in the By app pane, and the app it belongs to.
     pane_filter: String,
     pane_for: Option<String>,
-    /// Presses in the last 30 days, by app id and keys, and when they were read.
+    /// Presses in the last 30 days, by app id and keys, and the `(usage_gen, cutoff_day)` key they came from.
     uses_month: HashMap<String, HashMap<Trigger, u32>>,
-    uses_read: Option<std::time::Instant>,
+    uses_key: Option<(u64, Option<(i32, i32, i32)>)>,
+    uses_month_gen: u64,
+    #[cfg(test)]
+    test_now_secs: Option<u64>,
+    #[cfg(test)]
+    test_usage_store: Option<crate::usage::Store>,
     // Double-tap ⌘ panel.
     hk_rx: Option<mpsc::Receiver<crate::hotkey::HotkeyMsg>>,
     panel_open: Arc<std::sync::atomic::AtomicBool>,
@@ -326,6 +440,13 @@ impl AtlasApp {
             live_conflicts: Vec::new(),
             filtered_conflicts: Vec::new(),
             conflict_filters: None,
+            kind_counts: [0; 5],
+            shared_standard_count: 0,
+            conflicts_cache: None,
+            all_cache: None,
+            apps_list_cache: None,
+            apps_owner_cache: None,
+            apps_layout_cache: None,
             rx: None,
             loaded,
             scanning: false,
@@ -372,7 +493,12 @@ impl AtlasApp {
             pane_filter: String::new(),
             pane_for: None,
             uses_month: HashMap::new(),
-            uses_read: None,
+            uses_key: None,
+            uses_month_gen: 0,
+            #[cfg(test)]
+            test_now_secs: None,
+            #[cfg(test)]
+            test_usage_store: None,
             hk_rx: None,
             panel_open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             panel: None,
@@ -694,6 +820,16 @@ impl AtlasApp {
         let filters = (self.custom_only, self.include_inactive);
         if self.conflict_filters != Some(filters) {
             self.filtered_conflicts = conflicts::for_view(&self.data.shortcuts, self.custom_only, &self.not_running, self.include_inactive);
+            let mut counts = [0usize; 5];
+            let mut shared_standard = 0usize;
+            for c in &self.filtered_conflicts {
+                counts[c.kind as usize] += 1;
+                if c.kind == Kind::Shared && conflicts::is_standard(&c.trigger) {
+                    shared_standard += 1;
+                }
+            }
+            self.kind_counts = counts;
+            self.shared_standard_count = shared_standard;
             self.conflict_filters = Some(filters);
         }
     }
@@ -710,9 +846,12 @@ impl AtlasApp {
     }
 
     fn count(&self, k: Kind) -> usize {
-        self.filtered_conflicts.iter()
-            .filter(|c| c.kind == k && !(k == Kind::Shared && self.hide_standard && conflicts::is_standard(&c.trigger)))
-            .count()
+        let n = self.kind_counts[k as usize];
+        if k == Kind::Shared && self.hide_standard {
+            n.saturating_sub(self.shared_standard_count)
+        } else {
+            n
+        }
     }
 
     // ------------------------------------------------------------ header
@@ -951,6 +1090,16 @@ impl AtlasApp {
 
     // ------------------------------------------------------------ conflicts
 
+    fn show_kind_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        for (bit, k) in KINDS.iter().enumerate() {
+            if self.show_kind.get(k).copied().unwrap_or(false) {
+                mask |= 1 << bit;
+            }
+        }
+        mask
+    }
+
     fn visible_conflicts(&self) -> Vec<&Conflict> {
         let list = &self.data.shortcuts;
         // Conflict labels match the full query, including spaces.
@@ -965,6 +1114,93 @@ impl AtlasApp {
             .collect();
         visible.sort_by_key(|c| !c.active_now);
         visible
+    }
+
+    fn ensure_conflicts_cache(&mut self) {
+        let key = ConflictsTabKey {
+            scan_gen: self.scan_gen,
+            custom_only: self.custom_only,
+            include_inactive: self.include_inactive,
+            show_kind_mask: self.show_kind_mask(),
+            hide_standard: self.hide_standard,
+            search: self.search.clone(),
+            lang: crate::i18n::lang(),
+            layout_gen: crate::layout::generation(),
+        };
+        if self.conflicts_cache.as_ref().is_some_and(|c| c.key == key) {
+            return;
+        }
+        let list = &self.data.shortcuts;
+        let search_text = self.search.to_lowercase();
+        let search = ShortcutSearch::new(&search_text);
+        let mut visible_indices: Vec<usize> = self
+            .filtered_conflicts
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| self.show_kind[&c.kind])
+            .filter(|(_, c)| !(c.kind == Kind::Shared && self.hide_standard && conflicts::is_standard(&c.trigger)))
+            .filter(|(_, c)| c.members.iter().any(|&i| search.matches(&list[i])) || c.label.to_lowercase().contains(&search_text))
+            .map(|(idx, _)| idx)
+            .collect();
+        visible_indices.sort_by_key(|&idx| !self.filtered_conflicts[idx].active_now);
+        let cards = visible_indices
+            .into_iter()
+            .map(|conflict_idx| {
+                let c = &self.filtered_conflicts[conflict_idx];
+                let blocker_idx = if c.kind == Kind::Blocks {
+                    c.members.iter().copied().find(|&i| {
+                        let s = &list[i];
+                        s.enabled && !s.passthrough && s.scope == Scope::Global
+                    })
+                } else {
+                    None
+                };
+                let title = match blocker_idx {
+                    Some(bi) if list[bi].estimated || self.is_idle(&list[bi]) => tr::may_be_blocked_by(&list[bi].app),
+                    Some(bi) => tr::blocked_by(&list[bi].app),
+                    None => c.kind.title().to_string(),
+                };
+                let grid_key = format!("{:?}{}{:?}", c.kind, c.label, c.members);
+                let mut sorted_members: Vec<(usize, String)> = c.members.iter().map(|&i| (i, list[i].app.to_lowercase())).collect();
+                sorted_members.sort_by(|a, b| (list[a.0].scope != Scope::Global).cmp(&(list[b.0].scope != Scope::Global)).then_with(|| a.1.cmp(&b.1)));
+                let mut members = Vec::with_capacity(sorted_members.len());
+                let mut remappable_indices = Vec::new();
+                for (i, _) in sorted_members {
+                    let can_remap = self.remap_ui.can_remap(&list[i], &self.data.apps);
+                    let idle = self.is_idle(&list[i]);
+                    if can_remap {
+                        remappable_indices.push(i);
+                    }
+                    members.push((i, can_remap, idle));
+                }
+                let free_keys: Vec<(Trigger, Option<usize>)> = if matches!(c.kind, Kind::Clash | Kind::Blocks) {
+                    crate::fix::free_keys_near(&c.trigger, &self.used, 5)
+                        .into_iter()
+                        .map(|f| {
+                            let target = remappable_indices
+                                .iter()
+                                .copied()
+                                .find(|&idx| self.remap_ui.supports_trigger(&list[idx], &f, &self.data.apps));
+                            (f, target)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let any_clickable_free = free_keys.iter().any(|(_, t)| t.is_some());
+                PreparedConflictCard {
+                    conflict_idx,
+                    grid_key,
+                    blocker_idx,
+                    title,
+                    members,
+                    remappable_indices,
+                    free_keys,
+                    any_clickable_free,
+                }
+            })
+            .collect();
+        self.conflicts_cache = Some(ConflictsTabCache { key, cards });
     }
 
     fn conflicts_tab(&mut self, ui: &mut egui::Ui) {
@@ -1000,6 +1236,9 @@ impl AtlasApp {
             }
         });
         ui.add_space(8.0);
+        self.refresh_conflict_filters();
+        self.ensure_conflicts_cache();
+        let cache = self.conflicts_cache.take().unwrap();
         let mut remap_event = crate::remap_ui::RemapEvent::None;
         let mut toggle = None;
         let mut action = None;
@@ -1012,8 +1251,7 @@ impl AtlasApp {
         scroll.show(ui, |ui| {
             remap_event = self.remap_ui.show(ui, &self.data.shortcuts, &self.data.apps, &self.used, self.scan_gen, self.scanning);
             let list = &self.data.shortcuts;
-            let visible = self.visible_conflicts();
-            if visible.is_empty() {
+            if cache.cards.is_empty() {
                 if self.scanning {
                     empty(ui, tr::checking_conflicts(), tr::scanning());
                 } else if self.enabled_shortcuts == 0 && self.is_unfiltered_real_view() {
@@ -1042,22 +1280,11 @@ impl AtlasApp {
                 }
                 return;
             }
-            for c in visible {
+            for prepared in &cache.cards {
+                let c = &self.filtered_conflicts[prepared.conflict_idx];
                 let color = t.kind(c.kind);
-                let blocker = if c.kind == Kind::Blocks {
-                    c.members.iter().map(|&i| &list[i]).find(|s| s.enabled && !s.passthrough && s.scope == Scope::Global)
-                } else {
-                    None
-                };
-                let title = match blocker {
-                    Some(s) if s.estimated || self.is_idle(s) => {
-                        tr::may_be_blocked_by(&s.app)
-                    }
-                    Some(s) => {
-                        tr::blocked_by(&s.app)
-                    }
-                    None => c.kind.title().to_string(),
-                };
+                let blocker = prepared.blocker_idx.map(|i| &list[i]);
+                let open = self.expanded.contains(&prepared.grid_key);
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let action_w = (ui.available_width() - MEMBER_FIXED).clamp(100.0, 520.0);
@@ -1073,7 +1300,7 @@ impl AtlasApp {
                             keycaps(ui, &c.trigger, 15.0);
                         }
                         ui.add_space(4.0);
-                        pill(ui, &title, color);
+                        pill(ui, &prepared.title, color);
                         if !c.active_now {
                             pill(ui, tr::inactive(), t.muted)
                                 .on_hover_text(tr::inactive_detail());
@@ -1088,23 +1315,15 @@ impl AtlasApp {
                         ui.label(RichText::new(tr::use_menu()).color(t.muted).size(12.5));
                     }
                     ui.add_space(6.0);
-                    let key = format!("{:?}{}{:?}", c.kind, c.label, c.members);
-                    let open = self.expanded.contains(&key);
                     let limit = if open { usize::MAX } else { 8 };
-                    let mut members: Vec<usize> = c.members.clone();
-                    members.sort_by_key(|&i| (list[i].scope != Scope::Global, list[i].app.to_lowercase()));
-                    let remappable_members: Vec<Shortcut> = members
-                        .iter()
-                        .map(|&i| &list[i])
-                        .filter(|s| self.remap_ui.can_remap(s, &self.data.apps))
-                        .cloned()
-                        .collect();
-                    egui::Grid::new(&key).num_columns(6).spacing([MEMBER_GAP, 2.0]).show(ui, |ui| {
-                        for &i in members.iter().take(limit) {
-                            let can_remap = self.remap_ui.can_remap(&list[i], &self.data.apps);
-                            if let Some(a) = member_row(ui, &list[i], c.kind == Kind::SameModifier, self.is_idle(&list[i]), action_w, can_remap) {
+                    egui::Grid::new(&prepared.grid_key).num_columns(6).spacing([MEMBER_GAP, 2.0]).show(ui, |ui| {
+                        for &(i, can_remap, idle) in prepared.members.iter().take(limit) {
+                            if let Some(a) = member_row(ui, &list[i], c.kind == Kind::SameModifier, idle, action_w, can_remap) {
                                 match a {
-                                    MemberAct::Remap(target) => open_remap = Some((target, remappable_members.clone(), None)),
+                                    MemberAct::Remap(target) => {
+                                        let alts: Vec<Shortcut> = prepared.remappable_indices.iter().map(|&idx| list[idx].clone()).collect();
+                                        open_remap = Some((target, alts, None));
+                                    }
                                     MemberAct::Fix(fix) => action = Some(RowAct::Fix(fix)),
                                 }
                             }
@@ -1112,63 +1331,54 @@ impl AtlasApp {
                         }
                     });
                     // Keys nobody uses, to move one side of the clash to.
-                    if matches!(c.kind, Kind::Clash | Kind::Blocks) {
-                        let free = crate::fix::free_keys_near(&c.trigger, &self.used, 5);
-                        if !free.is_empty() {
-                            let targets: Vec<Option<&Shortcut>> = free
-                                .iter()
-                                .map(|f| {
-                                    remappable_members
-                                        .iter()
-                                        .find(|s| self.remap_ui.supports_trigger(s, f, &self.data.apps))
-                                })
-                                .collect();
-                            let any_clickable = targets.iter().any(Option::is_some);
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                let (label, hover) = if any_clickable {
-                                    (
-                                        tr::preview_free_key_prompt(),
-                                        tr::preview_free_tip(),
+                    if !prepared.free_keys.is_empty() {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let (label, hover) = if prepared.any_clickable_free {
+                                (
+                                    tr::preview_free_key_prompt(),
+                                    tr::preview_free_tip(),
+                                )
+                            } else {
+                                (
+                                    tr::free_same_modifiers(),
+                                    tr::free_same_tip(),
+                                )
+                            };
+                            ui.label(RichText::new(label).color(t.muted).size(12.0)).on_hover_text(hover);
+                            for (f, target_idx) in &prepared.free_keys {
+                                if let Some(idx) = *target_idx {
+                                    let target = &list[idx];
+                                    if crate::remap_ui::keycap_choice_button_for(
+                                        ui,
+                                        f,
+                                        false,
+                                        Some((&target.app, &target.action)),
                                     )
-                                } else {
-                                    (
-                                        tr::free_same_modifiers(),
-                                        tr::free_same_tip(),
-                                    )
-                                };
-                                ui.label(RichText::new(label).color(t.muted).size(12.0)).on_hover_text(hover);
-                                for (f, target_opt) in free.iter().zip(targets) {
-                                    if let Some(target) = target_opt {
-                                        if crate::remap_ui::keycap_choice_button_for(
-                                            ui,
-                                            f,
-                                            false,
-                                            Some((&target.app, &target.action)),
-                                        )
-                                        .clicked()
-                                        {
-                                            open_remap = Some((target.clone(), remappable_members.clone(), Some(f.clone())));
-                                        }
-                                    } else {
-                                        keycaps(ui, f, 11.0);
+                                    .clicked()
+                                    {
+                                        let alts: Vec<Shortcut> = prepared.remappable_indices.iter().map(|&ri| list[ri].clone()).collect();
+                                        open_remap = Some((target.clone(), alts, Some(f.clone())));
                                     }
+                                } else {
+                                    keycaps(ui, f, 11.0);
                                 }
-                            });
-                        }
+                            }
+                        });
                     }
-                    if members.len() > 8 {
+                    if prepared.members.len() > 8 {
                         let txt = if open {
                             tr::show_fewer().to_string()
-                        } else { tr::show_all_apps(&members.len()) };
+                        } else { tr::show_all_apps(&prepared.members.len()) };
                         if ui.link(RichText::new(txt).size(12.5).color(t.accent)).clicked() {
-                            toggle = Some(key);
+                            toggle = Some(prepared.grid_key.clone());
                         }
                     }
                 });
                 ui.add_space(4.0);
             }
         });
+        self.conflicts_cache = Some(cache);
         if remap_event.changed() {
             self.handle_remap_event(remap_event, ui.ctx());
         }
@@ -1426,7 +1636,7 @@ impl AtlasApp {
                 ui.set_width(ui.available_width());
                 let cols = ListCols::fit(ui.available_width(), show_keys, works_varies, font);
                 list_header(ui, &cols, None);
-                let v = ListView { rows: &hits, cols, font, not_running: &self.not_running, id: "lookup" };
+                let v = ListView { rows: ListRows::Refs(&hits), cols, font, not_running: &self.not_running, id: "lookup" };
                 act = followed_list(ui, &v, &mut self.lookup_sel, &mut self.lookup_sel_key);
             });
         }
@@ -1462,17 +1672,33 @@ impl AtlasApp {
         }
     }
 
-    /// Presses in the last 30 days, by app id and keys. Read again every few seconds.
+    /// Presses in the last 30 days, by app id and keys. Refreshed whenever usage counts
+    /// or the local 30-day rolling cutoff date change.
     fn refresh_uses(&mut self) {
-        if self.uses_read.is_some_and(|w| w.elapsed().as_secs() < 5) {
+        #[cfg(test)]
+        let now_secs = self.test_now_secs.unwrap_or_else(crate::sources::now_secs);
+        #[cfg(not(test))]
+        let now_secs = crate::sources::now_secs();
+        let usage_gen = crate::usage::generation();
+        let cutoff_day = crate::usage::cutoff_day_key(crate::usage::Range::Month, now_secs);
+        let key = (usage_gen, cutoff_day);
+        if self.uses_key == Some(key) {
             return;
         }
+        #[cfg(test)]
+        let rows = match &self.test_usage_store {
+            Some(store) => store.rows(crate::usage::Range::Month.from_day(now_secs).as_deref()),
+            None => crate::usage::snapshot_at(crate::usage::Range::Month, now_secs).1,
+        };
+        #[cfg(not(test))]
+        let rows = crate::usage::snapshot_at(crate::usage::Range::Month, now_secs).1;
         let mut m: HashMap<String, HashMap<Trigger, u32>> = HashMap::new();
-        for (tr, b, n) in crate::usage::snapshot(crate::usage::Range::Month).1 {
+        for (tr, b, n) in rows {
             *m.entry(b).or_default().entry(tr).or_default() += n;
         }
         self.uses_month = m;
-        self.uses_read = Some(std::time::Instant::now());
+        self.uses_key = Some(key);
+        self.uses_month_gen += 1;
     }
 
     /// App ids that are open now or had presses in the last 30 days, with macOS.
@@ -1485,20 +1711,52 @@ impl AtlasApp {
 
     // ------------------------------------------------------------ all
 
-    fn all_tab(&mut self, ui: &mut egui::Ui) {
-        let t = th();
-        self.refresh_uses();
-        let mine = self.my_apps();
-        let (scope, only) = (self.scope_filter, self.only_mine);
+    fn ensure_all_cache(&mut self) {
+        let key = AllTabKey {
+            scan_gen: self.scan_gen,
+            scope_filter: self.scope_filter,
+            only_mine: self.only_mine,
+            custom_only: self.custom_only,
+            search: self.search.clone(),
+            sort_col: self.sort_col,
+            sort_desc: self.sort_desc,
+            lang: crate::i18n::lang(),
+            layout_gen: crate::layout::generation(),
+            uses_month_gen: if self.only_mine { self.uses_month_gen } else { 0 },
+        };
+        if self.all_cache.as_ref().is_some_and(|c| c.key == key) {
+            return;
+        }
+        let mine = self.only_mine.then(|| self.my_apps());
         let search_text = self.search.to_lowercase();
         let search = ShortcutSearch::new(&search_text);
-        let (mut scope_v, mut only_v) = (scope, only);
+        let mut rows: Vec<usize> = self
+            .data
+            .shortcuts
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| self.scope_filter.keeps(s))
+            .filter(|(_, s)| mine.as_ref().is_none_or(|m| is_mine(s, m)))
+            .filter(|(_, s)| !self.custom_only || s.is_custom())
+            .filter(|(_, s)| search.matches(s))
+            .map(|(i, _)| i)
+            .collect();
+        sort_row_indices(&self.data.shortcuts, &mut rows, self.sort_col, self.sort_desc);
+        self.all_cache = Some(AllTabCache { key, rows });
+    }
+
+    fn all_tab(&mut self, ui: &mut egui::Ui) {
+        let t = th();
+        if self.only_mine {
+            self.refresh_uses();
+        }
+        let (scope, only) = (self.scope_filter, self.only_mine);
         let mut export = None;
-        let mut rows: Vec<&Shortcut> = ui.horizontal(|ui| {
+        ui.horizontal(|ui| {
             ui.label(RichText::new(tr::works()).size(12.5).color(t.muted));
             segmented(
                 ui,
-                &mut scope_v,
+                &mut self.scope_filter,
                 &[
                     (ScopeFilter::All, tr::all(), ""),
                     (ScopeFilter::Global, tr::system_wide(), tr::global_tip()),
@@ -1507,15 +1765,14 @@ impl AtlasApp {
                 ],
             );
             ui.add_space(10.0);
-            theme::checkbox(ui, &mut only_v, RichText::new(tr::only_my_apps()).size(12.5))
+            theme::checkbox(ui, &mut self.only_mine, RichText::new(tr::only_my_apps()).size(12.5))
                 .on_hover_text(tr::my_apps_tip());
             custom_only_checkbox(ui, &mut self.custom_only);
-            let rows: Vec<_> = self.data.shortcuts.iter()
-                .filter(|s| scope_v.keeps(s))
-                .filter(|s| !only_v || is_mine(s, &mine))
-                .filter(|s| !self.custom_only || s.is_custom())
-                .filter(|s| search.matches(s))
-                .collect();
+            if self.only_mine {
+                self.refresh_uses();
+            }
+            self.ensure_all_cache();
+            let row_count = self.all_cache.as_ref().map_or(0, |c| c.rows.len());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.menu_button(tr::export(), |ui| {
                     if ui.button(tr::save_markdown()).on_hover_text(tr::markdown_tip()).clicked() {
@@ -1527,7 +1784,7 @@ impl AtlasApp {
                         ui.close();
                     }
                 });
-                ui.label(RichText::new(browse_count(rows.len(), self.custom_only)).size(12.5).color(t.muted));
+                ui.label(RichText::new(browse_count(row_count, self.custom_only)).size(12.5).color(t.muted));
                 if let Some((ok, m)) = &self.export_msg {
                     let lbl = ui.add(egui::Label::new(RichText::new(m).color(if *ok { t.good } else { t.clash }).size(12.0)).truncate());
                     ui.ctx().accesskit_node_builder(lbl.id, |n| {
@@ -1535,14 +1792,13 @@ impl AtlasApp {
                     });
                 }
             });
-            rows
-        }).inner;
-        if scope_v != scope || only_v != only {
+        });
+        if self.scope_filter != scope || self.only_mine != only {
             self.all_sel = None;
         }
-        self.scope_filter = scope_v;
-        self.only_mine = only_v;
-        if rows.is_empty() {
+        let cache = self.all_cache.take().unwrap();
+        if cache.rows.is_empty() {
+            self.all_cache = Some(cache);
             if self.custom_only {
                 empty(ui, tr::no_custom_shortcuts(), tr::adjust_custom_filters());
             } else {
@@ -1550,7 +1806,6 @@ impl AtlasApp {
             }
             return;
         }
-        sort_rows(&mut rows, self.sort_col, self.sort_desc);
         ui.add_space(6.0);
         let font = list_font();
         let (mut col, mut desc) = (self.sort_col, self.sort_desc);
@@ -1559,7 +1814,13 @@ impl AtlasApp {
             ui.set_width(ui.available_width());
             let cols = ListCols::fit(ui.available_width(), true, true, font);
             list_header(ui, &cols, Some((&mut col, &mut desc)));
-            let v = ListView { rows: &rows, cols, font, not_running: &self.not_running, id: "all" };
+            let v = ListView {
+                rows: ListRows::Indexed(&self.data.shortcuts, &cache.rows),
+                cols,
+                font,
+                not_running: &self.not_running,
+                id: "all",
+            };
             act = followed_list(ui, &v, &mut self.all_sel, &mut self.all_sel_key);
         });
         if (col, desc) != (self.sort_col, self.sort_desc) {
@@ -1568,9 +1829,11 @@ impl AtlasApp {
         self.sort_col = col;
         self.sort_desc = desc;
         if let Some(csv) = export {
-            let (name, text) = if csv { ("Keyclash shortcuts.csv", list_csv(&rows)) } else { ("Keyclash shortcuts.md", list_markdown(&rows)) };
+            let refs: Vec<&Shortcut> = cache.rows.iter().map(|&i| &self.data.shortcuts[i]).collect();
+            let (name, text) = if csv { ("Keyclash shortcuts.csv", list_csv(&refs)) } else { ("Keyclash shortcuts.md", list_markdown(&refs)) };
             self.export_msg = Some(save_download(name, &text));
         }
+        self.all_cache = Some(cache);
         if let Some(a) = act {
             self.row_act(a, ui.ctx());
         }
@@ -1578,9 +1841,17 @@ impl AtlasApp {
 
     // ------------------------------------------------------------ apps
 
-    fn apps_tab(&mut self, ui: &mut egui::Ui) {
-        let t = th();
-        self.refresh_uses();
+    fn ensure_apps_list_cache(&mut self) {
+        let key = AppsListKey {
+            scan_gen: self.scan_gen,
+            custom_only: self.custom_only,
+            app_sort: self.app_sort,
+            app_filter: self.app_filter.clone(),
+            uses_month_gen: if self.app_sort == AppSort::Use { self.uses_month_gen } else { 0 },
+        };
+        if self.apps_list_cache.as_ref().is_some_and(|c| c.key == key) {
+            return;
+        }
         let custom_only = self.custom_only;
         // Owners with shortcuts: installed apps plus tools without an app (macOS, skhd…).
         // The count uses the same rows as the pane on the right (`panel::owner_items`).
@@ -1589,76 +1860,101 @@ impl AtlasApp {
             let e = per.entry(s.owner()).or_insert_with(|| (s.app.clone(), 0));
             e.1 += 1;
         }
-        let open = |b: &str| b == crate::sources::MACOS || self.data.apps.iter().any(|a| a.bundle.as_deref() == Some(b) && a.running);
-        let presses = |b: &str| self.uses_month.get(b).map(|m| m.values().sum::<u32>()).unwrap_or(0);
-        let mut rows: Vec<AppEntry> =
-            per.iter().map(|(b, (name, n))| AppEntry { id: b.clone(), name: name.clone(), count: *n, open: open(b), presses: presses(b) }).collect();
-        // The id breaks a tie between equal names. Without it the map order, which changes
-        // on every frame, decides, and the two rows swap places.
-        let by_name = |a: &AppEntry, b: &AppEntry| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id));
-        match self.app_sort {
-            AppSort::Name => rows.sort_by(by_name),
-            AppSort::Count => rows.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| by_name(a, b))),
-            AppSort::Use => rows.sort_by(|a, b| b.presses.cmp(&a.presses).then_with(|| by_name(a, b))),
-        }
-        let none: Vec<&AppInfo> = self
+        let mut running_bundles: HashSet<String> = self
             .data
             .apps
             .iter()
-            .filter(|a| !a.background_only && !per.contains_key(&a.bundle.clone().unwrap_or_default()))
+            .filter(|a| a.running)
+            .filter_map(|a| a.bundle.clone())
             .collect();
-        let f = self.app_filter.to_lowercase();
-        // Open apps first, then the rest. This is also the order of ↑ and ↓.
-        let visible: Vec<&AppEntry> =
-            rows.iter().filter(|r| r.open).chain(rows.iter().filter(|r| !r.open)).filter(|r| f.is_empty() || r.name.to_lowercase().contains(&f)).collect();
-        if self.selected_app.is_none() {
-            self.selected_app = rows.iter().find(|r| r.name == "macOS").or(rows.first()).map(|r| r.id.clone());
-        }
-        // The filter hides the selected app: select the first match, so the list and the pane agree.
-        if (custom_only || !f.is_empty())
-            && !visible.iter().any(|r| self.selected_app.as_deref() == Some(r.id.as_str()))
-            && let Some(r) = visible.first()
-        {
-            self.selected_app = Some(r.id.clone());
-        }
-        let filter_id = egui::Id::unique("app-filter");
-        let filter_focused = ui.memory(|m| m.has_focus(filter_id));
-        if !visible.is_empty() && (filter_focused || !ui.ctx().egui_wants_keyboard_input()) {
-            let pos = visible.iter().position(|r| self.selected_app.as_deref() == Some(r.id.as_str()));
-            let last = visible.len() - 1;
-            let (down, up, enter) = ui.input_mut(|i| {
+        running_bundles.insert(crate::sources::MACOS.to_string());
+        let presses = |b: &str| self.uses_month.get(b).map(|m| m.values().sum::<u32>()).unwrap_or(0);
+        let mut rows: Vec<(AppEntry, String)> = per
+            .iter()
+            .map(|(b, (name, n))| {
+                let low = name.to_lowercase();
                 (
-                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
-                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                    AppEntry { id: b.clone(), name: name.clone(), count: *n, open: running_bundles.contains(b), presses: presses(b) },
+                    low,
                 )
-            });
-            let to = if down {
-                Some(pos.map_or(0, |p| (p + 1).min(last)))
-            } else if up {
-                Some(pos.map_or(0, |p| p.saturating_sub(1)))
-            } else if enter && pos.is_none() {
-                Some(0)
+            })
+            .collect();
+        // The id breaks a tie between equal names. Without it the map order, which changes
+        // on every frame, decides, and the two rows swap places.
+        let by_name = |a: &(AppEntry, String), b: &(AppEntry, String)| a.1.cmp(&b.1).then_with(|| a.0.id.cmp(&b.0.id));
+        match self.app_sort {
+            AppSort::Name => rows.sort_by(by_name),
+            AppSort::Count => rows.sort_by(|a, b| b.0.count.cmp(&a.0.count).then_with(|| by_name(a, b))),
+            AppSort::Use => rows.sort_by(|a, b| b.0.presses.cmp(&a.0.presses).then_with(|| by_name(a, b))),
+        }
+        let default_app = rows.iter().find(|(r, _)| r.name == "macOS").or(rows.first()).map(|(r, _)| r.id.clone());
+        let f = self.app_filter.to_lowercase();
+        let mut open_rows = Vec::new();
+        let mut closed_rows = Vec::new();
+        for (entry, low) in rows {
+            if !f.is_empty() && !low.contains(&f) {
+                continue;
+            }
+            if entry.open {
+                open_rows.push(entry);
             } else {
-                None
-            };
-            if let Some(k) = to {
-                self.selected_app = Some(visible[k].id.clone());
-                self.app_reveal = true;
+                closed_rows.push(entry);
             }
         }
-        // A new app gets an empty filter in its pane.
-        if self.pane_for != self.selected_app {
-            self.pane_filter.clear();
-            self.pane_for = self.selected_app.clone();
+        let none_indices: Vec<usize> = self
+            .data
+            .apps
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| !a.background_only && !per.contains_key(a.bundle.as_deref().unwrap_or("")))
+            .filter(|(_, a)| f.is_empty() || a.name.to_lowercase().contains(&f))
+            .map(|(i, _)| i)
+            .collect();
+        self.apps_list_cache = Some(AppsListCache {
+            key,
+            open_rows,
+            closed_rows,
+            none_indices,
+            running_bundles,
+            default_app,
+        });
+    }
+
+    fn ensure_apps_owner_cache(&mut self, owner: &str) {
+        let key = AppsOwnerKey {
+            scan_gen: self.scan_gen,
+            owner: owner.to_owned(),
+            custom_only: self.custom_only,
+            lang: crate::i18n::lang(),
+        };
+        if self.apps_owner_cache.as_ref().is_some_and(|c| c.key == key) {
+            return;
         }
+        let mut items = crate::panel::owner_items(&self.data.shortcuts, owner);
+        if self.custom_only {
+            items.retain(Shortcut::is_custom);
+        }
+        let taken = crate::panel::taken_by(&self.data.shortcuts, owner, &self.not_running);
+        let name = items.first().map(|s| s.app.clone()).unwrap_or_else(|| owner.to_owned());
+        self.apps_owner_cache = Some(AppsOwnerCache { key, items, taken, name });
+    }
+
+    fn apps_tab(&mut self, ui: &mut egui::Ui) {
+        let t = th();
+        self.refresh_uses();
+        let filter_id = egui::Id::unique("app-filter");
+        let filter_focused_before = ui.memory(|m| m.has_focus(filter_id));
         let held = crate::hotkey::current_mods();
-        let reveal = std::mem::take(&mut self.app_reveal);
+        let reveal_initial = std::mem::take(&mut self.app_reveal);
         let mut open_peek = None;
+        let empty_uses: HashMap<Trigger, u32> = HashMap::new();
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
-            // Left: the apps.
+            // Left: the apps. Process toolbar filters FIRST, then update the cached app list
+            // and reconcile `self.selected_app` BEFORE rendering either the list or detail pane
+            // so enabling `Custom only` never flashes an excluded app's raw bundle ID.
             let side = 264.0;
+            let mut list_cache: Option<AppsListCache> = None;
             ui.allocate_ui_with_layout(egui::vec2(side, ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| {
                 card().inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                     ui.set_width(side - 18.0);
@@ -1695,10 +1991,56 @@ impl AtlasApp {
                         );
                     });
                     ui.add_space(2.0);
+
+                    self.ensure_apps_list_cache();
+                    let lc = self.apps_list_cache.take().unwrap();
+                    let custom_only = self.custom_only;
+                    let visible_len = lc.open_rows.len() + lc.closed_rows.len();
+                    let visible_id = |idx: usize| -> &str {
+                        if idx < lc.open_rows.len() {
+                            lc.open_rows[idx].id.as_str()
+                        } else {
+                            lc.closed_rows[idx - lc.open_rows.len()].id.as_str()
+                        }
+                    };
+                    if self.selected_app.is_none() {
+                        self.selected_app = lc.default_app.clone();
+                    }
+                    // The filter hides the selected app: select the first match, so the list and the pane agree.
+                    let selected_visible = (0..visible_len).any(|i| self.selected_app.as_deref() == Some(visible_id(i)));
+                    if (custom_only || !self.app_filter.is_empty()) && !selected_visible && visible_len > 0 {
+                        self.selected_app = Some(visible_id(0).to_owned());
+                    }
+                    let filter_focused = filter_focused_before || ui.memory(|m| m.has_focus(filter_id));
+                    let mut reveal = reveal_initial;
+                    if visible_len > 0 && (filter_focused || !ui.ctx().egui_wants_keyboard_input()) {
+                        let pos = (0..visible_len).position(|i| self.selected_app.as_deref() == Some(visible_id(i)));
+                        let last = visible_len - 1;
+                        let (down, up, enter) = ui.input_mut(|i| {
+                            (
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                            )
+                        });
+                        let to = if down {
+                            Some(pos.map_or(0, |p| (p + 1).min(last)))
+                        } else if up {
+                            Some(pos.map_or(0, |p| p.saturating_sub(1)))
+                        } else if enter && pos.is_none() {
+                            Some(0)
+                        } else {
+                            None
+                        };
+                        if let Some(k) = to {
+                            self.selected_app = Some(visible_id(k).to_owned());
+                            reveal = true;
+                        }
+                    }
+
                     egui::ScrollArea::vertical().id_salt("app-list").auto_shrink([false, false]).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
-                        let (open_rows, closed_rows): (Vec<&AppEntry>, Vec<&AppEntry>) = visible.iter().partition(|r| r.open);
-                        for (title, part) in [(tr::open_group(), open_rows), (tr::closed_group(), closed_rows)] {
+                        for (title, part) in [(tr::open_group(), lc.open_rows.as_slice()), (tr::closed_group(), lc.closed_rows.as_slice())] {
                             if part.is_empty() {
                                 continue;
                             }
@@ -1718,7 +2060,7 @@ impl AtlasApp {
                                 }
                             }
                         }
-                        if !custom_only && !none.is_empty() {
+                        if !custom_only && !lc.none_indices.is_empty() {
                             ui.add_space(12.0);
                             ui.horizontal(|ui| {
                                 ui.add_space(4.0);
@@ -1729,7 +2071,8 @@ impl AtlasApp {
                                 ui.label(RichText::new(tr::open_once()).color(t.muted).size(11.5));
                             });
                             ui.add_space(2.0);
-                            for a in none.iter().filter(|a| f.is_empty() || a.name.to_lowercase().contains(&f)) {
+                            for &idx in &lc.none_indices {
+                                let a = &self.data.apps[idx];
                                 ui.horizontal(|ui| {
                                     ui.add_space(8.0);
                                     ui.add(egui::Label::new(RichText::new(&a.name).color(t.muted).size(12.5)).truncate());
@@ -1737,34 +2080,39 @@ impl AtlasApp {
                             }
                         }
                     });
+                    list_cache = Some(lc);
                 });
             });
+            // A new app gets an empty filter in its pane.
+            if self.pane_for != self.selected_app {
+                self.pane_filter.clear();
+                self.pane_for = self.selected_app.clone();
+            }
+            let lc = list_cache.unwrap();
+            let visible_len = lc.open_rows.len() + lc.closed_rows.len();
+            let custom_only = self.custom_only;
             // Right: the selected app's shortcuts, grouped like Peek.
             // The row is horizontal, so the card needs its own top-down layout.
             let room = ui.available_size();
             ui.allocate_ui_with_layout(room, egui::Layout::top_down(egui::Align::Min), |ui| {
                 card().show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
-                    let Some(b) = app_pane_owner(ui, &visible, self.selected_app.as_deref(), custom_only) else { return };
+                    let Some(b) = app_pane_owner(ui, visible_len, self.selected_app.as_deref(), custom_only) else { return };
                     let b = b.to_owned();
-                    let mut items = crate::panel::owner_items(&self.data.shortcuts, &b);
-                    if custom_only {
-                        items.retain(Shortcut::is_custom);
-                    }
-                    let taken = crate::panel::taken_by(&self.data.shortcuts, &b, &self.not_running);
-                    let name = items.first().map(|s| s.app.clone()).unwrap_or(b.clone());
-                    let running = open(&b);
+                    self.ensure_apps_owner_cache(&b);
+                    let owner_cache = self.apps_owner_cache.take().unwrap();
+                    let running = lc.running_bundles.contains(&b);
                     // Row 1: who, how many, filter, Peek.
                     ui.horizontal(|ui| {
-                        crate::icons::show(ui, Some(&b), &name, 24.0);
-                        ui.label(semi(&name).size(18.0).color(t.text));
-                        ui.label(RichText::new(browse_count(items.len(), custom_only)).color(t.muted));
+                        crate::icons::show(ui, Some(&b), &owner_cache.name, 24.0);
+                        ui.label(semi(&owner_cache.name).size(18.0).color(t.text));
+                        ui.label(RichText::new(browse_count(owner_cache.items.len(), custom_only)).color(t.muted));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if b.contains('.') && b != crate::sources::MACOS {
                                 let r = ui.add_enabled(running, egui::Button::new(medium(tr::open_in_peek())));
-                                let disabled_tip = tr::open_before_peek(&name);
+                                let disabled_tip = tr::open_before_peek(&owner_cache.name);
                                 let tip = if running {
-                                    tr::show_peek(&name)
+                                    tr::show_peek(&owner_cache.name)
                                 } else {
                                     disabled_tip.clone()
                                 };
@@ -1772,7 +2120,7 @@ impl AtlasApp {
                                     open_peek = Some(b.clone());
                                 }
                             }
-                            let filter_hint = tr::filter(&name);
+                            let filter_hint = tr::filter(&owner_cache.name);
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.pane_filter)
                                     .hint_text(filter_hint)
@@ -1792,10 +2140,47 @@ impl AtlasApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), crate::panel::mode_picker);
                     });
                     ui.add_space(6.0);
-                    let uses = self.uses_month.get(&b).cloned().unwrap_or_default();
-                    crate::panel::draw_groups(ui, &items, &taken, held, &self.pane_filter, &uses);
+                    let font = crate::settings::get().panel_font;
+                    let avail_w = ui.available_width();
+                    let avail_h = ui.available_height();
+                    let layout_key = AppsLayoutKey {
+                        scan_gen: self.scan_gen,
+                        owner: b.clone(),
+                        custom_only: self.custom_only,
+                        pane_filter: self.pane_filter.clone(),
+                        fav_gen: crate::favorites::generation(),
+                        lang: crate::i18n::lang(),
+                        layout_gen: crate::layout::generation(),
+                        font_bits: font.to_bits(),
+                        avail_w: avail_w.round() as i32,
+                        avail_h: avail_h.round() as i32,
+                    };
+                    if self.apps_layout_cache.as_ref().is_none_or(|c| c.key != layout_key) {
+                        let entries = crate::panel::owned_entries(&owner_cache.items, &[], &self.pane_filter, true);
+                        let (_, cols) = if entries.is_empty() {
+                            (1, Vec::new())
+                        } else {
+                            crate::panel::fit_columns_and_layout(&entries, avail_w, avail_h, font)
+                        };
+                        self.apps_layout_cache = Some(AppsLayoutCache { key: layout_key, entries, cols });
+                    }
+                    let layout_cache = self.apps_layout_cache.as_ref().unwrap();
+                    let uses = self.uses_month.get(&b).unwrap_or(&empty_uses);
+                    crate::panel::draw_cached_groups(
+                        ui,
+                        &owner_cache.items,
+                        &layout_cache.entries,
+                        &layout_cache.cols,
+                        &owner_cache.taken,
+                        held,
+                        &self.pane_filter,
+                        uses,
+                        font,
+                    );
+                    self.apps_owner_cache = Some(owner_cache);
                 });
             });
+            self.apps_list_cache = Some(lc);
         });
         if let Some(bundle) = open_peek {
             if let Some(front) = crate::hotkey::running_app(&bundle) {
@@ -2038,8 +2423,8 @@ fn conflicts_victory_state(
     explore_clicked
 }
 
-fn app_pane_owner<'a>(ui: &mut egui::Ui, visible: &[&AppEntry], selected: Option<&'a str>, custom_only: bool) -> Option<&'a str> {
-    if !visible.is_empty() { return selected; }
+fn app_pane_owner<'a>(ui: &mut egui::Ui, visible_len: usize, selected: Option<&'a str>, custom_only: bool) -> Option<&'a str> {
+    if visible_len > 0 { return selected; }
     if custom_only {
         empty(ui, tr::no_custom_apps(), tr::adjust_app_filters());
     } else {
@@ -2052,8 +2437,10 @@ fn app_pane_owner<'a>(ui: &mut egui::Ui, visible: &[&AppEntry], selected: Option
 fn app_row(ui: &mut egui::Ui, bundle: Option<&str>, name: &str, n: usize, running: bool, selected: bool) -> egui::Response {
     let t = th();
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
-    let spoken = tr::app_summary(&name, &n, &if running { tr::open_now() } else { tr::not_open() });
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &spoken));
+    resp.widget_info(|| {
+        let spoken = tr::app_summary(&name, &n, &if running { tr::open_now() } else { tr::not_open() });
+        egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, spoken)
+    });
     if ui.is_rect_visible(rect) {
         if selected {
             ui.painter().rect_filled(rect, 7.0, t.tint(t.accent, if t.dark { 0.22 } else { 0.13 }));
@@ -2117,11 +2504,17 @@ fn member_row(ui: &mut egui::Ui, s: &Shortcut, show_keys: bool, idle: bool, acti
         if show_keys {
             keycaps(ui, &s.trigger, 11.5);
         }
-        ui.add(egui::Label::new(RichText::new(s.display_action()).color(fg)).truncate()).on_hover_text(s.display_action());
+        ui.add(egui::Label::new(RichText::new(s.display_action()).color(fg)).truncate())
+            .on_hover_ui(|ui| {
+                ui.label(s.display_action());
+            });
     });
     fixed(ui, MEMBER_SCOPE, |ui| scope_tag(ui, s));
     fixed(ui, MEMBER_SOURCE, |ui| {
-        ui.add(egui::Label::new(RichText::new(s.source_label()).color(t.muted).size(12.0)).truncate()).on_hover_text(s.display_detail());
+        ui.add(egui::Label::new(RichText::new(s.source_label()).color(t.muted).size(12.0)).truncate())
+            .on_hover_ui(|ui| {
+                ui.label(s.display_detail());
+            });
     });
     fixed(ui, MEMBER_STATUS, |ui| {
         if s.estimated {
@@ -2136,24 +2529,25 @@ fn member_row(ui: &mut egui::Ui, s: &Shortcut, show_keys: bool, idle: bool, acti
         }
     });
     // Where to change it (safe in-app Remap button when supported, else manual fallback link).
-    let fix = crate::fix::fix_for(s);
     let mut act = None;
     fixed(ui, MEMBER_FIX, |ui| {
         if can_remap {
             let remap_btn = ui
                 .small_button(tr::remap())
                 .on_hover_text(tr::backup_tip());
-            let spoken = tr::remap_action(&s.app, s.display_action());
             ui.ctx().accesskit_node_builder(remap_btn.id, |n| {
-                n.set_label(spoken);
+                n.set_label(tr::remap_action(&s.app, s.display_action()));
             });
             if remap_btn.clicked() {
                 act = Some(MemberAct::Remap(s.clone()));
             }
-        } else if fix.action == crate::fix::FixAction::Nothing {
-            ui.label("");
-        } else if ui.link(RichText::new(format!("{} ›", fix.label)).color(t.accent).size(12.0)).on_hover_text(&fix.how).clicked() {
-            act = Some(MemberAct::Fix(fix.action));
+        } else {
+            let fix = crate::fix::fix_for(s);
+            if fix.action == crate::fix::FixAction::Nothing {
+                ui.label("");
+            } else if ui.link(RichText::new(format!("{} ›", fix.label)).color(t.accent).size(12.0)).on_hover_text(&fix.how).clicked() {
+                act = Some(MemberAct::Fix(fix.action));
+            }
         }
     });
     act
@@ -2223,12 +2617,17 @@ fn is_mine(s: &Shortcut, mine: &HashSet<String>) -> bool {
 }
 
 /// Modifier keys in macOS menu order: none, ⌃, ⌥, ⇧, ⌘, then pairs, then three, then four.
-fn mods_rank(m: u8) -> (u32, Vec<u8>) {
-    let idx: Vec<u8> = [CTRL, OPT, SHIFT, CMD, FN].iter().enumerate().filter(|(_, b)| m & **b != 0).map(|(i, _)| i as u8).collect();
-    (idx.len() as u32, idx)
+/// Zero-allocation bit-packed key matching the lexicographical order of sorted modifier indices.
+fn mods_rank(m: u8) -> (u8, u8) {
+    let bits = (((m & CTRL != 0) as u8) << 4)
+        | (((m & OPT != 0) as u8) << 3)
+        | (((m & SHIFT != 0) as u8) << 2)
+        | (((m & CMD != 0) as u8) << 1)
+        | ((m & FN != 0) as u8);
+    (bits.count_ones() as u8, 31 - bits)
 }
 
-type KeyRank = (bool, (u32, Vec<u8>), u8, bool, String);
+type KeyRank = (bool, (u8, u8), u8, bool, String);
 
 /// Sort order of keys: mode keys last, then the modifier group, then shortcuts with a key before
 /// modifier-only ones, then one-character keys before named keys, then the key.
@@ -2241,15 +2640,16 @@ fn key_rank(s: &Shortcut) -> KeyRank {
     (s.scope == Scope::Mode, mods_rank(s.trigger.mods()), kind, key.chars().count() > 1, key)
 }
 
-fn sort_rows(rows: &mut Vec<&Shortcut>, col: SortCol, desc: bool) {
+fn sort_row_indices(list: &[Shortcut], rows: &mut Vec<usize>, col: SortCol, desc: bool) {
     let works = |s: &Shortcut| match s.scope {
         Scope::Global => "0",
         Scope::App => "1",
         Scope::Mode => "2",
     };
-    let mut keyed: Vec<(String, KeyRank, String, &Shortcut)> = rows
+    let mut keyed: Vec<(String, KeyRank, String, usize)> = rows
         .iter()
-        .map(|s| {
+        .map(|&idx| {
+            let s = &list[idx];
             let primary = match col {
                 SortCol::Keys => String::new(),
                 SortCol::App => s.app.to_lowercase(),
@@ -2257,7 +2657,7 @@ fn sort_rows(rows: &mut Vec<&Shortcut>, col: SortCol, desc: bool) {
                 SortCol::Works => works(s).to_string(),
                 SortCol::Found => s.source_label().to_string(),
             };
-            (primary, key_rank(s), s.app.to_lowercase(), *s)
+            (primary, key_rank(s), s.app.to_lowercase(), idx)
         })
         .collect();
     keyed.sort_by(|a, b| {
@@ -2404,11 +2804,14 @@ fn list_header(ui: &mut egui::Ui, c: &ListCols, mut sort: Option<(&mut SortCol, 
                     } else {
                         ""
                     };
-                    let label = format!("{name}{dir}");
-                    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::ColumnHeader, true, on, &label));
+                    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::ColumnHeader, true, on, format!("{name}{dir}")));
                     theme::focus_ring(ui, &r, 4);
-                    let sort_tip = tr::sort_by(&name.to_lowercase());
-                    if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(sort_tip).clicked() {
+                    if r.on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_ui(|ui| {
+                            ui.label(tr::sort_by(&name.to_lowercase()));
+                        })
+                        .clicked()
+                    {
                         if on {
                             **desc = !**desc;
                         } else {
@@ -2427,9 +2830,48 @@ fn list_header(ui: &mut egui::Ui, c: &ListCols, mut sort: Option<(&mut SortCol, 
     ui.painter().rect_filled(line, 0.0, t.line);
 }
 
+enum ListRows<'a> {
+    Refs(&'a [&'a Shortcut]),
+    Indexed(&'a [Shortcut], &'a [usize]),
+}
+
+impl<'a> ListRows<'a> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Refs(rows) => rows.len(),
+            Self::Indexed(_, indices) => indices.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn get(&self, i: usize) -> Option<&'a Shortcut> {
+        match self {
+            Self::Refs(rows) => rows.get(i).copied(),
+            Self::Indexed(all, indices) => indices.get(i).and_then(|&idx| all.get(idx)),
+        }
+    }
+
+    fn index(&self, i: usize) -> &'a Shortcut {
+        match self {
+            Self::Refs(rows) => rows[i],
+            Self::Indexed(all, indices) => &all[indices[i]],
+        }
+    }
+
+    fn position_by_key(&self, key: &str) -> Option<usize> {
+        match self {
+            Self::Refs(rows) => rows.iter().position(|s| crate::favorites::key(s) == key),
+            Self::Indexed(all, indices) => indices.iter().position(|&idx| crate::favorites::key(&all[idx]) == key),
+        }
+    }
+}
+
 /// Everything a shortcut list needs to draw.
 struct ListView<'a> {
-    rows: &'a [&'a Shortcut],
+    rows: ListRows<'a>,
     cols: ListCols,
     font: f32,
     not_running: &'a HashSet<String>,
@@ -2446,11 +2888,11 @@ fn followed_list(ui: &mut egui::Ui, v: &ListView, sel: &mut Option<usize>, key: 
     if let Some(k) = key.as_deref() {
         let same = sel.and_then(|i| v.rows.get(i)).is_some_and(|s| crate::favorites::key(s) == k);
         if !same {
-            *sel = v.rows.iter().position(|s| crate::favorites::key(s) == k);
+            *sel = v.rows.position_by_key(k);
         }
     }
     let act = shortcut_list(ui, v, sel);
-    *key = sel.and_then(|i| v.rows.get(i)).map(|s| crate::favorites::key(s));
+    *key = sel.and_then(|i| v.rows.get(i)).map(crate::favorites::key);
     act
 }
 
@@ -2484,7 +2926,7 @@ fn shortcut_list(ui: &mut egui::Ui, v: &ListView, sel: &mut Option<usize>) -> Op
                 if let Some(s) = *sel
                     && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
                 {
-                    act = Some(RowAct::ShowApp(v.rows[s].owner()));
+                    act = Some(RowAct::ShowApp(v.rows.index(s).owner()));
                 }
             }
         });
@@ -2633,7 +3075,7 @@ fn cell(ui: &mut egui::Ui, h: f32, w: f32, add: impl FnOnce(&mut egui::Ui)) {
 /// One row of a shortcut list.
 fn list_row(ui: &mut egui::Ui, v: &ListView, i: usize, row_h: f32, sel: &mut Option<usize>) -> Option<RowAct> {
     let t = th();
-    let s = v.rows[i];
+    let s = v.rows.index(i);
     let selected = *sel == Some(i);
     let idle = conflicts::idle_tool(s, v.not_running);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::click());
@@ -2673,13 +3115,20 @@ fn list_row(ui: &mut egui::Ui, v: &ListView, i: usize, row_h: f32, sel: &mut Opt
             let line = egui::Rect::from_min_max(egui::pos2(r.rect.left() + v.font + 10.5, r.rect.bottom() - 4.0), egui::pos2(r.rect.right(), r.rect.bottom() - 3.0));
             ui.painter().rect_filled(line, 0.0, t.tint(fg, 0.5));
         }
-        let app_tip = tr::show_in_by_app(&s.app);
-        if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(app_tip).clicked() {
+        if r.on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_ui(|ui| {
+                ui.label(tr::show_in_by_app(&s.app));
+            })
+            .clicked()
+        {
             act = Some(RowAct::ShowApp(s.owner()));
         }
     });
     cell(ui, row_h, c.action, |ui| {
-        ui.add(egui::Label::new(RichText::new(s.display_action()).size(v.font).color(fg)).truncate().selectable(false)).on_hover_text(s.display_action());
+        ui.add(egui::Label::new(RichText::new(s.display_action()).size(v.font).color(fg)).truncate().selectable(false))
+            .on_hover_ui(|ui| {
+                ui.label(s.display_action());
+            });
     });
     if let Some(w) = c.works {
         cell(ui, row_h, w, |ui| {
@@ -2696,7 +3145,10 @@ fn list_row(ui: &mut egui::Ui, v: &ListView, i: usize, row_h: f32, sel: &mut Opt
         // The tags follow the text; a long source is cut so the tags keep their room.
         ui.scope(|ui| {
             ui.set_max_width((c.found - tags).max(40.0));
-            ui.add(egui::Label::new(RichText::new(s.source_label()).color(t.muted).size(small)).truncate().selectable(false)).on_hover_text(s.display_detail());
+            ui.add(egui::Label::new(RichText::new(s.source_label()).color(t.muted).size(small)).truncate().selectable(false))
+                .on_hover_ui(|ui| {
+                    ui.label(s.display_detail());
+                });
         });
         if s.estimated {
             guess_tag(ui);
@@ -3083,8 +3535,6 @@ impl AtlasApp {
                             let conflicts = &self.conflicts;
                             let active_conflicts = &self.live_conflicts;
                             let list = &self.data.shortcuts;
-                            // The press counts are read only for the Use colors.
-                            let used = if self.keyboard.heat { self.use_view.report(list, self.scan_gen).0 } else { Default::default() };
                             let kb_act = self.keyboard.show_with_remap(
                                 ui,
                                 list,
@@ -3094,7 +3544,6 @@ impl AtlasApp {
                                 self.remap_ui.sandbox_cache(),
                                 self.scan_gen,
                                 &mut self.use_view,
-                                &used,
                             );
                             if let Some(act) = kb_act {
                                 match act {
@@ -3560,13 +4009,13 @@ mod tests {
             sc("macOS", "F11", Trigger::combo(0, "F11"), Scope::Global),
             sc("A", "opt", Trigger::combo(OPT, "B"), Scope::App),
         ];
-        let mut rows: Vec<&Shortcut> = all.iter().collect();
-        sort_rows(&mut rows, SortCol::Keys, false);
-        let order: Vec<&str> = rows.iter().map(|s| s.action.as_str()).collect();
+        let mut rows: Vec<usize> = (0..all.len()).collect();
+        sort_row_indices(&all, &mut rows, SortCol::Keys, false);
+        let order: Vec<&str> = rows.iter().map(|&i| all[i].action.as_str()).collect();
         assert_eq!(order, ["F11", "ctrl", "opt", "cmd", "both", "resize"]);
         // A click on App sorts by app; a second click turns it around.
-        sort_rows(&mut rows, SortCol::App, true);
-        assert_eq!(rows[0].app, "macOS");
+        sort_row_indices(&all, &mut rows, SortCol::App, true);
+        assert_eq!(all[rows[0]].app, "macOS");
     }
 
     #[test]
@@ -3598,7 +4047,7 @@ mod tests {
             let ctx = egui::Context::default();
             ctx.enable_accesskit();
             let mut output = ctx.run_ui(Default::default(), |ui| {
-                assert_eq!(app_pane_owner(ui, &[], Some("previous.app"), custom_only), None);
+                assert_eq!(app_pane_owner(ui, 0, Some("previous.app"), custom_only), None);
             });
             output.textures_delta.clear();
             let tree = output.platform_output.accesskit_update.unwrap();
@@ -3615,7 +4064,7 @@ mod tests {
         let ctx = egui::Context::default();
         let id = egui::Id::unique("test-filter");
         let nr = HashSet::new();
-        let view = ListView { rows: &rows, cols: ListCols::fit(900.0, true, true, 13.5), font: 13.5, not_running: &nr, id: "test-list" };
+        let view = ListView { rows: ListRows::Refs(&rows), cols: ListCols::fit(900.0, true, true, 13.5), font: 13.5, not_running: &nr, id: "test-list" };
         let mut selected = Some(0);
         let mut text = String::new();
         let mut frame = |focus: bool, key: Option<egui::Key>| {
@@ -3648,7 +4097,7 @@ mod tests {
         let row = sc("Editor", "Select All", Trigger::combo(CMD, "A"), Scope::App);
         let rows = [&row];
         let nr = HashSet::new();
-        let view = ListView { rows: &rows, cols: ListCols::fit(900.0, true, true, 13.5), font: 13.5, not_running: &nr, id: "test-list" };
+        let view = ListView { rows: ListRows::Refs(&rows), cols: ListCols::fit(900.0, true, true, 13.5), font: 13.5, not_running: &nr, id: "test-list" };
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let mut selected = Some(0);
@@ -3765,6 +4214,13 @@ mod tests {
             live_conflicts: Vec::new(),
             filtered_conflicts: Vec::new(),
             conflict_filters: None,
+            kind_counts: [0; 5],
+            shared_standard_count: 0,
+            conflicts_cache: None,
+            all_cache: None,
+            apps_list_cache: None,
+            apps_owner_cache: None,
+            apps_layout_cache: None,
             rx: None,
             loaded: true,
             scanning: false,
@@ -3811,7 +4267,12 @@ mod tests {
             pane_filter: String::new(),
             pane_for: None,
             uses_month: HashMap::new(),
-            uses_read: None,
+            uses_key: None,
+            uses_month_gen: 0,
+            #[cfg(test)]
+            test_now_secs: None,
+            #[cfg(test)]
+            test_usage_store: None,
             hk_rx: None,
             panel_open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             panel: None,
@@ -4867,5 +5328,289 @@ mod tests {
                 texts.iter().filter(|t| t.contains("macOS-Einstellung")).collect::<Vec<_>>()
             );
         }
+    }
+
+    fn collect_ui_texts(output: &egui::FullOutput) -> Vec<String> {
+        let mut texts = Vec::new();
+        fn visit(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| visit(s, out)),
+                _ => {}
+            }
+        }
+        for cs in &output.shapes {
+            visit(&cs.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn mods_rank_matches_lexicographic_modifier_index_order() {
+        let reference = |m: u8| -> (u32, Vec<u8>) {
+            let idx: Vec<u8> = [CTRL, OPT, SHIFT, CMD, FN]
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| m & **b != 0)
+                .map(|(i, _)| i as u8)
+                .collect();
+            (idx.len() as u32, idx)
+        };
+        let all_masks: Vec<u8> = (0..32u8)
+            .map(|bits| {
+                let mut m = 0u8;
+                for (i, bit) in [CTRL, OPT, SHIFT, CMD, FN].into_iter().enumerate() {
+                    if bits & (1 << i) != 0 {
+                        m |= bit;
+                    }
+                }
+                m
+            })
+            .collect();
+        for &a in &all_masks {
+            for &b in &all_masks {
+                assert_eq!(
+                    mods_rank(a).cmp(&mods_rank(b)),
+                    reference(a).cmp(&reference(b)),
+                    "order mismatch for masks {a:#x} vs {b:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn enabling_custom_only_in_apps_tab_never_flashes_stale_bundle_or_zero_shortcuts() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+
+        let safari = Shortcut::new("Safari", "New Tab", Trigger::combo(CMD, "T"), Scope::App, Origin::MenuFile)
+            .bundle(Some("com.apple.Safari"));
+        let aero = Shortcut::new("AeroSpace", "Focus Left", Trigger::combo(OPT, "H"), Scope::Global, Origin::ConfigFile)
+            .bundle(Some("bobko.aerospace"));
+
+        // Case A: Enabling Custom only when another custom app exists reconciles to AeroSpace
+        // immediately on the exact click frame (never flashing "com.apple.Safari", "0 custom shortcuts",
+        // or "No shortcut matches").
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(vec![safari.clone(), aero], dir.path().join("agent-a"));
+        app.quick.ax_trusted = true;
+        app.apply();
+        app.tab = Tab::Apps;
+        app.selected_app = Some("com.apple.Safari".into());
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1240.0, 820.0));
+        let draw = |app: &mut AtlasApp, events| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                app.draw_main_ui(ui);
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        let before = draw(&mut app, vec![]);
+        let nodes = before.platform_output.accesskit_update.unwrap().nodes;
+        let (cb_id, _) = nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Custom only"))
+            .expect("Custom only checkbox in Apps tab");
+
+        let click_cb = vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: *cb_id,
+            data: None,
+        })];
+        let click_frame = draw(&mut app, click_cb);
+        assert!(app.custom_only);
+        assert_eq!(app.selected_app.as_deref(), Some("bobko.aerospace"));
+        let texts = collect_ui_texts(&click_frame);
+        assert!(texts.iter().any(|t| t == "AeroSpace"), "Expected AeroSpace on click frame, got: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("1 custom shortcut")), "Expected 1 custom shortcut on click frame, got: {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("com.apple.Safari")), "Raw bundle ID flashed on click frame: {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("0 custom shortcuts")), "Zero shortcuts flashed on click frame: {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("No shortcut matches")), "Empty search message flashed on click frame: {texts:?}");
+
+        // Case B: Enabling Custom only when ZERO custom apps exist shows the empty custom apps state
+        // immediately on the exact click frame (never flashing "com.apple.Safari" or "0 custom shortcuts").
+        let mut app_empty = test_app(vec![safari], dir.path().join("agent-b"));
+        app_empty.quick.ax_trusted = true;
+        app_empty.apply();
+        app_empty.tab = Tab::Apps;
+        app_empty.selected_app = Some("com.apple.Safari".into());
+
+        let ctx_b = egui::Context::default();
+        ctx_b.enable_accesskit();
+        let draw_b = |app: &mut AtlasApp, events| {
+            let mut out = ctx_b.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                app.draw_main_ui(ui);
+            });
+            out.textures_delta.clear();
+            out
+        };
+        let before_b = draw_b(&mut app_empty, vec![]);
+        let nodes_b = before_b.platform_output.accesskit_update.unwrap().nodes;
+        let (cb_id_b, _) = nodes_b
+            .iter()
+            .find(|(_, n)| n.label() == Some("Custom only"))
+            .expect("Custom only checkbox in Apps tab (empty case)");
+        let click_b = draw_b(
+            &mut app_empty,
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node: *cb_id_b,
+                data: None,
+            })],
+        );
+        assert!(app_empty.custom_only);
+        let texts_b = collect_ui_texts(&click_b);
+        assert!(
+            texts_b.iter().any(|t| t == "No matching apps with custom shortcuts."),
+            "Expected empty custom apps message on click frame, got: {texts_b:?}"
+        );
+        assert!(!texts_b.iter().any(|t| t.contains("com.apple.Safari")), "Raw bundle ID flashed on empty click frame: {texts_b:?}");
+        assert!(!texts_b.iter().any(|t| t.contains("0 custom shortcuts")), "Zero shortcuts flashed on empty click frame: {texts_b:?}");
+        assert!(!texts_b.iter().any(|t| t.contains("No shortcut matches")), "Empty search message flashed on empty click frame: {texts_b:?}");
+    }
+
+    #[test]
+    fn monthly_usage_cache_evicts_expired_apps_across_30_day_cutoff_when_paused() {
+        let dir = tempfile::tempdir().unwrap();
+        let trigger = Trigger::combo(CMD, "K");
+        let old_app_shortcut = Shortcut::new("OldApp", "Old Action", trigger.clone(), Scope::App, Origin::MenuFile)
+            .bundle(Some("com.example.oldapp"));
+        let running_shortcut = Shortcut::new("LiveApp", "Live Action", Trigger::combo(CMD, "L"), Scope::App, Origin::MenuFile)
+            .bundle(Some("com.example.liveapp"));
+
+        let mut app = test_app(vec![old_app_shortcut, running_shortcut], dir.path().join("agent-cutoff"));
+        app.quick.ax_trusted = true;
+        app.quick.apps = vec![
+            AppInfo { name: "OldApp".into(), bundle: Some("com.example.oldapp".into()), path: "/Applications/OldApp.app".into(), running: false, has_electron: false, background_only: false },
+            AppInfo { name: "LiveApp".into(), bundle: Some("com.example.liveapp".into()), path: "/Applications/LiveApp.app".into(), running: true, has_electron: false, background_only: false },
+        ];
+        app.apply();
+        app.tab = Tab::All;
+        app.only_mine = true;
+
+        // Seed a press on day D for closed OldApp.
+        let day_0 = 1_794_225_600u64;
+        let day_0_str = crate::usage::Range::Today.from_day(day_0).unwrap();
+        let mut store = crate::usage::Store { version: 1, since: day_0, days: Default::default() };
+        store.add(&day_0_str, "com.example.oldapp", &trigger);
+        app.test_usage_store = Some(store);
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1240.0, 820.0));
+        let draw = |app: &mut AtlasApp| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                app.draw_main_ui(ui);
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        // At day_0 + 29 days, day_0 is still inside the 30-day rolling window -> OldApp stays in "Only my apps".
+        app.test_now_secs = Some(day_0 + 29 * 86_400);
+        let gen_before = crate::usage::generation();
+        let out_day29 = draw(&mut app);
+        let texts_29 = collect_ui_texts(&out_day29);
+        assert!(texts_29.iter().any(|t| t == "Old Action"), "OldApp should be visible on day 29, got: {texts_29:?}");
+        assert!(app.uses_month.contains_key("com.example.oldapp"));
+
+        // Advance to day_0 + 30 days while counting is paused (usage::generation() unchanged).
+        app.test_now_secs = Some(day_0 + 30 * 86_400);
+        assert_eq!(crate::usage::generation(), gen_before);
+        let out_day30 = draw(&mut app);
+        let texts_30 = collect_ui_texts(&out_day30);
+        assert!(!app.uses_month.contains_key("com.example.oldapp"), "Expired app must be evicted from uses_month across 30-day cutoff");
+        assert!(!texts_30.iter().any(|t| t == "Old Action"), "Expired app must disappear from Only my apps on day 30, got: {texts_30:?}");
+        assert!(texts_30.iter().any(|t| t == "Live Action"), "Running app must remain visible");
+    }
+
+    #[test]
+    fn conflicts_tab_preserves_accesskit_tab_traversal_and_focus_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O"];
+        let mut shortcuts = Vec::new();
+        for (idx, k) in keys.iter().enumerate() {
+            shortcuts.push(
+                Shortcut::new("ToolA", &format!("Action A {idx}"), Trigger::combo(OPT, *k), Scope::Global, Origin::AppSettings)
+                    .bundle(Some(crate::launchers::KM)),
+            );
+            shortcuts.push(
+                Shortcut::new("ToolB", &format!("Action B {idx}"), Trigger::combo(OPT, *k), Scope::Global, Origin::AppSettings)
+                    .bundle(Some(crate::launchers::BTT)),
+            );
+        }
+        let mut app = test_app(shortcuts, dir.path().join("agent-conflicts-tab"));
+        app.quick.ax_trusted = true;
+        app.apply();
+        app.tab = Tab::Conflicts;
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 560.0));
+        let mut time = 0.0;
+        let mut draw = |events| {
+            time += 0.05;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() },
+                |ui| app.draw_main_ui(ui),
+            );
+            out.textures_delta.clear();
+            out
+        };
+
+        // Warm up and verify all 15 cards' fix links are mounted in AccessKit (30 fix links total).
+        draw(vec![]);
+        let steady = draw(vec![]);
+        let nodes = steady.platform_output.accesskit_update.unwrap().nodes;
+        let fix_links = nodes.iter().filter(|(_, n)| n.role() == egui::Role::Link).count();
+        assert_eq!(fix_links, 30, "All 15 conflict cards (30 member links) must remain mounted in AccessKit");
+
+        // Traverse focus ring with Tab; verify we visit all 30 links + header/filter controls.
+        let tab_event = || vec![egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let mut visited: HashSet<egui::Id> = HashSet::new();
+        let mut first_id = None;
+        for _ in 0..120 {
+            draw(tab_event());
+            if let Some(id) = ctx.memory(|m| m.focused()) {
+                if first_id.is_none() {
+                    first_id = Some(id);
+                } else if Some(id) == first_id && visited.len() > 20 {
+                    break;
+                }
+                visited.insert(id);
+            }
+        }
+        assert!(
+            visited.len() >= 40,
+            "Expected Tab traversal to reach all 30 conflict member links plus header/filter controls, got only {}",
+            visited.len()
+        );
+
+        // Scrolling must not drop focus from a focused control in the Conflicts list.
+        let before_scroll_focus = ctx.memory(|m| m.focused()).expect("a widget is focused");
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -500.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(vec![egui::Event::PointerMoved(egui::pos2(450.0, 360.0)), wheel]);
+        draw(vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(before_scroll_focus),
+            "Scrolling must not drop focus from a focused Conflicts card control"
+        );
     }
 }

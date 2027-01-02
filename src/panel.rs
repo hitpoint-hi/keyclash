@@ -259,18 +259,26 @@ const STARRED: &str = "★ Starred";
 const ALSO_ACTIVE: &str = "Also active here";
 const HIDDEN: &str = "Hidden";
 
-/// One row and where it goes.
-struct Entry<'a> {
-    pub s: &'a Shortcut,
-    group: String,
-    sub: Option<String>,
+/// One cached row entry referencing `items` (`other_tool == false`) or `extra` (`other_tool == true`).
+pub(crate) struct OwnedEntry {
+    pub idx: usize,
+    pub group: String,
+    pub sub: Option<String>,
     /// A system-wide hotkey of another tool ("Also active here").
     pub other_tool: bool,
+    /// Snapshot of `favorites::is_starred` at cache build time (invalidated via `favorites::generation()`).
+    pub starred: bool,
+}
+
+impl OwnedEntry {
+    pub(crate) fn shortcut<'a>(&self, items: &'a [Shortcut], extra: &'a [Shortcut]) -> &'a Shortcut {
+        if self.other_tool { &extra[self.idx] } else { &items[self.idx] }
+    }
 }
 
 /// One line of a column.
 #[derive(Debug, PartialEq)]
-enum Line {
+pub(crate) enum Line {
     Head(String),
     /// A group that goes on from the column before. Empty when the list has one group:
     /// then only a space keeps the rows level with the first column.
@@ -282,18 +290,18 @@ enum Line {
 
 /// The rows to show, in groups: starred first, then system-wide, the menus, other tools, hidden rows.
 /// `query` keeps the rows whose action, menu or keys contain each of its words.
-fn entries<'a>(items: &'a [Shortcut], extra: &'a [Shortcut], query: &str, show_hidden: bool) -> Vec<Entry<'a>> {
-    entries_with(items, extra, query, show_hidden, crate::favorites::is_starred, crate::favorites::is_hidden)
+pub(crate) fn owned_entries(items: &[Shortcut], extra: &[Shortcut], query: &str, show_hidden: bool) -> Vec<OwnedEntry> {
+    owned_entries_with(items, extra, query, show_hidden, crate::favorites::is_starred, crate::favorites::is_hidden)
 }
 
-fn entries_with<'a>(
-    items: &'a [Shortcut],
-    extra: &'a [Shortcut],
+fn owned_entries_with(
+    items: &[Shortcut],
+    extra: &[Shortcut],
     query: &str,
     show_hidden: bool,
     is_starred: impl Fn(&Shortcut) -> bool,
     is_hidden: impl Fn(&Shortcut) -> bool,
-) -> Vec<Entry<'a>> {
+) -> Vec<OwnedEntry> {
     let words: Vec<String> = query.to_lowercase().split_whitespace().map(String::from).collect();
     let keep = |s: &Shortcut, orig_group: &str, final_group: &str| {
         if words.is_empty() {
@@ -316,17 +324,18 @@ fn entries_with<'a>(
         let hay = if s.app.is_empty() { hay } else { format!("{hay} {}", s.app.to_lowercase()) };
         words.iter().all(|w| hay.contains(w.as_str()))
     };
-    let mut out: Vec<Entry> = Vec::new();
-    for s in items {
+    let mut out: Vec<OwnedEntry> = Vec::new();
+    for (idx, s) in items.iter().enumerate() {
         let hidden = is_hidden(s);
         if hidden && !show_hidden {
             continue;
         }
+        let starred = is_starred(s);
         let (orig_group, orig_sub) = group_of(s);
         // Starred first: shown at the start of the list.
         let (group, sub) = if hidden {
             (HIDDEN.to_string(), None)
-        } else if is_starred(s) {
+        } else if starred {
             (STARRED.to_string(), None)
         } else {
             (orig_group.clone(), orig_sub)
@@ -334,11 +343,11 @@ fn entries_with<'a>(
         if !keep(s, &orig_group, &group) {
             continue;
         }
-        out.push(Entry { s, group, sub, other_tool: false });
+        out.push(OwnedEntry { idx, group, sub, other_tool: false, starred });
     }
-    for s in extra {
+    for (idx, s) in extra.iter().enumerate() {
         if keep(s, ALSO_ACTIVE, ALSO_ACTIVE) && !is_hidden(s) {
-            out.push(Entry { s, group: ALSO_ACTIVE.to_string(), sub: None, other_tool: true });
+            out.push(OwnedEntry { idx, group: ALSO_ACTIVE.to_string(), sub: None, other_tool: true, starred: is_starred(s) });
         }
     }
     // Groups keep their first-seen order inside each rank; rows keep theirs inside each group.
@@ -353,10 +362,10 @@ fn entries_with<'a>(
     for (i, e) in out.iter().enumerate() {
         first_seen.entry(e.group.clone()).or_insert(i);
     }
-    let mut idx: Vec<usize> = (0..out.len()).collect();
-    idx.sort_by_key(|&i| (rank(&out[i].group), first_seen[&out[i].group], i));
-    let mut slots: Vec<Option<Entry>> = out.into_iter().map(Some).collect();
-    idx.into_iter().filter_map(|i| slots[i].take()).collect()
+    let mut order: Vec<usize> = (0..out.len()).collect();
+    order.sort_by_key(|&i| (rank(&out[i].group), first_seen[&out[i].group], i));
+    let mut slots: Vec<Option<OwnedEntry>> = out.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|i| slots[i].take()).collect()
 }
 
 /// How many columns `n` entries in `groups` groups need, from 1 to `max`.
@@ -366,7 +375,7 @@ fn columns_for(n: usize, groups: usize, max: usize) -> usize {
 
 /// Flow the groups down the columns like text, so every column gets the same share.
 /// A long group continues at the top of the next column.
-fn layout(entries: &[Entry], columns: usize) -> Vec<Vec<Line>> {
+pub(crate) fn owned_layout(entries: &[OwnedEntry], columns: usize) -> Vec<Vec<Line>> {
     let columns = columns.max(1);
     let groups = entries.iter().map(|e| &e.group).collect::<HashSet<_>>().len();
     let one_group = groups == 1;
@@ -446,7 +455,9 @@ enum RowEvent {
 
 /// Everything the rows need to draw.
 struct RowsView<'a> {
-    pub entries: &'a [Entry<'a>],
+    pub items: &'a [Shortcut],
+    pub extra: &'a [Shortcut],
+    pub entries: &'a [OwnedEntry],
     pub cols: &'a [Vec<Line>],
     pub taken: &'a HashMap<Trigger, Vec<Taker>>,
     pub held: u8,
@@ -535,7 +546,7 @@ fn draw_rows(ui: &mut egui::Ui, v: &RowsView) -> Option<RowEvent> {
 fn row(ui: &mut egui::Ui, v: &RowsView, i: usize, row_h: f32, cap_size: f32) -> Option<RowEvent> {
     let t = th();
     let e = &v.entries[i];
-    let s = e.s;
+    let s = e.shortcut(v.items, v.extra);
     let hit = matches_held(&s.trigger, v.held);
     let flashing = v.flash.is_some_and(|f| *f == s.trigger);
     let selected = v.selected == Some(i);
@@ -550,8 +561,9 @@ fn row(ui: &mut egui::Ui, v: &RowsView, i: usize, row_h: f32, cap_size: f32) -> 
         t.text
     };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::click());
-    let action = if e.other_tool { format!("{} — {}", s.app, s.display_action()) } else { s.display_action().into_owned() };
-    let spoken = {
+    let starred = e.starred;
+    resp.widget_info(|| {
+        let action = if e.other_tool { format!("{} — {}", s.app, s.display_action()) } else { s.display_action().into_owned() };
         let mut w = format!("{action}, {}", crate::keys::spoken_trigger(&s.trigger));
         if let Some(k) = taker {
             w.push_str(&tr::row_blocked(&k.app));
@@ -562,12 +574,11 @@ fn row(ui: &mut egui::Ui, v: &RowsView, i: usize, row_h: f32, cap_size: f32) -> 
         if s.estimated && !e.other_tool {
             w.push_str(tr::row_guess());
         }
-        if crate::favorites::is_starred(s) {
+        if starred {
             w.push_str(tr::row_starred());
         }
-        w
-    };
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &spoken));
+        egui::WidgetInfo::selected(egui::Role::Button, true, selected, w)
+    });
     if v.reveal && selected {
         ui.scroll_to_rect(rect, None);
     }
@@ -591,7 +602,6 @@ fn row(ui: &mut egui::Ui, v: &RowsView, i: usize, row_h: f32, cap_size: f32) -> 
     let ui = &mut child;
     ui.spacing_mut().item_spacing.x = 5.0;
     // The star shows on starred rows, and on the row under the pointer or the selected row.
-    let starred = crate::favorites::is_starred(s);
     if starred || resp.hovered() || selected || ui.rect_contains_pointer(rect) {
         star_button(ui, s);
     } else {
@@ -603,6 +613,11 @@ fn row(ui: &mut egui::Ui, v: &RowsView, i: usize, row_h: f32, cap_size: f32) -> 
     let uses_w = if uses > 0 { 34.0 } else { 0.0 };
     let w = ui.available_width();
     let name_w = (w - keys_w - uses_w).max(w * 0.4);
+    let action: std::borrow::Cow<'_, str> = if e.other_tool {
+        std::borrow::Cow::Owned(format!("{} — {}", s.app, s.display_action()))
+    } else {
+        s.display_action()
+    };
     ui.allocate_ui_with_layout(egui::vec2(name_w, row_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.set_width(name_w);
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -613,7 +628,7 @@ fn row(ui: &mut egui::Ui, v: &RowsView, i: usize, row_h: f32, cap_size: f32) -> 
         let guess = s.estimated && !e.other_tool;
         let guess_w = if guess { crate::ui::GUESS_W } else { 0.0 };
         ui.allocate_ui_with_layout(egui::vec2(name_w - mark_w - guess_w, row_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.add(egui::Label::new(RichText::new(&action).color(color).size(v.font)).truncate().selectable(false));
+            ui.add(egui::Label::new(RichText::new(action.as_ref()).color(color).size(v.font)).truncate().selectable(false));
         });
         if guess {
             crate::ui::guess_tag(ui);
@@ -633,20 +648,22 @@ fn row(ui: &mut egui::Ui, v: &RowsView, i: usize, row_h: f32, cap_size: f32) -> 
             ui.label(RichText::new(format!("{}×", crate::theme::num(uses as usize))).size(v.font - 2.5).color(t.muted));
         }
     });
-    let mut tip = format!("{} · {}", trigger_text(&s.trigger), if s.detail.is_empty() { std::borrow::Cow::Borrowed(s.origin.label()) } else { s.display_detail() });
-    if s.retained_menu {
-        tip.push_str(tr::unverified_tip());
-    }
-    if let Some(k) = taker {
-        tip.push_str(&tr::blocked_tip(&k.text));
-    }
-    if uses > 0 {
-        tip.push_str(&tr::pressed_tip(&uses));
-    }
-    if v.runnable {
-        tip.push_str(tr::run_tip());
-    }
-    let resp = resp.on_hover_text(tip);
+    let resp = resp.on_hover_ui(|ui| {
+        let mut tip = format!("{} · {}", trigger_text(&s.trigger), if s.detail.is_empty() { std::borrow::Cow::Borrowed(s.origin.label()) } else { s.display_detail() });
+        if s.retained_menu {
+            tip.push_str(tr::unverified_tip());
+        }
+        if let Some(k) = taker {
+            tip.push_str(&tr::blocked_tip(&k.text));
+        }
+        if uses > 0 {
+            tip.push_str(&tr::pressed_tip(&uses));
+        }
+        if v.runnable {
+            tip.push_str(tr::run_tip());
+        }
+        ui.label(tip);
+    });
     let mut out = None;
     if resp.clicked() {
         out = Some(if v.runnable { RowEvent::Run(i) } else { RowEvent::Select(i) });
@@ -674,19 +691,36 @@ fn min_column_width(font: f32) -> f32 {
     360.0 + (font - 13.0) * 18.0
 }
 
-/// The fewest columns, up to what the width allows, that show the rows without scrolling.
+/// The fewest columns (and their layout), up to what the width allows, that show the rows without scrolling.
 /// Few rows get wide columns, so their actions are not cut.
-fn fit_columns(list: &[Entry], width: f32, height: f32, font: f32) -> usize {
+pub(crate) fn fit_columns_and_layout(list: &[OwnedEntry], width: f32, height: f32, font: f32) -> (usize, Vec<Vec<Line>>) {
     let max = (((width + 18.0) / (min_column_width(font) + 18.0)).floor() as usize).clamp(1, COLUMNS);
-    (1..=max).find(|&n| columns_height(&layout(list, n), font) <= height).unwrap_or(max)
+    let mut last = Vec::new();
+    for n in 1..=max {
+        let cols = owned_layout(list, n);
+        if columns_height(&cols, font) <= height || n == max {
+            return (n, cols);
+        }
+        last = cols;
+    }
+    (max, last)
 }
 
-/// The grouped view of one app, for the By app tab. Hidden rows show in their own group, so they
-/// can be shown again. `query` filters like Peek; `uses` gives the press counts.
-pub fn draw_groups(ui: &mut egui::Ui, items: &[Shortcut], taken: &HashMap<Trigger, Vec<Taker>>, held: u8, query: &str, uses: &HashMap<Trigger, u32>) {
+/// Draw a precomputed grouped view of one app for the By app tab.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_cached_groups(
+    ui: &mut egui::Ui,
+    items: &[Shortcut],
+    entries: &[OwnedEntry],
+    cols: &[Vec<Line>],
+    taken: &HashMap<Trigger, Vec<Taker>>,
+    held: u8,
+    query: &str,
+    uses: &HashMap<Trigger, u32>,
+    font: f32,
+) {
     let t = th();
-    let list = entries(items, &[], query, true);
-    if list.is_empty() {
+    if entries.is_empty() {
         ui.add_space(40.0);
         ui.vertical_centered(|ui| {
             let empty_msg = tr::no_shortcut_matches(&query);
@@ -695,10 +729,7 @@ pub fn draw_groups(ui: &mut egui::Ui, items: &[Shortcut], taken: &HashMap<Trigge
         });
         return;
     }
-    let font = crate::settings::get().panel_font;
-    let n = fit_columns(&list, ui.available_width(), ui.available_height(), font);
-    let cols = layout(&list, n);
-    let v = RowsView { entries: &list, cols: &cols, taken, held, uses, selected: None, reveal: false, flash: None, font, strong: high_contrast(), runnable: false };
+    let v = RowsView { items, extra: &[], entries, cols, taken, held, uses, selected: None, reveal: false, flash: None, font, strong: high_contrast(), runnable: false };
     draw_rows(ui, &v);
 }
 
@@ -708,8 +739,10 @@ pub fn star_button(ui: &mut egui::Ui, s: &Shortcut) {
     let on = crate::favorites::is_starred(s);
     let (txt, col) = if on { ("★", t.star) } else { ("☆", mix(t.card, t.muted, 0.75)) };
     let r = ui.add(egui::Button::new(RichText::new(txt).color(col).size(14.0)).frame(false).small());
-    let label = tr::star_action(if on { tr::unstar() } else { tr::star() }, s.display_action(), &s.app);
-    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, &label));
+    r.widget_info(|| {
+        let label = tr::star_action(if on { tr::unstar() } else { tr::star() }, s.display_action(), &s.app);
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, label)
+    });
     if r.clicked() {
         crate::favorites::toggle(s);
     }
@@ -861,6 +894,27 @@ impl PanelSource {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct PanelCacheKey {
+    items_rev: u64,
+    bundle: String,
+    query: String,
+    show_extra: bool,
+    show_hidden: bool,
+    fav_gen: u64,
+    lang: crate::i18n::Lang,
+    layout_gen: u64,
+}
+
+struct PanelDrawCache {
+    key: PanelCacheKey,
+    entries: Vec<OwnedEntry>,
+    cols: Vec<Vec<Line>>,
+    hidden_count: usize,
+    filtered_own_count: usize,
+    extra_tools_label: String,
+}
+
 pub struct Panel {
     pub app: FrontApp,
     /// The app that had focus before Peek opened, independent of the shortcuts shown.
@@ -905,6 +959,10 @@ pub struct Panel {
     last_rect: Option<egui::Rect>,
     /// For screenshots: the modifier keys to treat as held.
     pub fake_held: u8,
+    /// Bumped whenever `items` changes (e.g., live menu read arrival).
+    items_rev: u64,
+    /// Memoized entries, column layout, and footer counts for `draw_with`.
+    draw_cache: Option<PanelDrawCache>,
 }
 
 impl Panel {
@@ -972,6 +1030,8 @@ impl Panel {
             moved: false,
             last_rect: None,
             fake_held: 0,
+            items_rev: 0,
+            draw_cache: None,
         };
         (p.size_hint, p.columns) = p.wanted_size();
         p
@@ -985,6 +1045,7 @@ impl Panel {
                     self.live_rx = None;
                     if let Some(titles) = titles {
                         self.items.retain(|s| crate::scan::observed_override(s, &titles));
+                        self.items_rev += 1;
                     }
                     if live.is_empty() {
                         if !complete {
@@ -1006,6 +1067,7 @@ impl Panel {
                     crate::scan::reconcile_menus(&mut self.items, &observed, complete, crate::scan::is_app_menu);
                     self.used.extend(live.iter().map(|s| s.trigger.clone()));
                     self.items.extend(live);
+                    self.items_rev += 1;
                     self.source = if complete { PanelSource::Origin(Origin::LiveMenu) } else { PanelSource::Partial };
                     (self.size_hint, self.columns) = self.wanted_size();
                     self.selected = None;
@@ -1027,10 +1089,10 @@ impl Panel {
     /// A window size that fits the rows, up to the maximum share of a 1512 × 982 point screen.
     /// The window code limits it to the real screen.
     fn wanted_size(&self) -> (egui::Vec2, usize) {
-        let list = entries(&self.items, &[], "", false);
+        let list = owned_entries(&self.items, &[], "", false);
         let groups = list.iter().map(|e| &e.group).collect::<HashSet<_>>().len();
         let n = columns_for(list.len(), groups, COLUMNS);
-        let cols = layout(&list, n);
+        let cols = owned_layout(&list, n);
         let font = self.font();
         let col_w = 300.0 + (font - 13.0) * 18.0;
         let w = (n as f32 * col_w + (n as f32 - 1.0) * 18.0 + 44.0).max(760.0);
@@ -1067,7 +1129,7 @@ impl Panel {
     }
 
     /// Keys typed while Peek has focus. Runs before the search field sees them.
-    fn keys(&mut self, ui: &mut egui::Ui, items: &[Shortcut], list: &[Entry], cols: &[Vec<Line>], filter_focused: bool) -> Option<Outcome> {
+    fn keys(&mut self, ui: &mut egui::Ui, items: &[Shortcut], extra: &[Shortcut], list: &[OwnedEntry], cols: &[Vec<Line>], filter_focused: bool) -> Option<Outcome> {
         use egui::{Key, Modifiers};
         let order: Vec<usize> = cols.iter().flatten().filter_map(|l| if let Line::Item(i) = l { Some(*i) } else { None }).collect();
         let pos = |i: usize| -> Option<(usize, usize)> {
@@ -1113,14 +1175,14 @@ impl Panel {
             }
             if i.consume_key(Modifiers::ALT, Key::Enter) {
                 if let Some(s) = sel {
-                    crate::favorites::toggle(list[s].s);
+                    crate::favorites::toggle(list[s].shortcut(items, extra));
                 }
             }
             if i.consume_key(Modifiers::NONE, Key::Enter) {
                 // Return with no row selected runs the first row of a filtered list.
                 let pick = sel.or_else(|| (!self.query.is_empty()).then(|| order.first().copied()).flatten());
                 if let Some(s) = pick {
-                    out = Some(Outcome::Run(list[s].s.clone()));
+                    out = Some(Outcome::Run(list[s].shortcut(items, extra).clone()));
                 }
             }
             if i.consume_key(Modifiers::NONE, Key::Escape) {
@@ -1158,37 +1220,82 @@ impl Panel {
         out
     }
 
+    fn build_draw_cache(&self, items: &[Shortcut], extra: &[Shortcut], key: PanelCacheKey) -> PanelDrawCache {
+        let entries = owned_entries(items, if key.show_extra { extra } else { &[] }, &key.query, key.show_hidden);
+        let groups = entries.iter().map(|e| &e.group).collect::<HashSet<_>>().len();
+        // While filtering, keep the column count of the full list, so the rows do not jump.
+        let n_cols = if key.query.is_empty() { columns_for(entries.len(), groups, COLUMNS) } else { self.columns };
+        let mut cols = owned_layout(&entries, n_cols.max(1));
+        // Keep empty columns while filtering, so a short result keeps its column width.
+        while cols.len() < n_cols {
+            cols.push(Vec::new());
+        }
+        let hidden_count = items.iter().filter(|s| crate::favorites::is_hidden(s)).count();
+        let filtered_own_count = entries.iter().filter(|e| !e.other_tool).count();
+        let extra_tools_label = if extra.is_empty() {
+            String::new()
+        } else {
+            let mut tools: Vec<&str> = Vec::new();
+            for s in extra {
+                if !tools.contains(&s.app.as_str()) {
+                    tools.push(s.app.as_str());
+                }
+            }
+            if tools.len() > 3 {
+                tr::and_more(&tools[..3].join(tr::list_separator()), &(tools.len() - 3))
+            } else {
+                tools.join(tr::list_separator())
+            }
+        };
+        PanelDrawCache {
+            key,
+            entries,
+            cols,
+            hidden_count,
+            filtered_own_count,
+            extra_tools_label,
+        }
+    }
+
     /// Draw the panel.
     pub fn draw(&mut self, ui: &mut egui::Ui) -> Outcome {
         // The rows borrow the lists while the key handling changes the panel: lend them out for the frame.
         let title = self.title();
         let items = std::mem::take(&mut self.items);
         let extra = std::mem::take(&mut self.extra);
-        let out = self.draw_with(ui, &title, &items, &extra);
+        let cache_key = PanelCacheKey {
+            items_rev: self.items_rev,
+            bundle: self.app.bundle.clone(),
+            query: self.query.clone(),
+            show_extra: self.show_extra,
+            show_hidden: self.show_hidden,
+            fav_gen: crate::favorites::generation(),
+            lang: crate::i18n::lang(),
+            layout_gen: crate::layout::generation(),
+        };
+        let cache = match self.draw_cache.take() {
+            Some(c) if c.key == cache_key => c,
+            _ => self.build_draw_cache(&items, &extra, cache_key),
+        };
+        let out = self.draw_with(ui, &title, &items, &extra, &cache);
+        self.draw_cache = Some(cache);
         self.items = items;
         self.extra = extra;
         out
     }
 
-    fn draw_with(&mut self, ui: &mut egui::Ui, title: &str, items: &[Shortcut], extra: &[Shortcut]) -> Outcome {
+    fn draw_with(&mut self, ui: &mut egui::Ui, title: &str, items: &[Shortcut], extra: &[Shortcut], cache: &PanelDrawCache) -> Outcome {
         let t = th();
         let mut outcome = Outcome::Keep;
         let held = if self.fake_held != 0 { self.fake_held } else { crate::hotkey::current_mods() };
         let font = self.font();
-        let list = entries(items, if self.show_extra { extra } else { &[] }, &self.query, self.show_hidden);
+        let list = &cache.entries;
+        let cols = &cache.cols;
         if let Some(k) = &self.selected_key {
-            let same = self.selected.and_then(|i| list.get(i)).is_some_and(|e| crate::favorites::key(e.s) == *k);
+            let same = self.selected.and_then(|i| list.get(i)).is_some_and(|e| crate::favorites::key(e.shortcut(items, extra)) == *k);
             if !same {
-                self.selected = list.iter().position(|e| crate::favorites::key(e.s) == *k);
+                self.selected = list.iter().position(|e| crate::favorites::key(e.shortcut(items, extra)) == *k);
             }
-        }
-        let groups = list.iter().map(|e| &e.group).collect::<HashSet<_>>().len();
-        // While filtering, keep the column count of the full list, so the rows do not jump.
-        let n_cols = if self.query.is_empty() { columns_for(list.len(), groups, COLUMNS) } else { self.columns };
-        let mut cols = layout(&list, n_cols.max(1));
-        // Keep empty columns while filtering, so a short result keeps its column width.
-        while cols.len() < n_cols {
-            cols.push(Vec::new());
         }
         let focused = ui.input(|i| i.focused);
         let search_id = egui::Id::unique("peek-filter");
@@ -1197,11 +1304,11 @@ impl Panel {
         }
         if focused || self.wants_focus {
             let filter_focused = ui.memory(|m| m.has_focus(search_id));
-            if let Some(o) = self.keys(ui, items, &list, &cols, filter_focused) {
+            if let Some(o) = self.keys(ui, items, extra, list, cols, filter_focused) {
                 outcome = o;
             }
         }
-        let hits = if held != 0 { list.iter().filter(|e| !e.other_tool && matches_held(&e.s.trigger, held)).count() } else { 0 };
+        let hits = if held != 0 { list.iter().filter(|e| !e.other_tool && matches_held(&e.shortcut(items, extra).trigger, held)).count() } else { 0 };
         egui::Frame::new()
             .fill(t.bg)
             .stroke(Stroke::new(1.0, t.line_strong))
@@ -1233,7 +1340,7 @@ impl Panel {
                     ui.add_space(2.0);
                     let count = if self.query.is_empty() {
                         tr::shortcuts(&items.len())
-                    } else { tr::filtered_count(&list.iter().filter(|e| !e.other_tool).count(), &items.len()) };
+                    } else { tr::filtered_count(&cache.filtered_own_count, &items.len()) };
                     ui.label(RichText::new(format!("{count} · {}", self.source.label())).color(t.muted));
                     if self.live_rx.is_some() {
                         ui.spinner();
@@ -1331,8 +1438,10 @@ impl Panel {
                         return;
                     }
                     let v = RowsView {
-                        entries: &list,
-                        cols: &cols,
+                        items,
+                        extra,
+                        entries: list,
+                        cols,
                         taken: &self.taken_by,
                         held,
                         uses: &self.uses,
@@ -1344,7 +1453,7 @@ impl Panel {
                         runnable: true,
                     };
                     match draw_rows(ui, &v) {
-                        Some(RowEvent::Run(i)) => outcome = Outcome::Run(list[i].s.clone()),
+                        Some(RowEvent::Run(i)) => outcome = Outcome::Run(list[i].shortcut(items, extra).clone()),
                         Some(RowEvent::Select(i)) => self.selected = Some(i),
                         None => {}
                     }
@@ -1354,34 +1463,19 @@ impl Panel {
                 ui.horizontal(|ui| {
                     ui.set_min_height(footer_h - 4.0);
                     if !extra.is_empty() {
-                        let tools: Vec<String> = {
-                            let mut v: Vec<String> = Vec::new();
-                            for s in extra {
-                                if !v.contains(&s.app) {
-                                    v.push(s.app.clone());
-                                }
-                            }
-                            v
-                        };
-                        let names = if tools.len() > 3 {
-                            tr::and_more(&tools[..3].join(tr::list_separator()), &tools.len() - 3)
-                        } else {
-                            tools.join(tr::list_separator())
-                        };
                         let arrow = if self.show_extra { "▾" } else { "▸" };
                         let also_label = group_display(ALSO_ACTIVE);
-                        let label = tr::other_hotkeys(&extra.len(), &arrow, &also_label, &names);
+                        let label = tr::other_hotkeys(&extra.len(), &arrow, &also_label, &cache.extra_tools_label);
                         let b = ui.add(egui::Button::new(RichText::new(label).size(12.0).color(t.text2)).frame(false));
                         b.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, self.show_extra, also_label));
                         if b.clicked() {
                             self.show_extra = !self.show_extra;
                         }
                     }
-                    let hidden = items.iter().filter(|s| crate::favorites::is_hidden(s)).count();
-                    if hidden > 0 {
+                    if cache.hidden_count > 0 {
                         ui.add_space(12.0);
                         let arrow = if self.show_hidden { "▾" } else { "▸" };
-                        let label = tr::hidden_count(&arrow, &hidden);
+                        let label = tr::hidden_count(&arrow, &cache.hidden_count);
                         let b = ui.add(egui::Button::new(RichText::new(label).size(12.0).color(t.text2)).frame(false));
                         b.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, self.show_hidden, tr::show_hidden_rows()));
                         if b.on_hover_text(tr::hidden_rows_tip()).clicked() {
@@ -1390,7 +1484,7 @@ impl Panel {
                     }
                 });
             });
-        self.selected_key = self.selected.and_then(|i| list.get(i)).map(|e| crate::favorites::key(e.s));
+        self.selected_key = self.selected.and_then(|i| list.get(i)).map(|e| crate::favorites::key(e.shortcut(items, extra)));
         // The corner grip changes the size.
         let corner = ui.max_rect().right_bottom();
         let grip = egui::Rect::from_min_max(corner - egui::vec2(18.0, 18.0), corner);
@@ -1422,6 +1516,64 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Entry<'a> {
+        s: &'a Shortcut,
+        group: String,
+        other_tool: bool,
+        owned: OwnedEntry,
+    }
+
+    fn entries<'a>(items: &'a [Shortcut], extra: &'a [Shortcut], query: &str, show_hidden: bool) -> Vec<Entry<'a>> {
+        entries_with(items, extra, query, show_hidden, crate::favorites::is_starred, crate::favorites::is_hidden)
+    }
+
+    fn entries_with<'a>(
+        items: &'a [Shortcut],
+        extra: &'a [Shortcut],
+        query: &str,
+        show_hidden: bool,
+        is_starred: impl Fn(&Shortcut) -> bool,
+        is_hidden: impl Fn(&Shortcut) -> bool,
+    ) -> Vec<Entry<'a>> {
+        owned_entries_with(items, extra, query, show_hidden, is_starred, is_hidden)
+            .into_iter()
+            .map(|owned| Entry {
+                s: owned.shortcut(items, extra),
+                group: owned.group.clone(),
+                other_tool: owned.other_tool,
+                owned,
+            })
+            .collect()
+    }
+
+    fn layout(list: &[Entry], columns: usize) -> Vec<Vec<Line>> {
+        let owned: Vec<OwnedEntry> = list
+            .iter()
+            .map(|e| OwnedEntry {
+                idx: e.owned.idx,
+                group: e.owned.group.clone(),
+                sub: e.owned.sub.clone(),
+                other_tool: e.owned.other_tool,
+                starred: e.owned.starred,
+            })
+            .collect();
+        owned_layout(&owned, columns)
+    }
+
+    fn fit_columns(list: &[Entry], width: f32, height: f32, font: f32) -> usize {
+        let owned: Vec<OwnedEntry> = list
+            .iter()
+            .map(|e| OwnedEntry {
+                idx: e.owned.idx,
+                group: e.owned.group.clone(),
+                sub: e.owned.sub.clone(),
+                other_tool: e.owned.other_tool,
+                starred: e.owned.starred,
+            })
+            .collect();
+        fit_columns_and_layout(&owned, width, height, font).0
+    }
     #[test]
     fn highlight_modes() {
         let cmd_t = Trigger::combo(CMD, "T");
@@ -1802,5 +1954,52 @@ mod tests {
         HIGH_CONTRAST.store(!expected, std::sync::atomic::Ordering::Relaxed);
         refresh_high_contrast();
         assert_eq!(high_contrast(), expected);
+    }
+
+    #[test]
+    fn peek_draw_cache_invalidates_on_query_favorites_layout_and_lang() {
+        let app = FrontApp { bundle: "test.app".into(), name: "Test".into(), path: None, pid: 0 };
+        let s1 = menu("Find Next", "Edit › Find", Trigger::combo(CMD, "G"));
+        let s2 = menu("Reload", "View", Trigger::combo(CMD, "R"));
+        let mut panel = Panel::open(app, &[s1.clone(), s2], false, &HashSet::new());
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 500.0));
+        let draw = |panel: &mut Panel| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let _ = panel.draw(ui);
+            });
+            out.textures_delta.clear();
+        };
+
+        draw(&mut panel);
+        assert_eq!(panel.draw_cache.as_ref().unwrap().entries.len(), 2);
+        let initial_key_fav = panel.draw_cache.as_ref().unwrap().key.fav_gen;
+        let initial_key_layout = panel.draw_cache.as_ref().unwrap().key.layout_gen;
+
+        // Query change rebuilds cache.
+        panel.set_query("reload");
+        draw(&mut panel);
+        assert_eq!(panel.draw_cache.as_ref().unwrap().entries.len(), 1);
+        assert_eq!(panel.draw_cache.as_ref().unwrap().filtered_own_count, 1);
+
+        // Clearing query + starring s1 invalidates via favorites::generation().
+        panel.set_query("");
+        crate::favorites::toggle(&s1);
+        draw(&mut panel);
+        assert_ne!(panel.draw_cache.as_ref().unwrap().key.fav_gen, initial_key_fav);
+        assert_eq!(panel.draw_cache.as_ref().unwrap().entries[0].group, STARRED);
+        crate::favorites::toggle(&s1);
+
+        // Layout change invalidates via layout::generation().
+        crate::layout::set(None);
+        draw(&mut panel);
+        assert_ne!(panel.draw_cache.as_ref().unwrap().key.layout_gen, initial_key_layout);
+
+        // Language change invalidates via i18n::lang().
+        {
+            let _fr = crate::i18n::with_test_lang(crate::i18n::Lang::Fr);
+            draw(&mut panel);
+            assert_eq!(panel.draw_cache.as_ref().unwrap().key.lang, crate::i18n::Lang::Fr);
+        }
     }
 }
