@@ -1087,9 +1087,35 @@ mod tests {
         assert!(running_app_by_pid(-42).is_none());
     }
 
+    struct FrontStateTestGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        saved_state: FrontState,
+        saved_observing: bool,
+    }
+
+    impl FrontStateTestGuard {
+        fn lock() -> Self {
+            static TEST_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+            let lock = TEST_LOCK
+                .get_or_init(|| std::sync::Mutex::new(()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let saved_state = front_state().lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let saved_observing = WORKSPACE_OBSERVING.load(std::sync::atomic::Ordering::Acquire);
+            Self { _lock: lock, saved_state, saved_observing }
+        }
+    }
+
+    impl Drop for FrontStateTestGuard {
+        fn drop(&mut self) {
+            WORKSPACE_OBSERVING.store(self.saved_observing, std::sync::atomic::Ordering::Release);
+            *front_state().lock().unwrap_or_else(|e| e.into_inner()) = self.saved_state.clone();
+        }
+    }
+
     #[test]
     fn record_front_tracks_current_front_and_skips_ignored_for_last_other() {
-        let saved = front_state().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let _guard = FrontStateTestGuard::lock();
         let target = FrontApp {
             bundle: "com.apple.Safari".into(),
             pid: std::process::id() as i32 + 100,
@@ -1126,8 +1152,6 @@ mod tests {
         assert!(front_state().lock().unwrap_or_else(|e| e.into_inner()).current.is_none());
         assert_eq!(last_other_app().as_ref().map(|a| a.bundle.as_str()), Some("com.apple.Safari"));
         assert_eq!(target_app_with(true, || None, || None).as_ref().map(|a| a.bundle.as_str()), Some("com.apple.Safari"));
-
-        *front_state().lock().unwrap_or_else(|e| e.into_inner()) = saved;
     }
 
     #[test]
@@ -1135,8 +1159,8 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Barrier};
 
-        let saved = front_state().lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let saved_obs = WORKSPACE_OBSERVING.swap(true, Ordering::AcqRel);
+        let _guard = FrontStateTestGuard::lock();
+        WORKSPACE_OBSERVING.store(true, Ordering::Release);
         let mk = |n: u32| FrontApp {
             bundle: format!("com.example.app.{n}"),
             pid: std::process::id() as i32 + 1000 + n as i32,
@@ -1268,13 +1292,11 @@ mod tests {
 
         // Final `last_other` must be the last monotonic target written (4999).
         assert_eq!(last_other_app().as_ref().map(|a| a.bundle.as_str()), Some("com.example.app.4999"));
-
-        WORKSPACE_OBSERVING.store(saved_obs, Ordering::Release);
-        *front_state().lock().unwrap_or_else(|e| e.into_inner()) = saved;
     }
 
     #[test]
     fn native_macos_queries_succeed_without_panicking() {
+        let _guard = FrontStateTestGuard::lock();
         // Finder is normally running in a macOS GUI session; in headless CI it may not be.
         if let Some(finder) = running_app("com.apple.finder") {
             assert_eq!(finder.bundle, "com.apple.finder");

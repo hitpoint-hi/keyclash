@@ -1893,24 +1893,62 @@ fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + 
     par_map_results(items, threads, f).into_iter().flatten().collect()
 }
 
-pub fn electron_shortcuts(apps: &[AppInfo]) -> (Vec<Shortcut>, SourceNote) {
+fn electron_shortcuts_with(
+    apps: &[AppInfo],
+    scan: impl Fn(&AppInfo) -> Option<electron::ElectronFind> + Sync,
+) -> (Vec<Shortcut>, SourceNote) {
     let electron_apps: Vec<&AppInfo> = apps.iter().filter(|a| a.has_electron).collect();
-    let per_app = par_map(&electron_apps, 4, |a| {
-        let p = Path::new(&a.path).join("Contents/Resources/app.asar");
-        let Ok(found) = electron::scan_asar(&p) else { return None };
+    let per_app = par_map_results(&electron_apps, 4, |a| {
+        let found = scan(a)?;
         let mut rows = Vec::new();
         for (label, t) in found.menu {
-            rows.push(Shortcut::new(&a.name, &label, t, Scope::App, Origin::ElectronBundle).bundle(a.bundle.as_deref()).detail("accelerator in app.asar").estimated(true));
+            rows.push(
+                Shortcut::new(&a.name, &label, t, Scope::App, Origin::ElectronBundle)
+                    .bundle(a.bundle.as_deref())
+                    .detail("accelerator in app.asar")
+                    .estimated(true),
+            );
         }
         for (label, t) in found.global {
-            rows.push(Shortcut::new(&a.name, &label, t, Scope::Global, Origin::ElectronBundle).bundle(a.bundle.as_deref()).detail("globalShortcut.register in app.asar").estimated(true));
+            rows.push(
+                Shortcut::new(&a.name, &label, t, Scope::Global, Origin::ElectronBundle)
+                    .bundle(a.bundle.as_deref())
+                    .detail("globalShortcut.register in app.asar")
+                    .estimated(true),
+            );
         }
         Some(rows)
     });
-    let scanned = per_app.iter().filter(|x| x.is_some()).count();
-    let out: Vec<Shortcut> = per_app.into_iter().flatten().flatten().collect();
+    let mut out = Vec::new();
+    let mut scanned = 0usize;
+    let mut failed = 0usize;
+    for (app, res) in electron_apps.into_iter().zip(per_app) {
+        match res {
+            Ok(Some(rows)) => {
+                scanned += 1;
+                out.extend(rows);
+            }
+            Ok(None) => {}
+            Err(()) => {
+                failed += 1;
+                crate::hotkey::log(&format!("electron_shortcuts: scan panicked for {}", app.name));
+            }
+        }
+    }
     let n = out.len();
-    (out, SourceNote { name: "Electron app code".into(), count: n, status: format!("{scanned} Electron apps scanned"), ok: true })
+    let status = if failed == 0 {
+        format!("{scanned} Electron apps scanned")
+    } else {
+        format!("{scanned} Electron apps scanned ({failed} failed)")
+    };
+    (out, SourceNote { name: "Electron app code".into(), count: n, status, ok: failed == 0 })
+}
+
+pub fn electron_shortcuts(apps: &[AppInfo]) -> (Vec<Shortcut>, SourceNote) {
+    electron_shortcuts_with(apps, |a| {
+        let p = Path::new(&a.path).join("Contents/Resources/app.asar");
+        electron::scan_asar(&p).ok()
+    })
 }
 
 // ---------------------------------------------------------------- live menus
@@ -3519,5 +3557,40 @@ mod tests {
         assert_eq!(owners, vec!["com.example.alpha", "com.example.beta", "com.example.zeta"]);
         assert!(note.ok);
         assert_eq!(note.status, "3 app containers read");
+    }
+
+    #[test]
+    fn electron_shortcuts_reports_not_ok_on_panic_while_preserving_healthy_apps() {
+        let mk = |name: &str, bundle: &str| AppInfo {
+            name: name.into(),
+            bundle: Some(bundle.into()),
+            has_electron: true,
+            ..Default::default()
+        };
+        let one = [mk("Broken", "com.example.broken")];
+        let (rows, note) = electron_shortcuts_with(&one, |_| panic!("simulated electron panic"));
+        assert!(rows.is_empty());
+        assert!(!note.ok);
+        assert!(note.status.contains("1 failed"), "status: {}", note.status);
+
+        let three = [
+            mk("Alpha", "com.example.alpha"),
+            mk("Broken", "com.example.broken"),
+            mk("Gamma", "com.example.gamma"),
+        ];
+        let (rows, note) = electron_shortcuts_with(&three, |a| {
+            if a.name == "Broken" {
+                panic!("simulated electron panic");
+            }
+            Some(electron::ElectronFind {
+                menu: vec![(format!("Open {}", a.name), Trigger::combo(CMD, "K"))],
+                global: Vec::new(),
+            })
+        });
+        let actions: Vec<&str> = rows.iter().map(|s| s.action.as_str()).collect();
+        assert_eq!(actions, vec!["Open Alpha", "Open Gamma"]);
+        assert_eq!(note.count, 2);
+        assert!(!note.ok);
+        assert_eq!(note.status, "2 Electron apps scanned (1 failed)");
     }
 }
