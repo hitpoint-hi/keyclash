@@ -43,6 +43,7 @@ struct ReportCacheKey {
     cutoff_day: Option<(i32, i32, i32)>,
     range: Range,
     scan_gen: u64,
+    lang: crate::i18n::Lang,
     list_ptr: usize,
     list_len: usize,
 }
@@ -129,6 +130,7 @@ impl UseView {
             cutoff_day,
             range: self.range,
             scan_gen,
+            lang: crate::i18n::lang(),
             list_ptr: list.as_ptr() as usize,
             list_len: list.len(),
         };
@@ -1014,5 +1016,48 @@ mod tests {
                 "{pref:?}: privacy subtitle {privacy_b:?} overlaps header row (status={status_b:?}, clear={clear_b:?})"
             );
         }
+    }
+
+    #[test]
+    fn switching_language_invalidates_report_standard_key_names_immediately() {
+        let cmd_tab = Trigger::combo(CMD, "Tab");
+        let mut view = UseView {
+            range: Range::All,
+            test_snapshot: Some(Box::new(move |_r, _now| {
+                ("2026-11-09".into(), vec![(cmd_tab.clone(), "com.apple.Safari".into(), 5)])
+            })),
+            ..Default::default()
+        };
+        let list: [Shortcut; 0] = [];
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1240.0, 820.0));
+        let draw = |view: &mut UseView| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    view.show(ui, &list, &[], 1);
+                });
+            });
+            out.textures_delta.clear();
+            collect_texts(&out)
+        };
+
+        // English: Report.standard contains "Switch app".
+        let en_texts = draw(&mut view);
+        let en_label = tr::switch_app();
+        assert!(
+            en_texts.iter().any(|t| t.contains(en_label)),
+            "Expected English standard key name {en_label:?}, got: {en_texts:?}"
+        );
+
+        // Switch to French without changing count_gen, range, cutoff_day, or scan_gen:
+        // ReportCacheKey must invalidate and translate standard key names immediately.
+        let _fr = crate::i18n::with_test_lang(crate::i18n::Lang::Fr);
+        let fr_label = tr::switch_app();
+        assert_ne!(fr_label, en_label);
+        let fr_texts = draw(&mut view);
+        assert!(
+            fr_texts.iter().any(|t| t.contains(fr_label)) && !fr_texts.iter().any(|t| t.contains(en_label)),
+            "Expected French standard key name {fr_label:?} (not {en_label:?}), got: {fr_texts:?}"
+        );
     }
 }

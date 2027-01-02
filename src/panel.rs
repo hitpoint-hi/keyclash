@@ -471,6 +471,9 @@ struct RowsView<'a> {
     pub strong: bool,
     /// Rows can be run with a click (Peek). In the Apps tab a click selects.
     pub runnable: bool,
+    /// True when `favorites::generation()` changed mid-frame (e.g. Option–Return), so `row()`
+    /// reads live `favorites::is_starred` instead of the cached snapshot.
+    pub fav_stale: bool,
 }
 
 fn group_display(g: &str) -> &str {
@@ -561,7 +564,7 @@ fn row(ui: &mut egui::Ui, v: &RowsView, i: usize, row_h: f32, cap_size: f32) -> 
         t.text
     };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::click());
-    let starred = e.starred;
+    let starred = if v.fav_stale { crate::favorites::is_starred(s) } else { e.starred };
     resp.widget_info(|| {
         let action = if e.other_tool { format!("{} — {}", s.app, s.display_action()) } else { s.display_action().into_owned() };
         let mut w = format!("{action}, {}", crate::keys::spoken_trigger(&s.trigger));
@@ -729,7 +732,7 @@ pub(crate) fn draw_cached_groups(
         });
         return;
     }
-    let v = RowsView { items, extra: &[], entries, cols, taken, held, uses, selected: None, reveal: false, flash: None, font, strong: high_contrast(), runnable: false };
+    let v = RowsView { items, extra: &[], entries, cols, taken, held, uses, selected: None, reveal: false, flash: None, font, strong: high_contrast(), runnable: false, fav_stale: false };
     draw_rows(ui, &v);
 }
 
@@ -1451,6 +1454,7 @@ impl Panel {
                         font,
                         strong: high_contrast(),
                         runnable: true,
+                        fav_stale: crate::favorites::generation() != cache.key.fav_gen,
                     };
                     match draw_rows(ui, &v) {
                         Some(RowEvent::Run(i)) => outcome = Outcome::Run(list[i].shortcut(items, extra).clone()),
@@ -2001,5 +2005,68 @@ mod tests {
             draw(&mut panel);
             assert_eq!(panel.draw_cache.as_ref().unwrap().key.lang, crate::i18n::Lang::Fr);
         }
+    }
+
+    #[test]
+    fn option_return_updates_parent_row_and_star_button_accesskit_state_on_same_frame() {
+        let app = FrontApp { bundle: "test.app".into(), name: "Test".into(), path: None, pid: 0 };
+        let s1 = menu("OptReturn Action", "Edit", Trigger::combo(CMD, "K"));
+        let s2 = menu("Other Action", "View", Trigger::combo(CMD, "R"));
+        if crate::favorites::is_starred(&s1) {
+            crate::favorites::toggle(&s1);
+        }
+        let mut panel = Panel::open(app, &[s1.clone(), s2], false, &HashSet::new());
+        panel.wants_focus = true;
+        panel.selected = Some(0);
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 500.0));
+        let draw = |panel: &mut Panel, events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() },
+                |ui| { let _ = panel.draw(ui); },
+            );
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.unwrap().nodes
+        };
+
+        // Frame 1: warm draw_cache while s1 is unstarred.
+        let before = draw(&mut panel, vec![]);
+        assert!(
+            before.iter().any(|(_, n)| n.label().is_some_and(|l| l.starts_with("OptReturn Action,") && !l.contains(", starred"))),
+            "Parent row should initially be unstarred"
+        );
+
+        // Frame 2: press Option–Return to star s1 -> BOTH parent row AND Unstar button must reflect starred state on THAT exact frame.
+        let opt_return = || vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::ALT,
+        }];
+        let starred_nodes = draw(&mut panel, opt_return());
+        assert!(crate::favorites::is_starred(&s1));
+        assert!(
+            starred_nodes.iter().any(|(_, n)| n.label().is_some_and(|l| l == "Unstar: OptReturn Action in Test")),
+            "Star button must announce Unstar on the Option–Return frame"
+        );
+        assert!(
+            starred_nodes.iter().any(|(_, n)| n.label().is_some_and(|l| l.starts_with("OptReturn Action,") && l.contains(", starred"))),
+            "Parent row AccessKit label must also include ', starred' on the exact Option–Return frame"
+        );
+
+        // Frame 3: press Option–Return again to unstar s1 -> BOTH parent row AND Star button must reflect unstarred state on THAT exact frame.
+        let unstarred_nodes = draw(&mut panel, opt_return());
+        assert!(!crate::favorites::is_starred(&s1));
+        assert!(
+            unstarred_nodes.iter().any(|(_, n)| n.label().is_some_and(|l| l == "Star: OptReturn Action in Test")),
+            "Star button must announce Star on the unstar Option–Return frame"
+        );
+        assert!(
+            unstarred_nodes.iter().any(|(_, n)| n.label().is_some_and(|l| l.starts_with("OptReturn Action,") && !l.contains(", starred"))),
+            "Parent row AccessKit label must drop ', starred' on the exact unstar Option–Return frame"
+        );
     }
 }

@@ -72,6 +72,7 @@ struct AppMatchGroup {
 
 struct KeyboardMatchesCache {
     key: KeyboardMatchesKey,
+    omniwm_luau_states: Vec<(std::path::PathBuf, bool)>,
     groups: Vec<AppMatchGroup>,
     total_count: usize,
 }
@@ -86,8 +87,9 @@ pub struct KeyboardMap {
     pub heat: bool,
     /// Last physical modifier state, used to distinguish a new press from release.
     held_modifiers: u8,
-    /// Per-scan cache of remappable active conflicts for the selected free key (`(scan_gen, trigger, results)`).
-    free_remap_cache: Option<(u64, Trigger, Vec<(Shortcut, Kind)>)>,
+    /// Per-scan cache of remappable active conflicts for the selected free key
+    /// (`(scan_gen, trigger, omniwm_luau_states, results)`).
+    free_remap_cache: Option<(u64, Trigger, Vec<(std::path::PathBuf, bool)>, Vec<(Shortcut, Kind)>)>,
     /// Memoized per-key status/usage/layout maps for the keyboard drawing.
     grid_cache: Option<KeyboardGridCache>,
     /// Memoized right-pane shortcut groups with precomputed `can_remap`.
@@ -718,7 +720,9 @@ impl KeyboardMap {
             fav_gen,
             lang: crate::i18n::lang(),
         };
-        if self.matches_cache.as_ref().is_none_or(|c| c.key != matches_key) {
+        if self.matches_cache.as_ref().is_none_or(|c| {
+            c.key != matches_key || !crate::remap::omniwm_luau_states_fresh(&c.omniwm_luau_states)
+        }) {
             let menus = crate::remap::MenuAccess::with_cache(apps, sandbox_cache);
             let mut by_app: BTreeMap<String, Vec<usize>> = BTreeMap::new();
             for (k, v) in on_key {
@@ -729,6 +733,9 @@ impl KeyboardMap {
                     by_app.entry(list[idx].app.clone()).or_default().push(idx);
                 }
             }
+            let omniwm_luau_states = crate::remap::omniwm_luau_states(
+                by_app.values().flat_map(|indices| indices.iter().map(|&idx| &list[idx])),
+            );
             let mut total_count = 0usize;
             let groups = by_app
                 .into_iter()
@@ -745,6 +752,7 @@ impl KeyboardMap {
                 .collect();
             self.matches_cache = Some(KeyboardMatchesCache {
                 key: matches_key,
+                omniwm_luau_states,
                 groups,
                 total_count,
             });
@@ -792,8 +800,19 @@ impl KeyboardMap {
                             }
                             let targets: Vec<(Shortcut, Kind)> = if safe_destination {
                                 match &self.free_remap_cache {
-                                    Some((g, trig, cached)) if *g == scan_gen && trig == &candidate => cached.clone(),
+                                    Some((g, trig, luau_states, cached))
+                                        if *g == scan_gen
+                                            && trig == &candidate
+                                            && crate::remap::omniwm_luau_states_fresh(luau_states) =>
+                                    {
+                                        cached.clone()
+                                    }
                                     _ => {
+                                        let luau_states = crate::remap::omniwm_luau_states(
+                                            conflicts
+                                                .iter()
+                                                .flat_map(|c| c.members.iter().filter_map(|&i| list.get(i))),
+                                        );
                                         let computed = crate::remap_ui::active_remappable_conflicts(
                                             conflicts,
                                             list,
@@ -802,7 +821,7 @@ impl KeyboardMap {
                                             &candidate,
                                             5,
                                         );
-                                        self.free_remap_cache = Some((scan_gen, candidate.clone(), computed.clone()));
+                                        self.free_remap_cache = Some((scan_gen, candidate.clone(), luau_states, computed.clone()));
                                         computed
                                     }
                                 }
@@ -1571,6 +1590,78 @@ mod tests {
             ctx.memory(|m| m.focused()),
             Some(before_scroll_focus),
             "Scrolling must not drop focus from a focused right-pane control"
+        );
+    }
+
+    #[test]
+    fn omniwm_settings_luau_appearance_and_removal_invalidates_keyboard_remap_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml_path = dir.path().join("settings.toml");
+        let luau_path = dir.path().join("settings.luau");
+        std::fs::write(&toml_path, "[hotkeys]\nfocus_left = \"alt+h\"\n").unwrap();
+
+        let omni = Shortcut::new("OmniWM", "Focus Left", Trigger::combo(OPT, "H"), Scope::Global, Origin::ConfigFile)
+            .bundle(Some(crate::remap::OMNIWM))
+            .detail(format!("{} · focus_left = alt+h", toml_path.display()));
+        let other = Shortcut::new("Raycast", "Toggle", Trigger::combo(OPT, "H"), Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.raycast.macos"));
+        let list = [omni, other];
+        let conflicts = crate::conflicts::for_view(&list, false, &HashSet::new(), false);
+        let cache = RefCell::new(HashMap::new());
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1240.0, 620.0));
+
+        // 1. Right-pane matches_cache (occupied key ⌥H).
+        let mut map = KeyboardMap { locked: OPT, selected: Some("H".into()), ..Default::default() };
+        let draw = |map: &mut KeyboardMap| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = map.show_with_remap(ui, &list, &conflicts, &conflicts, &[], &cache, 1, &mut Default::default());
+                });
+            });
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.unwrap().nodes
+        };
+
+        let before = draw(&mut map);
+        assert!(
+            before.iter().any(|(_, n)| n.label() == Some("Remap OmniWM: Focus Left")),
+            "Expected Keyboard Remap button before settings.luau exists"
+        );
+
+        std::fs::write(&luau_path, "-- lua config\n").unwrap();
+        let with_luau = draw(&mut map);
+        assert!(
+            !with_luau.iter().any(|(_, n)| n.label() == Some("Remap OmniWM: Focus Left")),
+            "Keyboard Remap button must disappear immediately once settings.luau is created"
+        );
+
+        std::fs::remove_file(&luau_path).unwrap();
+        let after_remove = draw(&mut map);
+        assert!(
+            after_remove.iter().any(|(_, n)| n.label() == Some("Remap OmniWM: Focus Left")),
+            "Keyboard Remap button must reappear immediately once settings.luau is removed"
+        );
+
+        // 2. Free-key free_remap_cache (free key ⌥J suggesting OmniWM's active conflict).
+        let mut free_map = KeyboardMap { locked: OPT, selected: Some("J".into()), ..Default::default() };
+        let free_before = draw(&mut free_map);
+        assert!(
+            free_before.iter().any(|(_, n)| n.label() == Some("Remap OmniWM: Focus Left to ⌥J")),
+            "Expected free-key Remap here button before settings.luau exists"
+        );
+        std::fs::write(&luau_path, "-- lua config\n").unwrap();
+        let free_with_luau = draw(&mut free_map);
+        assert!(
+            !free_with_luau.iter().any(|(_, n)| n.label() == Some("Remap OmniWM: Focus Left to ⌥J")),
+            "Free-key Remap here button must disappear immediately once settings.luau is created"
+        );
+        std::fs::remove_file(&luau_path).unwrap();
+        let free_after_remove = draw(&mut free_map);
+        assert!(
+            free_after_remove.iter().any(|(_, n)| n.label() == Some("Remap OmniWM: Focus Left to ⌥J")),
+            "Free-key Remap here button must reappear immediately once settings.luau is removed"
         );
     }
 }

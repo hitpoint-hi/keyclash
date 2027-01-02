@@ -219,6 +219,7 @@ struct PreparedConflictCard {
 
 struct ConflictsTabCache {
     key: ConflictsTabKey,
+    omniwm_luau_states: Vec<(PathBuf, bool)>,
     cards: Vec<PreparedConflictCard>,
 }
 
@@ -265,8 +266,14 @@ struct AppsLayoutKey {
     lang: crate::i18n::Lang,
     layout_gen: u64,
     font_bits: u32,
-    avail_w: i32,
-    avail_h: i32,
+    avail_w_bits: u32,
+    avail_h_bits: u32,
+}
+
+/// Exact `f32` cache key bits with `-0.0` normalized to `0.0` so distinct sub-pixel dimensions
+/// at 2× scale never alias across column-fit thresholds.
+fn f32_cache_bits(v: f32) -> u32 {
+    if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
 }
 
 struct AppsLayoutCache {
@@ -1127,7 +1134,9 @@ impl AtlasApp {
             lang: crate::i18n::lang(),
             layout_gen: crate::layout::generation(),
         };
-        if self.conflicts_cache.as_ref().is_some_and(|c| c.key == key) {
+        if self.conflicts_cache.as_ref().is_some_and(|c| {
+            c.key == key && crate::remap::omniwm_luau_states_fresh(&c.omniwm_luau_states)
+        }) {
             return;
         }
         let list = &self.data.shortcuts;
@@ -1143,6 +1152,11 @@ impl AtlasApp {
             .map(|(idx, _)| idx)
             .collect();
         visible_indices.sort_by_key(|&idx| !self.filtered_conflicts[idx].active_now);
+        let omniwm_luau_states = crate::remap::omniwm_luau_states(
+            visible_indices
+                .iter()
+                .flat_map(|&idx| self.filtered_conflicts[idx].members.iter().map(|&i| &list[i])),
+        );
         let cards = visible_indices
             .into_iter()
             .map(|conflict_idx| {
@@ -1200,7 +1214,7 @@ impl AtlasApp {
                 }
             })
             .collect();
-        self.conflicts_cache = Some(ConflictsTabCache { key, cards });
+        self.conflicts_cache = Some(ConflictsTabCache { key, omniwm_luau_states, cards });
     }
 
     fn conflicts_tab(&mut self, ui: &mut egui::Ui) {
@@ -2151,9 +2165,9 @@ impl AtlasApp {
                         fav_gen: crate::favorites::generation(),
                         lang: crate::i18n::lang(),
                         layout_gen: crate::layout::generation(),
-                        font_bits: font.to_bits(),
-                        avail_w: avail_w.round() as i32,
-                        avail_h: avail_h.round() as i32,
+                        font_bits: f32_cache_bits(font),
+                        avail_w_bits: f32_cache_bits(avail_w),
+                        avail_h_bits: f32_cache_bits(avail_h),
                     };
                     if self.apps_layout_cache.as_ref().is_none_or(|c| c.key != layout_key) {
                         let entries = crate::panel::owned_entries(&owner_cache.items, &[], &self.pane_filter, true);
@@ -5611,6 +5625,130 @@ mod tests {
             ctx.memory(|m| m.focused()),
             Some(before_scroll_focus),
             "Scrolling must not drop focus from a focused Conflicts card control"
+        );
+    }
+
+    #[test]
+    fn omniwm_settings_luau_appearance_and_removal_invalidates_conflicts_remap_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml_path = dir.path().join("settings.toml");
+        let luau_path = dir.path().join("settings.luau");
+        std::fs::write(&toml_path, "[hotkeys]\nfocus_left = \"alt+h\"\n").unwrap();
+
+        let omni = Shortcut::new("OmniWM", "Focus Left", Trigger::combo(OPT, "H"), Scope::Global, Origin::ConfigFile)
+            .bundle(Some(crate::remap::OMNIWM))
+            .detail(format!("{} · focus_left = alt+h", toml_path.display()));
+        let other = Shortcut::new("Raycast", "Toggle", Trigger::combo(OPT, "H"), Scope::Global, Origin::AppSettings)
+            .bundle(Some("com.raycast.macos"));
+
+        let mut app = test_app(vec![omni, other], dir.path().join("agent-omni-conflicts"));
+        app.quick.ax_trusted = true;
+        app.apply();
+        app.tab = Tab::Conflicts;
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1240.0, 820.0));
+        let draw = |app: &mut AtlasApp| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                app.draw_main_ui(ui);
+            });
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.unwrap().nodes
+        };
+
+        // Warm ConflictsTabCache while settings.luau does NOT exist: Remap + clickable free-key suggestions appear.
+        let nodes_before = draw(&mut app);
+        assert!(
+            nodes_before.iter().any(|(_, n)| n.label() == Some("Remap OmniWM: Focus Left")),
+            "Expected Remap button for OmniWM before settings.luau exists"
+        );
+        assert!(
+            nodes_before.iter().any(|(_, n)| n.label().is_some_and(|l| l.starts_with("Remap OmniWM: Focus Left to "))),
+            "Expected clickable free-key suggestion buttons before settings.luau exists"
+        );
+
+        // Create settings.luau WITHOUT rescanning -> next frame must hide Remap AND clickable suggestions immediately.
+        std::fs::write(&luau_path, "-- lua config\n").unwrap();
+        let nodes_with_luau = draw(&mut app);
+        assert!(
+            !nodes_with_luau.iter().any(|(_, n)| n.label() == Some("Remap OmniWM: Focus Left")),
+            "Remap button must disappear immediately once settings.luau is created"
+        );
+        assert!(
+            !nodes_with_luau.iter().any(|(_, n)| n.label().is_some_and(|l| l.starts_with("Remap OmniWM: Focus Left to "))),
+            "Clickable free-key suggestion buttons must disappear immediately once settings.luau is created"
+        );
+
+        // Remove settings.luau WITHOUT rescanning -> next frame must restore Remap AND clickable suggestions immediately.
+        std::fs::remove_file(&luau_path).unwrap();
+        let nodes_removed = draw(&mut app);
+        assert!(
+            nodes_removed.iter().any(|(_, n)| n.label() == Some("Remap OmniWM: Focus Left")),
+            "Remap button must reappear immediately once settings.luau is removed"
+        );
+        assert!(
+            nodes_removed.iter().any(|(_, n)| n.label().is_some_and(|l| l.starts_with("Remap OmniWM: Focus Left to "))),
+            "Clickable free-key suggestion buttons must reappear immediately once settings.luau is removed"
+        );
+    }
+
+    #[test]
+    fn apps_layout_cache_distinguishes_subpixel_widths_across_column_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        // Enough shortcuts in one app so 1 column overflows height at 820px and 2 columns fit
+        // as soon as available width crosses 738.0 (window width 1085.5 vs 1086.0 at 2x scale).
+        let keys = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z"];
+        let shortcuts: Vec<Shortcut> = (0..45usize)
+            .map(|i| {
+                let mods = if i < 26 { CMD } else { CMD | SHIFT };
+                Shortcut::new("WideApp", &format!("Action {i:02}"), Trigger::combo(mods, keys[i % 26]), Scope::App, Origin::LiveMenu)
+                    .bundle(Some("com.example.wideapp"))
+                    .detail(format!("Edit › Action {i:02}"))
+            })
+            .collect();
+
+        let make_app = |tag: &str| {
+            let mut app = test_app(shortcuts.clone(), dir.path().join(tag));
+            app.quick.ax_trusted = true;
+            app.apply();
+            app.tab = Tab::Apps;
+            app.selected_app = Some("com.example.wideapp".into());
+            app
+        };
+
+        let render_at = |ctx: &egui::Context, app: &mut AtlasApp, width: f32| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 820.0))),
+                ..Default::default()
+            };
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(2.0);
+            let mut out = ctx.run_ui(input.clone(), |ui| app.draw_main_ui(ui));
+            out.textures_delta.clear();
+            let mut out2 = ctx.run_ui(input, |ui| app.draw_main_ui(ui));
+            out2.textures_delta.clear();
+            let c = app.apps_layout_cache.as_ref().unwrap();
+            (c.cols.len(), f32::from_bits(c.key.avail_w_bits), f32::from_bits(c.key.avail_h_bits))
+        };
+
+        // Warm at 1085.5 (1 column), then resize to 1086.0 (2 columns) at 2x scale.
+        let ctx_resized = egui::Context::default();
+        crate::theme::setup(&ctx_resized, Some(crate::theme::Pref::Dark));
+        let mut app_resized = make_app("resized");
+        let (cols_narrow, w_narrow, h_narrow) = render_at(&ctx_resized, &mut app_resized, 1085.5);
+        let (cols_after_resize, w_resized, h_resized) = render_at(&ctx_resized, &mut app_resized, 1086.0);
+
+        // Cold render directly at 1086.0 at 2x scale.
+        let ctx_cold = egui::Context::default();
+        crate::theme::setup(&ctx_cold, Some(crate::theme::Pref::Dark));
+        let mut app_cold = make_app("cold");
+        let (cols_cold, w_cold, h_cold) = render_at(&ctx_cold, &mut app_cold, 1086.0);
+
+        assert_eq!(cols_narrow, 1, "Expected 1 column at 1085.5 width (avail={w_narrow}x{h_narrow})");
+        assert_eq!(cols_cold, 2, "Expected 2 columns on cold render at 1086.0 width (avail={w_cold}x{h_cold})");
+        assert_eq!(
+            cols_after_resize, cols_cold,
+            "Resizing 1085.5 ({w_narrow}x{h_narrow}) -> 1086.0 ({w_resized}x{h_resized}) must invalidate AppsLayoutCache and match cold column count"
         );
     }
 }
