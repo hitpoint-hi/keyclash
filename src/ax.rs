@@ -515,4 +515,58 @@ mod tests {
             assert!(!walker.finish().complete);
         }
     }
+
+    #[test]
+    fn browser_truncation_omits_titles_so_custom_menu_overrides_stay_visible() {
+        let seed_titles = |walker: &mut Walker| {
+            walker.titles.insert("Copy".into());
+            walker.titles.insert("Edit › Copy".into());
+        };
+
+        // Untruncated complete read exposes titles as an exhaustive set.
+        let mut complete_walker = walker_with_shortcut(MAX_LIVE_ITEMS);
+        seed_titles(&mut complete_walker);
+        let full_read = complete_walker.finish();
+        assert!(full_read.complete);
+        assert!(full_read.titles.is_some());
+
+        // Browser per-menu item cap keeps the read complete, but must not claim exhaustive titles.
+        let mut cap_walker = walker_with_shortcut(201);
+        seed_titles(&mut cap_walker);
+        let mut bookmarks = Some(BROWSER_MENU_LIMIT);
+        for _ in 0..BROWSER_MENU_LIMIT {
+            assert!(cap_walker.take_item(&mut bookmarks));
+        }
+        assert!(!cap_walker.take_item(&mut bookmarks));
+        let cap_read = cap_walker.finish();
+        assert!(cap_read.complete);
+        assert!(cap_read.titles.is_none());
+
+        // Browser depth cap keeps the read complete, and likewise must not claim exhaustive titles.
+        let mut depth_walker = walker_with_shortcut(MAX_LIVE_ITEMS);
+        seed_titles(&mut depth_walker);
+        assert!(!depth_walker.within_depth(MAX_MENU_DEPTH + 1, true));
+        let depth_read = depth_walker.finish();
+        assert!(depth_read.complete);
+        assert!(depth_read.titles.is_none());
+
+        // Verify downstream observable behavior: a custom override for an item past the cap survives merge.
+        let bundle = "com.apple.Safari";
+        let custom_override = Shortcut::new("Safari", "Deep Bookmark", Trigger::combo(CMD, "J"), Scope::App, Origin::AppSettings)
+            .bundle(Some(bundle))
+            .detail("Custom menu shortcut (App Shortcuts)");
+        let quick = crate::scan::ScanResult {
+            shortcuts: vec![custom_override.clone()],
+            ..Default::default()
+        };
+        let mut deep = crate::scan::ScanResult {
+            live_bundles: vec![bundle.into()],
+            ..Default::default()
+        };
+        if let Some(titles) = cap_read.titles {
+            deep.menu_titles.insert(bundle.to_ascii_lowercase(), titles);
+        }
+        let merged = crate::scan::merge(&quick, Some(&deep));
+        assert!(merged.shortcuts.iter().any(|s| s.action == custom_override.action && s.origin == Origin::AppSettings));
+    }
 }
