@@ -18,6 +18,63 @@ pub enum KeyboardAction {
     RemapToFree { target: Shortcut, candidate: Trigger },
 }
 
+#[derive(PartialEq, Eq)]
+struct KeyboardGridKey {
+    scan_gen: u64,
+    list_ptr: usize,
+    list_len: usize,
+    conflicts_ptr: usize,
+    conflicts_len: usize,
+    mods: u8,
+    starred_only: bool,
+    fav_gen: u64,
+    layout_gen: u64,
+    heat: bool,
+    usage_gen: u64,
+    range: crate::usage::Range,
+    used_total: u32,
+    used_triggers: usize,
+    lang: crate::i18n::Lang,
+}
+
+struct KeyboardGridCache {
+    key: KeyboardGridKey,
+    presses: HashMap<String, u32>,
+    total_presses: u32,
+    most_presses: u32,
+    kind_by_key: HashMap<String, Kind>,
+    on_key: HashMap<String, Vec<usize>>,
+    owner_count: HashMap<String, usize>,
+    key_rows: Vec<Vec<(String, String, f32)>>,
+    solo: Vec<usize>,
+}
+
+#[derive(PartialEq, Eq)]
+struct KeyboardMatchesKey {
+    scan_gen: u64,
+    list_ptr: usize,
+    list_len: usize,
+    apps_ptr: usize,
+    apps_len: usize,
+    mods: u8,
+    selected: Option<String>,
+    starred_only: bool,
+    fav_gen: u64,
+    lang: crate::i18n::Lang,
+}
+
+struct AppMatchGroup {
+    app: String,
+    bundle: Option<String>,
+    items: Vec<(usize, bool)>,
+}
+
+struct KeyboardMatchesCache {
+    key: KeyboardMatchesKey,
+    groups: Vec<AppMatchGroup>,
+    total_count: usize,
+}
+
 #[derive(Default)]
 pub struct KeyboardMap {
     /// Modifiers selected by clicking or by a completed shortcut.
@@ -30,6 +87,10 @@ pub struct KeyboardMap {
     held_modifiers: u8,
     /// Per-scan cache of remappable active conflicts for the selected free key (`(scan_gen, trigger, results)`).
     free_remap_cache: Option<(u64, Trigger, Vec<(Shortcut, Kind)>)>,
+    /// Memoized per-key status/usage/layout maps for the keyboard drawing.
+    grid_cache: Option<KeyboardGridCache>,
+    /// Memoized right-pane shortcut groups with precomputed `can_remap`.
+    matches_cache: Option<KeyboardMatchesCache>,
 }
 
 /// What a key is used for with the current modifier keys; it picks the key's colors.
@@ -185,50 +246,7 @@ impl KeyboardMap {
     ) -> Option<KeyboardAction> {
         let t = th();
         let held = crate::hotkey::current_mods() | input_modifiers(ui.input(|i| i.modifiers));
-        let mods = self.locked | held;
-        let heat = self.heat;
-
-        // Presses per key: for exactly these modifier keys, or for all combinations when none is selected.
-        let mut presses: HashMap<&str, u32> = HashMap::new();
-        if heat {
-            for (tr, n) in &used.by_trigger {
-                if let Trigger::Combo { mods: m, key } = tr {
-                    if mods == 0 || *m == mods {
-                        *presses.entry(key.as_str()).or_default() += n;
-                    }
-                }
-            }
-        }
-        let most = presses.values().copied().max().unwrap_or(0);
-
-        // Worst conflict per trigger.
-        let mut kind: HashMap<&Trigger, Kind> = HashMap::new();
-        for c in conflicts {
-            let e = kind.entry(&c.trigger).or_insert(c.kind);
-            if c.kind < *e {
-                *e = c.kind;
-            }
-        }
-        // Shortcuts on each key for exactly these modifiers (including optional-modifier chords).
-        let mut on_key: HashMap<String, Vec<&Shortcut>> = HashMap::new();
-        for s in list.iter().filter(|s| s.enabled && s.scope != Scope::Mode) {
-            if self.starred_only && !crate::favorites::is_starred(s) {
-                continue;
-            }
-            if (s.modifiers.optional_left | s.modifiers.optional_right) != 0 {
-                for chord in s.modifiers.chords(&s.trigger) {
-                    if let Trigger::Combo { mods: m, key } = chord
-                        && m == mods
-                    {
-                        on_key.entry(key).or_default().push(s);
-                    }
-                }
-            } else if let Trigger::Combo { mods: m, key } = &s.trigger
-                && *m == mods
-            {
-                on_key.entry(key.clone()).or_default().push(s);
-            }
-        }
+        let mut mods = self.locked | held;
 
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(tr::hold_modifiers()).color(t.text2))
@@ -273,6 +291,128 @@ impl KeyboardMap {
         });
         ui.add_space(4.0);
 
+        // Recompute derived masks after toolbar controls so `grid_cache` and `matches_cache`
+        // always see the exact same `(mods, starred_only, heat)` snapshot.
+        mods = self.locked | held;
+        let heat = self.heat;
+        let fav_gen = if self.starred_only { crate::favorites::generation() } else { 0 };
+        let grid_key = KeyboardGridKey {
+            scan_gen,
+            list_ptr: list.as_ptr() as usize,
+            list_len: list.len(),
+            conflicts_ptr: conflicts.as_ptr() as usize,
+            conflicts_len: conflicts.len(),
+            mods,
+            starred_only: self.starred_only,
+            fav_gen,
+            layout_gen: crate::layout::generation(),
+            heat,
+            usage_gen: if heat { crate::usage::generation() } else { 0 },
+            range: if heat { usev.range } else { crate::usage::Range::All },
+            used_total: if heat { used.total } else { 0 },
+            used_triggers: if heat { used.by_trigger.len() } else { 0 },
+            lang: crate::i18n::lang(),
+        };
+        if self.grid_cache.as_ref().is_none_or(|c| c.key != grid_key) {
+            // Presses per key: for exactly these modifier keys, or for all combinations when none is selected.
+            let mut presses: HashMap<String, u32> = HashMap::new();
+            let mut total_presses = 0u32;
+            if heat {
+                for (tr, n) in &used.by_trigger {
+                    if let Trigger::Combo { mods: m, key } = tr
+                        && (mods == 0 || *m == mods)
+                    {
+                        *presses.entry(key.clone()).or_default() += n;
+                        total_presses += n;
+                    }
+                }
+            }
+            let most_presses = presses.values().copied().max().unwrap_or(0);
+
+            // Worst conflict per key for these modifiers.
+            let mut kind_by_key: HashMap<String, Kind> = HashMap::new();
+            for c in conflicts {
+                if let Trigger::Combo { mods: m, key } = &c.trigger
+                    && *m == mods
+                {
+                    let e = kind_by_key.entry(key.clone()).or_insert(c.kind);
+                    if c.kind < *e {
+                        *e = c.kind;
+                    }
+                }
+            }
+            // Shortcuts on each key for exactly these modifiers (including optional-modifier chords).
+            let mut on_key: HashMap<String, Vec<usize>> = HashMap::new();
+            for (idx, s) in list.iter().enumerate() {
+                if !s.enabled || s.scope == Scope::Mode {
+                    continue;
+                }
+                if self.starred_only && !crate::favorites::is_starred(s) {
+                    continue;
+                }
+                if (s.modifiers.optional_left | s.modifiers.optional_right) != 0 {
+                    for chord in s.modifiers.chords(&s.trigger) {
+                        if let Trigger::Combo { mods: m, key } = chord
+                            && m == mods
+                        {
+                            on_key.entry(key).or_default().push(idx);
+                        }
+                    }
+                } else if let Trigger::Combo { mods: m, key } = &s.trigger
+                    && *m == mods
+                {
+                    on_key.entry(key.clone()).or_default().push(idx);
+                }
+            }
+            let owner_count: HashMap<String, usize> = on_key
+                .iter()
+                .map(|(k, idxs)| {
+                    let owners: HashSet<String> = idxs.iter().map(|&i| list[i].owner()).collect();
+                    (k.clone(), owners.len())
+                })
+                .collect();
+            let key_rows = crate::layout::with_active(|active| {
+                ANSI_ROWS
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .map(|&(label, name, w)| {
+                                let label = if name == "Space" { tr::space_key() } else { label };
+                                let typed = crate::layout::key_on_us_position(name, active);
+                                if typed == name {
+                                    (label.to_string(), name.to_string(), w)
+                                } else {
+                                    (typed.clone(), typed, w)
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect()
+            });
+            let solo = if mods != 0 {
+                list.iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.enabled && s.trigger.bare_modifier().is_some_and(|m| m & mods != 0))
+                    .map(|(i, _)| i)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            self.grid_cache = Some(KeyboardGridCache {
+                key: grid_key,
+                presses,
+                total_presses,
+                most_presses,
+                kind_by_key,
+                on_key,
+                owner_count,
+                key_rows,
+                solo,
+            });
+        }
+        let grid = self.grid_cache.take().unwrap();
+        let most = grid.most_presses;
+
         let width = ui.available_width();
         let height = ui.available_height();
         let gap = 16.0;
@@ -287,10 +427,9 @@ impl KeyboardMap {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         if heat {
-                            let sum: u32 = presses.values().sum();
                             let heading = {
                                 let label = if mods == 0 { tr::all_combinations().to_string() } else { tr::modifier_plus_key(&mod_symbols(mods).join("")) };
-                                tr::presses_on_keys(&label, &crate::theme::num(sum as usize), &presses.len())
+                                tr::presses_on_keys(&label, &crate::theme::num(grid.total_presses as usize), &grid.presses.len())
                             };
                             ui.label(semi(heading).color(t.text));
                             ui.add_space(10.0);
@@ -309,7 +448,7 @@ impl KeyboardMap {
                         if !heat {
                             let heading = {
                                 let label = if mods == 0 { tr::plain_keys().to_string() } else { tr::modifier_plus_key(&mod_symbols(mods).join("")) };
-                                tr::keys_in_use(&label, &on_key.len())
+                                tr::keys_in_use(&label, &grid.on_key.len())
                             };
                             ui.label(semi(heading).color(t.text));
                             ui.add_space(10.0);
@@ -325,26 +464,26 @@ impl KeyboardMap {
                     let room = height - (ui.cursor().top() - left.top()) - 14.0 - row_gaps;
                     let key_h = (unit * 0.9).round().max(36.0).min((room / 6.0).floor().max(22.0));
                     let compact = unit < 36.0 || key_h < 36.0;
-                    for &row in ANSI_ROWS {
+                    for row in &grid.key_rows {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
                             if pad > 0.0 {
                                 ui.add_space(pad - gap);
                             }
-                            for &(label, name, w) in row {
-                                // The drawing is a US keyboard. A character key shows what it types in the layout in use.
-                                let label = if name == "Space" { tr::space_key() } else { label };
-                                let typed = crate::layout::key_on(name);
-                                let (label, name) = if typed == name { (label, name) } else { (typed.as_str(), typed.as_str()) };
-                                let size = egui::vec2(unit * w - gap, key_h);
+                            for (label, name, w) in row {
+                                let label = label.as_str();
+                                let name = name.as_str();
+                                let size = egui::vec2(unit * *w - gap, key_h);
                                 let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
                                 // Room for the selection ring outside the key. Keys sit 5 points apart.
                                 let painter = ui.painter_at(rect.expand(4.0));
                                 let face = egui::Rect::from_min_max(rect.min, rect.max - egui::vec2(0.0, 1.5));
                                 if let Some(bit) = modifier_bit(name) {
                                     let on = mods & bit != 0;
-                                    let name = tr::modifier(&crate::keys::mod_words(bit));
-                                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), on, &name));
+                                    resp.widget_info(|| {
+                                        let mod_name = tr::modifier(&crate::keys::mod_words(bit));
+                                        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), on, mod_name)
+                                    });
                                     let color = match bit {
                                         CTRL => t.ctrl,
                                         OPT => t.opt,
@@ -362,35 +501,37 @@ impl KeyboardMap {
                                     }
                                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                         self.locked ^= bit;
-                                    self.selected = None;
+                                        self.selected = None;
                                     }
                                     continue;
                                 }
-                                let users = on_key.get(name).cloned().unwrap_or_default();
-                                let owners: HashSet<String> = users.iter().map(|s| s.owner()).collect();
-                                let trig = Trigger::Combo { mods, key: name.to_string() };
+                                let users = grid.on_key.get(name).map(Vec::as_slice).unwrap_or(&[]);
+                                let owners_len = grid.owner_count.get(name).copied().unwrap_or(0);
                                 let usage = if users.is_empty() {
                                     Use::Free
                                 } else {
-                                    match kind.get(&trig) {
+                                    match grid.kind_by_key.get(name) {
                                         Some(Kind::Clash) => Use::Clash,
                                         Some(Kind::Blocks) => Use::Blocks,
                                         Some(Kind::Shared) | Some(Kind::SameModifier) => Use::Shared,
-                                        _ => Use::Apps(owners.len()),
+                                        _ => Use::Apps(owners_len),
                                     }
                                 };
-                                let pressed = presses.get(name).copied().unwrap_or(0);
+                                let pressed = grid.presses.get(name).copied().unwrap_or(0);
                                 let (fill, line) = if heat { crate::use_tab::heat_colors(t, crate::use_tab::heat_level(pressed, most)) } else { key_colors(t, usage) };
                                 let selected = self.selected.as_deref() == Some(name);
-                                let status = match usage {
-                                    Use::Free => tr::free(),
-                                    Use::Apps(_) => tr::used_inside_app(),
-                                    Use::Shared => tr::shared_status(),
-                                    Use::Blocks => tr::blocked_status(),
-                                    Use::Clash => tr::clash_status(),
-                                };
-                                let accessible = tr::key_summary(&crate::keys::spoken_trigger(&trig), &owners.len(), &status, &pressed);
-                                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, &accessible));
+                                resp.widget_info(|| {
+                                    let status = match usage {
+                                        Use::Free => tr::free(),
+                                        Use::Apps(_) => tr::used_inside_app(),
+                                        Use::Shared => tr::shared_status(),
+                                        Use::Blocks => tr::blocked_status(),
+                                        Use::Clash => tr::clash_status(),
+                                    };
+                                    let trig = Trigger::Combo { mods, key: name.to_string() };
+                                    let accessible = tr::key_summary(&crate::keys::spoken_trigger(&trig), &owners_len, &status, &pressed);
+                                    egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, accessible)
+                                });
                                 // Preserve the status outline when drawing hover, selection, and focus.
                                 let width = if resp.hovered() { 2.0 } else { 1.0 };
                                 painter.rect_filled(face.translate(egui::vec2(0.0, 1.5)), 7.0, t.keycap_edge);
@@ -409,7 +550,7 @@ impl KeyboardMap {
                                 }
                                 // The small number: presses in the Use colors, apps in the Status colors.
                                 // It uses the label color: text2 drops under 4.5:1 on the strongest fills.
-                                let small = if heat { pressed as usize } else { owners.len() };
+                                let small = if heat { pressed as usize } else { owners_len };
                                 if small > 0 && !compact {
                                     painter.text(
                                         face.right_bottom() - egui::vec2(7.0, 5.0),
@@ -446,7 +587,8 @@ impl KeyboardMap {
                                     if users.is_empty() {
                                         ui.label(tr::free_description());
                                     }
-                                    for s in users.iter().take(10) {
+                                    for &idx in users.iter().take(10) {
+                                        let s = &list[idx];
                                         ui.label(format!("{} — {}", s.app, s.display_action()));
                                     }
                                     if users.len() > 10 {
@@ -514,22 +656,17 @@ impl KeyboardMap {
                     });
 
                     // Modifier used by itself (double-tap / hold), for the held modifier.
-                    if mods != 0 {
-                        let solo: Vec<&Shortcut> = list
-                            .iter()
-                            .filter(|s| s.enabled && s.trigger.bare_modifier().is_some_and(|m| m & mods != 0))
-                            .collect();
-                        if !solo.is_empty() {
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(tr::by_itself()).color(t.muted).size(12.5));
-                                for s in solo {
-                                    keycaps(ui, &s.trigger, 11.0);
-                                    ui.label(RichText::new(format!("{} — {}", s.app, s.display_action())).color(t.text2).size(12.5));
-                                    ui.add_space(10.0);
-                                }
-                            });
-                        }
+                    if !grid.solo.is_empty() {
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(tr::by_itself()).color(t.muted).size(12.5));
+                            for &idx in &grid.solo {
+                                let s = &list[idx];
+                                keycaps(ui, &s.trigger, 11.0);
+                                ui.label(RichText::new(format!("{} — {}", s.app, s.display_action())).color(t.text2).size(12.5));
+                                ui.add_space(10.0);
+                            }
+                        });
                     }
                 });
             });
@@ -537,9 +674,12 @@ impl KeyboardMap {
         let mut action = None;
         ui.scope_builder(egui::UiBuilder::new().id_salt("shortcut-pane").max_rect(right), |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(right));
-            action = self.show_matches(ui, mods, &on_key, list, active_conflicts, apps, sandbox_cache, scan_gen);
+            action = self.show_matches(ui, mods, &grid.on_key, list, active_conflicts, apps, sandbox_cache, scan_gen);
         });
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(if held != 0 { 60 } else { 250 }));
+        self.grid_cache = Some(grid);
+        if held != 0 {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+        }
         action
     }
 
@@ -548,7 +688,7 @@ impl KeyboardMap {
         &mut self,
         ui: &mut egui::Ui,
         mods: u8,
-        on_key: &HashMap<String, Vec<&Shortcut>>,
+        on_key: &HashMap<String, Vec<usize>>,
         list: &[Shortcut],
         conflicts: &[Conflict],
         apps: &[AppInfo],
@@ -557,17 +697,51 @@ impl KeyboardMap {
     ) -> Option<KeyboardAction> {
         let t = th();
         let mut action = None;
-        let menus = crate::remap::MenuAccess::with_cache(apps, sandbox_cache);
-        // The matching shortcuts, by app.
-        let mut by_app: BTreeMap<String, Vec<&Shortcut>> = BTreeMap::new();
-        for (k, v) in on_key {
-            if self.selected.as_deref().is_some_and(|sel| sel != k) {
-                continue;
+        let fav_gen = if self.starred_only { crate::favorites::generation() } else { 0 };
+        let matches_key = KeyboardMatchesKey {
+            scan_gen,
+            list_ptr: list.as_ptr() as usize,
+            list_len: list.len(),
+            apps_ptr: apps.as_ptr() as usize,
+            apps_len: apps.len(),
+            mods,
+            selected: self.selected.clone(),
+            starred_only: self.starred_only,
+            fav_gen,
+            lang: crate::i18n::lang(),
+        };
+        if self.matches_cache.as_ref().is_none_or(|c| c.key != matches_key) {
+            let menus = crate::remap::MenuAccess::with_cache(apps, sandbox_cache);
+            let mut by_app: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for (k, v) in on_key {
+                if self.selected.as_deref().is_some_and(|sel| sel != k) {
+                    continue;
+                }
+                for &idx in v {
+                    by_app.entry(list[idx].app.clone()).or_default().push(idx);
+                }
             }
-            for s in v {
-                by_app.entry(s.app.clone()).or_default().push(s);
-            }
+            let mut total_count = 0usize;
+            let groups = by_app
+                .into_iter()
+                .map(|(app, mut indices)| {
+                    indices.sort_by(|&a, &b| list[a].trigger.cmp(&list[b].trigger).then_with(|| list[a].action.cmp(&list[b].action)));
+                    let bundle = indices.iter().find_map(|&i| list[i].bundle.clone());
+                    let items: Vec<(usize, bool)> = indices
+                        .into_iter()
+                        .map(|i| (i, crate::remap::writer_for(&list[i], &menus).is_ok()))
+                        .collect();
+                    total_count += items.len();
+                    AppMatchGroup { app, bundle, items }
+                })
+                .collect();
+            self.matches_cache = Some(KeyboardMatchesCache {
+                key: matches_key,
+                groups,
+                total_count,
+            });
         }
+        let matches = self.matches_cache.take().unwrap();
         let title = match &self.selected {
             Some(k) => {
                 tr::apps_using(&mod_symbols(mods).join(""), &key_symbol(k))
@@ -584,8 +758,7 @@ impl KeyboardMap {
                     self.selected = None;
                 }
             });
-            let count: usize = by_app.values().map(Vec::len).sum();
-            let count_text = tr::shortcut_app_counts(&crate::theme::num(count), &by_app.len());
+            let count_text = tr::shortcut_app_counts(&crate::theme::num(matches.total_count), &matches.groups.len());
             ui.label(RichText::new(count_text).size(12.5).color(t.muted));
             ui.add_space(8.0);
             let filter = (mods, self.selected.clone(), self.starred_only);
@@ -595,7 +768,7 @@ impl KeyboardMap {
                 .min_scrolled_height(0.0)
                 .max_height(ui.available_height())
                 .show(ui, |ui| {
-                    if by_app.is_empty() {
+                    if matches.groups.is_empty() {
                         if let Some(sel) = self.selected.clone()
                             && mods != 0
                             && !self.starred_only
@@ -640,9 +813,8 @@ impl KeyboardMap {
                                         let remap_btn = ui
                                             .small_button(tr::remap_here())
                                             .on_hover_text(tr::preview_free_key());
-                                        let spoken = tr::remap_action_to(&s.app, s.display_action(), &trigger_text(&candidate));
                                         ui.ctx().accesskit_node_builder(remap_btn.id, |n| {
-                                            n.set_label(spoken);
+                                            n.set_label(tr::remap_action_to(&s.app, s.display_action(), &trigger_text(&candidate)));
                                         });
                                         if remap_btn.clicked() {
                                             action = Some(KeyboardAction::RemapToFree {
@@ -666,28 +838,28 @@ impl KeyboardMap {
                             );
                         }
                     }
-                    for (app, mut items) in by_app {
-                        items.sort_by(|a, b| a.trigger.cmp(&b.trigger).then_with(|| a.action.cmp(&b.action)));
-                        let bundle = items.iter().find_map(|s| s.bundle.as_deref());
+                    for group in &matches.groups {
                         ui.horizontal(|ui| {
-                            crate::icons::show(ui, bundle, &app, 16.0);
-                            ui.label(overline(&app));
+                            crate::icons::show(ui, group.bundle.as_deref(), &group.app, 16.0);
+                            ui.label(overline(&group.app));
                         });
-                        for s in items {
+                        for &(idx, can_remap) in &group.items {
+                            let s = &list[idx];
                             ui.horizontal_wrapped(|ui| {
                                 crate::panel::star_button(ui, s);
                                 keycaps(ui, &s.trigger, 11.0);
                                 let global = s.scope == Scope::Global;
                                 let text = if global { medium(s.display_action()).color(t.blocks) } else { RichText::new(s.display_action()).color(t.text) };
                                 ui.add(egui::Label::new(text.size(13.0)).wrap())
-                                    .on_hover_text(format!("{} · {}", if global { tr::system_wide() } else { tr::only_here() }, s.display_detail()));
-                                if crate::remap::writer_for(s, &menus).is_ok() {
+                                    .on_hover_ui(|ui| {
+                                        ui.label(format!("{} · {}", if global { tr::system_wide() } else { tr::only_here() }, s.display_detail()));
+                                    });
+                                if can_remap {
                                     let remap_btn = ui
                                         .small_button(tr::remap())
                                         .on_hover_text(tr::preview_remap());
-                                    let spoken = tr::remap_action(&s.app, s.display_action());
                                     ui.ctx().accesskit_node_builder(remap_btn.id, |n| {
-                                        n.set_label(spoken);
+                                        n.set_label(tr::remap_action(&s.app, s.display_action()));
                                     });
                                     if remap_btn.clicked() {
                                         action = Some(KeyboardAction::Remap(s.clone()));
@@ -699,6 +871,7 @@ impl KeyboardMap {
                     }
                 });
         });
+        self.matches_cache = Some(matches);
         action
     }
 }
@@ -1189,5 +1362,140 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn starred_only_toggle_refreshes_right_pane_on_same_frame() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1240.0, 620.0));
+        let item = Shortcut::new("Editor", "Jump To", Trigger::combo(CMD, "J"), Scope::App, Origin::MenuFile);
+        let list = [item];
+        let cache = RefCell::new(HashMap::new());
+        let mut map = KeyboardMap { locked: CMD, selected: Some("J".into()), ..Default::default() };
+
+        let draw = |map: &mut KeyboardMap, events| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = map.show_with_remap(ui, &list, &[], &[], &[], &cache, 1, &mut Default::default(), &Default::default());
+                });
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        // Initial render shows occupied unstarred ⌘J.
+        let initial = draw(&mut map, vec![]);
+        text_rect(&initial, "Jump To");
+        let nodes = initial.platform_output.accesskit_update.unwrap().nodes;
+        let (star_cb, _) = nodes
+            .iter()
+            .find(|(_, n)| n.label().is_some_and(|l| l.contains("Starred only")))
+            .expect("Starred only checkbox");
+        let click_cb = || vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: *star_cb,
+            data: None,
+        })];
+
+        // Toggle Starred only ON -> right pane hides unstarred Jump To.
+        let on_frame = draw(&mut map, click_cb());
+        assert!(map.starred_only);
+        assert!(
+            !on_frame.shapes.iter().any(|s| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text() == "Jump To")),
+            "Unstarred shortcut must not stay visible when Starred only is enabled"
+        );
+
+        // Toggle Starred only OFF -> right pane immediately shows Jump To, NOT "Free across all scanned apps".
+        let off_frame = draw(&mut map, click_cb());
+        assert!(!map.starred_only);
+        text_rect(&off_frame, "Jump To");
+        assert!(
+            !off_frame.shapes.iter().any(|s| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text().contains("Free across all scanned apps"))),
+            "Toggling Starred only back off must restore occupied shortcut, not show Free"
+        );
+    }
+
+    #[test]
+    fn tab_traversal_and_scroll_focus_work_across_26_groups_without_accesskit() {
+        let ctx = egui::Context::default();
+        // AccessKit intentionally stays disabled to ensure keyboard focus does not depend on it.
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 560.0));
+        let list: Vec<Shortcut> = (0..26)
+            .map(|i| {
+                let name = format!("App {:02}", i);
+                Shortcut::new(&name, &format!("Action {:02}", i), Trigger::combo(CMD, "K"), Scope::App, Origin::MenuFile)
+            })
+            .collect();
+        let cache = RefCell::new(HashMap::new());
+        let mut map = KeyboardMap { locked: CMD, ..Default::default() };
+
+        let mut time = 0.0;
+        let mut draw = |events| {
+            time += 0.05;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = map.show_with_remap(ui, &list, &[], &[], &[], &cache, 1, &mut Default::default(), &Default::default());
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+
+        // Warm up 2 frames.
+        draw(vec![]);
+        draw(vec![]);
+
+        let tab_event = || vec![egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+
+        // Traverse full focus ring with Tab; every one of the 26 groups' star buttons must be visited.
+        let mut visited: HashSet<egui::Id> = HashSet::new();
+        let mut first_id = None;
+        for _ in 0..200 {
+            draw(tab_event());
+            if let Some(id) = ctx.memory(|m| m.focused()) {
+                if first_id.is_none() {
+                    first_id = Some(id);
+                } else if Some(id) == first_id && visited.len() > 20 {
+                    break;
+                }
+                visited.insert(id);
+            }
+        }
+        // Toolbar controls (~9) + 78 keyboard keys + 26 group star buttons > 105 focusable widgets.
+        assert!(
+            visited.len() >= 105,
+            "Expected Tab traversal to reach all 26 right-pane groups plus keyboard/toolbar controls, got only {} focus targets",
+            visited.len()
+        );
+
+        // Focus a control in the right pane, scroll the pane, and verify focus is not dropped.
+        let before_scroll_focus = ctx.memory(|m| m.focused()).expect("a widget is focused");
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -600.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(vec![egui::Event::PointerMoved(egui::pos2(720.0, 320.0)), wheel]);
+        draw(vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(before_scroll_focus),
+            "Scrolling must not drop focus from a focused right-pane control"
+        );
     }
 }

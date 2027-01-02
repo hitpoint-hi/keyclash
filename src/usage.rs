@@ -230,17 +230,34 @@ unsafe extern "C" {
     fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
 }
 
-/// The local date of a moment, as "2026-11-09".
-fn day_key(secs: u64) -> String {
+/// The local `(year, month, day)` of a moment.
+fn local_ymd(secs: u64) -> (i32, i32, i32) {
     let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
     let t = secs as i64;
     let tm = unsafe {
         if localtime_r(&t, tm.as_mut_ptr()).is_null() {
-            return "1970-01-01".into();
+            return (1970, 1, 1);
         }
         tm.assume_init()
     };
-    format!("{:04}-{:02}-{:02}", tm.year + 1900, tm.mon + 1, tm.mday)
+    (tm.year + 1900, tm.mon + 1, tm.mday)
+}
+
+/// The local date of a moment, as "2026-11-09".
+fn day_key(secs: u64) -> String {
+    let (y, m, d) = local_ymd(secs);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Local `(year, month, day)` key for the rolling cutoff of `range` at `now_secs` (`None` for `Range::All`).
+pub fn cutoff_day_key(range: Range, now_secs: u64) -> Option<(i32, i32, i32)> {
+    let back = match range {
+        Range::Today => 0,
+        Range::Week => 6,
+        Range::Month => 29,
+        Range::All => return None,
+    };
+    Some(local_ymd(now_secs.saturating_sub(back * 86_400)))
 }
 
 /// "2026-11-09" as "9 Nov 2026".
@@ -273,14 +290,9 @@ pub enum Range {
 
 impl Range {
     /// The first day of the range.
-    fn from_day(self, now: u64) -> Option<String> {
-        let back = match self {
-            Range::Today => 0,
-            Range::Week => 6,
-            Range::Month => 29,
-            Range::All => return None,
-        };
-        Some(day_key(now.saturating_sub(back * 86_400)))
+    pub(crate) fn from_day(self, now: u64) -> Option<String> {
+        let (y, m, d) = cutoff_day_key(self, now)?;
+        Some(format!("{y:04}-{m:02}-{d:02}"))
     }
 }
 
@@ -355,10 +367,14 @@ pub fn clear() {
 
 /// (first day counted, rows in the range).
 pub fn snapshot(range: Range) -> (String, Vec<Row>) {
-    let now = crate::sources::now_secs();
+    snapshot_at(range, crate::sources::now_secs())
+}
+
+/// `(first day counted, rows in the range)` evaluated at `now_secs`.
+pub fn snapshot_at(range: Range, now_secs: u64) -> (String, Vec<Row>) {
     match state().lock() {
-        Ok(g) => (day_key(g.store.since), g.store.rows(range.from_day(now).as_deref())),
-        Err(_) => (day_key(now), Vec::new()),
+        Ok(g) => (day_key(g.store.since), g.store.rows(range.from_day(now_secs).as_deref())),
+        Err(_) => (day_key(now_secs), Vec::new()),
     }
 }
 
