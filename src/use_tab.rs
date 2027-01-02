@@ -37,6 +37,26 @@ pub fn heat_colors(t: &Theme, level: f32) -> (Color32, Color32) {
     (fill, line)
 }
 
+#[derive(PartialEq, Eq)]
+struct UseGroupsKey {
+    count_gen: u64,
+    range: Range,
+    scan_gen: u64,
+    fav_gen: u64,
+    hide_universal: bool,
+    lang: crate::i18n::Lang,
+    list_ptr: usize,
+    list_len: usize,
+}
+
+struct UseGroupsCache {
+    key: UseGroupsKey,
+    groups: Vec<KeyGroup>,
+    universal_presses: u32,
+    max: u32,
+    starred_not_used: Vec<usize>,
+}
+
 pub struct UseView {
     pub range: Range,
     all_used: bool,
@@ -49,11 +69,23 @@ pub struct UseView {
     clear_armed: Option<Instant>,
     /// The report for (count generation, range, scan generation).
     cache: Option<(u64, Range, u64, Arc<Report>, String)>,
+    /// Cached grouped "Most used" and "Starred, not used" rows.
+    groups_cache: Option<UseGroupsCache>,
 }
 
 impl Default for UseView {
     fn default() -> Self {
-        UseView { range: Range::All, all_used: false, hide_universal: false, all_unknown: false, all_ambiguous: false, all_starred: false, clear_armed: None, cache: None }
+        UseView {
+            range: Range::All,
+            all_used: false,
+            hide_universal: false,
+            all_unknown: false,
+            all_ambiguous: false,
+            all_starred: false,
+            clear_armed: None,
+            cache: None,
+            groups_cache: None,
+        }
     }
 }
 
@@ -112,7 +144,18 @@ impl UseView {
             let summary = tr::usage_summary(&num(rep.total as usize), &since_str);
             ui.label(RichText::new(summary).color(t.muted));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let armed = self.clear_armed.is_some_and(|at| at.elapsed().as_secs_f32() < 4.0);
+                let armed = if let Some(at) = self.clear_armed {
+                    let elapsed = at.elapsed().as_secs_f32();
+                    if elapsed < 4.0 {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f32((4.0 - elapsed).max(0.05)));
+                        true
+                    } else {
+                        self.clear_armed = None;
+                        false
+                    }
+                } else {
+                    false
+                };
                 let label = if armed {
                     tr::confirm_clear()
                 } else {
@@ -167,20 +210,35 @@ impl UseView {
             return;
         }
 
+        let count_gen = usage::generation();
+        self.ensure_groups_cache(list, &rep, count_gen, scan_gen);
+
         egui::ScrollArea::vertical().id_salt("use-page").auto_shrink([false, false]).show(ui, |ui| {
-            self.most_used(ui, list, &rep);
+            self.most_used(ui, list);
             ui.add_space(10.0);
             self.ambiguous(ui, apps, &rep);
             ui.add_space(10.0);
             ui.columns(2, |cols| {
-                self.starred_not_used(&mut cols[0], list, &rep);
+                self.starred_not_used(&mut cols[0], list);
                 self.not_in_scan(&mut cols[1], apps, &rep);
             });
         });
     }
 
-    fn most_used(&mut self, ui: &mut egui::Ui, list: &[Shortcut], rep: &Report) {
-        let t = th();
+    fn ensure_groups_cache(&mut self, list: &[Shortcut], rep: &Report, count_gen: u64, scan_gen: u64) {
+        let key = UseGroupsKey {
+            count_gen,
+            range: self.range,
+            scan_gen,
+            fav_gen: crate::favorites::generation(),
+            hide_universal: self.hide_universal,
+            lang: crate::i18n::lang(),
+            list_ptr: list.as_ptr() as usize,
+            list_len: list.len(),
+        };
+        if self.groups_cache.as_ref().is_some_and(|c| c.key == key) {
+            return;
+        }
         // One row per shortcut: the same menu item can be in the list from two sources.
         let mut seen: HashSet<String> = HashSet::new();
         let mut rows: Vec<(usize, u32)> = rep.per_shortcut.iter().copied().enumerate().filter(|(_, n)| *n > 0).collect();
@@ -188,8 +246,54 @@ impl UseView {
         rows.retain(|(i, _)| seen.insert(crate::favorites::key(&list[*i])));
         let all_groups = group_same_keys(list, &rows);
         let universal_presses: u32 = all_groups.iter().filter(|g| is_universal(&list[g.members[0].0].trigger)).map(|g| g.total).sum();
-        let groups: Vec<&KeyGroup> = all_groups.iter().filter(|g| !(self.hide_universal && is_universal(&list[g.members[0].0].trigger))).collect();
+        let groups: Vec<KeyGroup> = if self.hide_universal {
+            all_groups.into_iter().filter(|g| !is_universal(&list[g.members[0].0].trigger)).collect()
+        } else {
+            all_groups
+        };
         let max = groups.first().map(|g| g.total).unwrap_or(1);
+
+        let mut seen_starred: HashSet<String> = HashSet::new();
+        let mut used_keys: HashSet<String> = HashSet::new();
+        for (i, s) in list.iter().enumerate() {
+            if rep.per_shortcut.get(i).copied().unwrap_or(0) > 0 {
+                used_keys.insert(crate::favorites::key(s));
+            }
+        }
+        let mut starred_not_used: Vec<usize> = list
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| crate::favorites::is_starred(s))
+            .filter(|(_, s)| {
+                let k = crate::favorites::key(s);
+                !used_keys.contains(&k) && seen_starred.insert(k)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        starred_not_used.sort_by(|&a, &b| {
+            list[a]
+                .app
+                .to_lowercase()
+                .cmp(&list[b].app.to_lowercase())
+                .then_with(|| list[a].trigger.cmp(&list[b].trigger))
+        });
+        self.groups_cache = Some(UseGroupsCache {
+            key,
+            groups,
+            universal_presses,
+            max,
+            starred_not_used,
+        });
+    }
+
+    fn most_used(&mut self, ui: &mut egui::Ui, list: &[Shortcut]) {
+        let t = th();
+        let Some(cache) = self.groups_cache.as_ref() else { return };
+        let groups = &cache.groups;
+        let universal_presses = cache.universal_presses;
+        let max = cache.max;
+        let mut hide_universal = self.hide_universal;
+        let mut all_used = self.all_used;
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -199,13 +303,13 @@ impl UseView {
                 if universal_presses > 0 {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let hide_label = tr::hide_common(&num(universal_presses as usize));
-                        crate::theme::checkbox(ui, &mut self.hide_universal, RichText::new(hide_label).size(12.5).color(t.text2))
+                        crate::theme::checkbox(ui, &mut hide_universal, RichText::new(hide_label).size(12.5).color(t.text2))
                             .on_hover_text(tr::common_hint());
                     });
                 }
             });
             ui.add_space(6.0);
-            let shown = if self.all_used { groups.len() } else { groups.len().min(SHORT_LIST) };
+            let shown = if all_used { groups.len() } else { groups.len().min(SHORT_LIST) };
             egui::Grid::new("most-used").num_columns(5).spacing([14.0, 5.0]).show(ui, |ui| {
                 for g in groups.iter().take(shown) {
                     let s = &list[g.members[0].0];
@@ -221,11 +325,12 @@ impl UseView {
                     let name = short(&s.display_action(), 60);
                     let text = if wide { medium(name).color(t.blocks) } else { RichText::new(name).color(t.text) };
                     let scope_tip = if wide { tr::system_wide() } else { tr::only_here() };
-                    ui.label(text.size(13.0)).on_hover_text(format!("{scope_tip} · {}", s.display_detail()));
+                    ui.label(text.size(13.0)).on_hover_ui(|ui| {
+                        ui.label(format!("{scope_tip} · {}", s.display_detail()));
+                    });
                     if g.members.len() == 1 {
                         app_name(ui, s.bundle.as_deref(), &s.app);
                     } else {
-                        let apps: Vec<String> = g.members.iter().map(|(i, n)| format!("{} — {}", list[*i].app, num(*n as usize))).collect();
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 3.0;
                             // The icons of the apps with the most presses.
@@ -237,33 +342,25 @@ impl UseView {
                             ui.label(RichText::new(apps_label).size(13.0).color(t.text2));
                         })
                         .response
-                        .on_hover_text(apps.join("\n"));
+                        .on_hover_ui(|ui| {
+                            let apps: Vec<String> = g.members.iter().map(|(i, n)| format!("{} — {}", list[*i].app, num(*n as usize))).collect();
+                            ui.label(apps.join("\n"));
+                        });
                     }
                     ui.end_row();
                 }
             });
-            more_button(ui, &mut self.all_used, groups.len(), shown);
+            more_button(ui, &mut all_used, groups.len(), shown);
         });
+        self.hide_universal = hide_universal;
+        self.all_used = all_used;
     }
 
-    fn starred_not_used(&mut self, ui: &mut egui::Ui, list: &[Shortcut], rep: &Report) {
+    fn starred_not_used(&mut self, ui: &mut egui::Ui, list: &[Shortcut]) {
         let t = th();
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut used: HashSet<String> = HashSet::new();
-        for (i, s) in list.iter().enumerate() {
-            if rep.per_shortcut[i] > 0 {
-                used.insert(crate::favorites::key(s));
-            }
-        }
-        let mut rows: Vec<&Shortcut> = list
-            .iter()
-            .filter(|s| crate::favorites::is_starred(s))
-            .filter(|s| {
-                let k = crate::favorites::key(s);
-                !used.contains(&k) && seen.insert(k)
-            })
-            .collect();
-        rows.sort_by(|a, b| a.app.to_lowercase().cmp(&b.app.to_lowercase()).then_with(|| a.trigger.cmp(&b.trigger)));
+        let Some(cache) = self.groups_cache.as_ref() else { return };
+        let rows = &cache.starred_not_used;
+        let mut all_starred = self.all_starred;
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(semi(tr::ambiguous_stars()).size(15.0).color(t.text));
@@ -285,18 +382,23 @@ impl UseView {
                 );
                 return;
             }
-            let shown = if self.all_starred { rows.len() } else { rows.len().min(SHORT_LIST) };
+            let shown = if all_starred { rows.len() } else { rows.len().min(SHORT_LIST) };
             egui::Grid::new("starred-idle").num_columns(4).spacing([12.0, 5.0]).show(ui, |ui| {
-                for s in rows.iter().take(shown) {
+                for &idx in rows.iter().take(shown) {
+                    let s = &list[idx];
                     crate::panel::star_button(ui, s);
                     keycaps(ui, &s.trigger, 11.0);
-                    ui.label(RichText::new(short(&s.display_action(), 34)).size(13.0).color(t.text)).on_hover_text(s.display_action());
+                    ui.label(RichText::new(short(&s.display_action(), 34)).size(13.0).color(t.text))
+                        .on_hover_ui(|ui| {
+                            ui.label(s.display_action());
+                        });
                     app_name(ui, s.bundle.as_deref(), &s.app);
                     ui.end_row();
                 }
             });
-            more_button(ui, &mut self.all_starred, rows.len(), shown);
+            more_button(ui, &mut all_starred, rows.len(), shown);
         });
+        self.all_starred = all_starred;
     }
 
     fn ambiguous(&mut self, ui: &mut egui::Ui, apps: &[AppInfo], rep: &Report) {
@@ -516,5 +618,34 @@ mod tests {
                 assert!(c >= 4.5, "heat {level} key label (dark={}) has contrast {c:.2}", t.dark);
             }
         }
+    }
+
+    #[test]
+    fn groups_cache_invalidates_on_hide_universal_and_favorites() {
+        let paste = Shortcut::new("Editor", "Paste", Trigger::combo(CMD, "V"), Scope::App, Origin::MenuFile);
+        let tab = Shortcut::new("Editor", "New Tab", Trigger::combo(CMD, "T"), Scope::App, Origin::MenuFile);
+        let unused = Shortcut::new("Editor", "Unused Starred", Trigger::combo(CMD, "U"), Scope::App, Origin::MenuFile);
+        let list = [paste, tab, unused.clone()];
+        let rep = Report {
+            per_shortcut: vec![10, 4, 0],
+            total: 14,
+            ..Default::default()
+        };
+        let mut view = UseView::default();
+        view.ensure_groups_cache(&list, &rep, 1, 1);
+        assert_eq!(view.groups_cache.as_ref().unwrap().groups.len(), 2);
+        assert_eq!(view.groups_cache.as_ref().unwrap().universal_presses, 10);
+        assert!(view.groups_cache.as_ref().unwrap().starred_not_used.is_empty());
+
+        view.hide_universal = true;
+        view.ensure_groups_cache(&list, &rep, 1, 1);
+        assert_eq!(view.groups_cache.as_ref().unwrap().groups.len(), 1);
+
+        crate::favorites::toggle(&unused);
+        view.ensure_groups_cache(&list, &rep, 1, 1);
+        assert_eq!(view.groups_cache.as_ref().unwrap().starred_not_used, vec![2]);
+        crate::favorites::toggle(&unused);
+        view.ensure_groups_cache(&list, &rep, 1, 1);
+        assert!(view.groups_cache.as_ref().unwrap().starred_not_used.is_empty());
     }
 }
