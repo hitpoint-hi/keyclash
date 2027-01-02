@@ -963,7 +963,7 @@ impl AtlasApp {
         let t = th();
         ui.horizontal_wrapped(|ui| {
             custom_only_checkbox(ui, &mut self.custom_only);
-            ui.checkbox(&mut self.include_inactive, tr::include_inactive())
+            theme::checkbox(ui, &mut self.include_inactive, tr::include_inactive())
                 .on_hover_text(tr::inactive_tip());
             if !self.include_inactive {
                 ui.label(RichText::new(tr::active_only()).size(12.5).color(t.muted));
@@ -978,7 +978,7 @@ impl AtlasApp {
                 }
             }
             if self.show_kind[&Kind::Shared] {
-                ui.checkbox(&mut self.hide_standard, RichText::new(tr::hide_standard()).size(12.5).color(t.muted));
+                theme::checkbox(ui, &mut self.hide_standard, RichText::new(tr::hide_standard()).size(12.5).color(t.muted));
             }
             ui.add_space(6.0);
             if ui.button(tr::save_markdown()).on_hover_text(tr::save_conflicts_tip()).clicked() {
@@ -1499,7 +1499,7 @@ impl AtlasApp {
                 ],
             );
             ui.add_space(10.0);
-            ui.checkbox(&mut only_v, RichText::new(tr::only_my_apps()).size(12.5))
+            theme::checkbox(ui, &mut only_v, RichText::new(tr::only_my_apps()).size(12.5))
                 .on_hover_text(tr::my_apps_tip());
             custom_only_checkbox(ui, &mut self.custom_only);
             let rows: Vec<_> = self.data.shortcuts.iter()
@@ -1885,7 +1885,7 @@ impl AtlasApp {
 const MEMBER_GAP: f32 = 10.0;
 const MEMBER_APP: f32 = 150.0;
 const MEMBER_SCOPE: f32 = 120.0;
-const MEMBER_SOURCE: f32 = 120.0;
+const MEMBER_SOURCE: f32 = 136.0;
 const MEMBER_STATUS: f32 = 92.0;
 const MEMBER_FIX: f32 = 166.0;
 const MEMBER_FIXED: f32 = MEMBER_APP + MEMBER_SCOPE + MEMBER_SOURCE + MEMBER_STATUS + MEMBER_FIX + 5.0 * MEMBER_GAP;
@@ -2178,7 +2178,7 @@ fn list_font() -> f32 {
 const LOOKUP_SETTLE_SECS: f32 = 0.6;
 
 fn custom_only_checkbox(ui: &mut egui::Ui, custom_only: &mut bool) -> egui::Response {
-    ui.checkbox(custom_only, RichText::new(tr::custom_only()).size(12.5))
+    theme::checkbox(ui, custom_only, RichText::new(tr::custom_only()).size(12.5))
         .on_hover_text(tr::custom_tip())
 }
 
@@ -4818,5 +4818,44 @@ mod tests {
         });
         out2.textures_delta.clear();
         assert!(!closed_with_popup);
+    }
+
+    #[test]
+    fn german_macos_settings_source_label_is_not_truncated() {
+        let _guard = crate::i18n::with_test_lang(crate::i18n::Lang::De);
+        let dir = tempfile::tempdir().unwrap();
+        let shortcuts = vec![
+            Shortcut::new("macOS", "Minimize", Trigger::combo(CMD, "M"), Scope::Global, Origin::SystemSettings),
+            Shortcut::new("Stickies", "Collapse", Trigger::combo(CMD, "M"), Scope::App, Origin::MenuFile),
+        ];
+        let mut app = test_app(shortcuts, dir.path().join("de-source"));
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx, Some(crate::theme::Pref::Dark));
+        for size in [egui::vec2(1240.0, 820.0), egui::vec2(900.0, 560.0)] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ui| app.draw_main_ui(ui),
+            );
+            out.textures_delta.clear();
+            let mut texts = Vec::new();
+            fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                    _ => {}
+                }
+            }
+            for cs in &out.shapes {
+                collect(&cs.shape, &mut texts);
+            }
+            assert!(
+                texts.iter().any(|t| t == "macOS-Einstellungen"),
+                "expected untruncated 'macOS-Einstellungen' at {size:?}, saw: {:?}",
+                texts.iter().filter(|t| t.contains("macOS-Einstellung")).collect::<Vec<_>>()
+            );
+        }
     }
 }

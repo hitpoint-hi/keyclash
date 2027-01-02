@@ -4,10 +4,10 @@ use crate::i18n::messages as tr;
 use crate::i18n::LanguagePref;
 use crate::launchers::raycast_import::{self, ImportError, RaycastSnapshot};
 use crate::settings::{self, PanelKey};
-use crate::theme::{card, dot, medium, overline, segmented, semi, th};
+use crate::theme::{card, checkbox, dot, medium, overline, segmented, semi, th};
 use crate::updates::{Check, Checker, InstallMethod, InstallStatus, Manifest, Status as UpdateStatus};
 use crate::usage;
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, AtomExt as _, RichText};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use zeroize::{Zeroize, Zeroizing};
@@ -64,12 +64,14 @@ pub fn show(ui: &mut egui::Ui, count: &mut bool, logo: Option<&egui::TextureHand
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(overline(tr::choice()));
-                    ui.checkbox(count, medium(tr::count_label()).size(14.0).color(t.text));
+                    checkbox(ui, count, medium(tr::count_label()).size(14.0).color(t.text));
                     let detail = tr::counter_opt_in(&tr::count_detail());
                     ui.label(RichText::new(detail).size(13.0).color(t.text2));
                 });
                 ui.add_space(14.0);
-                let button = egui::Button::new(semi(tr::start()).size(15.0).color(t.on_accent)).fill(t.accent).min_size(egui::vec2(120.0, 34.0));
+                let button = egui::Button::new(semi(tr::start()).size(15.0).color(t.on_accent).atom_grow(true))
+                    .fill(t.accent)
+                    .min_size(egui::vec2(120.0, 34.0));
                 if ui.add(button).clicked() {
                     start = true;
                 }
@@ -160,7 +162,7 @@ fn update_settings(ui: &mut egui::Ui, s: &settings::Settings, updates: &Checker)
         ui.set_width(ui.available_width());
         ui.label(semi(tr::updates()).size(15.0).color(t.text));
         let mut automatic = s.automatic_update_checks;
-        if ui.checkbox(&mut automatic, tr::automatic_checks()).changed() {
+        if checkbox(ui, &mut automatic, medium(tr::automatic_checks()).size(14.0).color(t.text)).changed() {
             settings::update(|s| s.automatic_update_checks = automatic);
             ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
         }
@@ -402,7 +404,7 @@ fn raycast_import_card(ui: &mut egui::Ui, state: &mut RaycastImportUi, data_dir:
             let enter_submit = can_import
                 && (pw_resp.lost_focus() || path_resp.lost_focus())
                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui.add_enabled(can_import, egui::Button::new(tr::raycast_import()).min_size(egui::vec2(submit_width, 0.0))).clicked()
+            if ui.add_enabled(can_import, egui::Button::new(tr::raycast_import().atom_grow(true)).min_size(egui::vec2(submit_width, 0.0))).clicked()
                 || enter_submit
             {
                 state.start_import(ui.ctx().clone(), data_dir.to_path_buf());
@@ -544,7 +546,7 @@ pub fn settings_content(
             ui.set_width(ui.available_width());
             ui.label(semi(tr::counter()).size(15.0).color(t.text));
             let mut on = s.count_keys;
-            if ui.checkbox(&mut on, medium(tr::count_label()).size(14.0).color(t.text)).changed() {
+            if checkbox(ui, &mut on, medium(tr::count_label()).size(14.0).color(t.text)).changed() {
                 usage::set_paused(!on);
             }
             let detail = tr::counter_location(&tr::count_detail());
@@ -822,5 +824,83 @@ mod tests {
         ctx.memory_mut(|m| m.request_focus(RaycastImportUi::password_widget_id()));
         run_at(&mut control, 6.1, vec![undo_event()]);
         assert!(control.password.is_empty(), "Cmd+Z must not restore cleared password");
+    }
+
+    #[test]
+    fn wide_cta_button_labels_are_centered_and_accessible() {
+        fn find_text_rect(shapes: &[egui::epaint::ClippedShape], wanted: &str) -> Option<egui::Rect> {
+            fn walk(shape: &egui::Shape, wanted: &str) -> Option<egui::Rect> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == wanted => {
+                        Some(t.galley.rect.translate(t.pos.to_vec2()))
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, wanted)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| walk(&cs.shape, wanted))
+        }
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::theme::setup(&ctx, Some(crate::theme::Pref::Dark));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 620.0));
+
+        // 1. Welcome "Start" button (min_size 120x34)
+        let mut count = false;
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    show(ui, &mut count, None);
+                });
+            },
+        );
+        out.textures_delta.clear();
+        let start_node = out
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find_map(|(_, n)| (n.role() == Role::Button && n.label() == Some("Start")).then_some(n))
+            .expect("Start button in AccessKit tree");
+        let start_bounds = start_node.bounds().unwrap();
+        let start_btn_cx = ((start_bounds.x0 + start_bounds.x1) * 0.5) as f32;
+        let start_text = find_text_rect(&out.shapes, "Start").expect("Start text shape");
+        assert!(
+            (start_text.center().x - start_btn_cx).abs() <= 2.0,
+            "Start label not centered: text cx={} vs button cx={start_btn_cx}",
+            start_text.center().x
+        );
+
+        // 2. Raycast "Import" button (min_size 104x0)
+        let dir = tempfile::tempdir().unwrap();
+        let mut import_ui = RaycastImportUi::default();
+        let mut out2 = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    raycast_import_card(ui, &mut import_ui, dir.path());
+                });
+            },
+        );
+        out2.textures_delta.clear();
+        let import_node = out2
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find_map(|(_, n)| (n.role() == Role::Button && n.label() == Some("Import")).then_some(n))
+            .expect("Import button in AccessKit tree");
+        let import_bounds = import_node.bounds().unwrap();
+        let import_btn_cx = ((import_bounds.x0 + import_bounds.x1) * 0.5) as f32;
+        let import_text = find_text_rect(&out2.shapes, "Import").expect("Import text shape");
+        assert!(
+            (import_text.center().x - import_btn_cx).abs() <= 2.0,
+            "Import label not centered: text cx={} vs button cx={import_btn_cx}",
+            import_text.center().x
+        );
     }
 }
