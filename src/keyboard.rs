@@ -252,7 +252,7 @@ impl KeyboardMap {
             }
             ui.add_space(8.0);
             let starred_label = tr::starred_only(&crate::favorites::count());
-            ui.checkbox(&mut self.starred_only, RichText::new(starred_label).size(12.5).color(t.text2));
+            crate::theme::checkbox(ui, &mut self.starred_only, RichText::new(starred_label).size(12.5).color(t.text2));
         });
         ui.add_space(2.0);
         ui.horizontal(|ui| {
@@ -475,6 +475,7 @@ impl KeyboardMap {
 
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
                         for (u, name) in if heat { Vec::new() } else { vec![
                             (Use::Free, tr::free()),
                             (Use::Apps(2), tr::inside_app()),
@@ -483,10 +484,32 @@ impl KeyboardMap {
                             (Use::Clash, tr::clash_label()),
                         ] } {
                             let (fill, line) = key_colors(t, u);
-                            let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                            ui.painter().rect(r, 4.0, fill, Stroke::new(1.0, line), egui::StrokeKind::Inside);
-                            ui.label(RichText::new(name).color(t.muted).size(12.0));
-                            ui.add_space(4.0);
+                            let galley = ui.painter().layout_no_wrap(
+                                name.to_owned(),
+                                egui::FontId::proportional(12.0),
+                                t.muted,
+                            );
+                            let swatch: f32 = 14.0;
+                            let gap: f32 = 6.0;
+                            let height = swatch.max(galley.size().y);
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(swatch + gap + galley.size().x, height),
+                                egui::Sense::hover(),
+                            );
+                            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, name));
+                            if ui.is_rect_visible(rect) {
+                                let p = ui.painter();
+                                let swatch_rect = egui::Rect::from_min_size(
+                                    egui::pos2(rect.left(), rect.center().y - swatch * 0.5),
+                                    egui::vec2(swatch, swatch),
+                                );
+                                p.rect(swatch_rect, 4.0, fill, Stroke::new(1.0, line), egui::StrokeKind::Inside);
+                                p.galley(
+                                    egui::pos2(swatch_rect.right() + gap, rect.center().y - galley.size().y * 0.5),
+                                    galley,
+                                    t.muted,
+                                );
+                            }
                         }
                     });
 
@@ -1107,5 +1130,64 @@ mod tests {
         });
         out4.textures_delta.clear();
         text_rect(&out4, "Move Window");
+    }
+
+    #[test]
+    fn legend_items_wrap_indivisibly_without_clipping_in_french() {
+        let _guard = crate::i18n::with_test_lang(crate::i18n::Lang::Fr);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::theme::setup(&ctx, Some(crate::theme::Pref::Dark));
+        let mut map = KeyboardMap::default();
+        let mut use_view = crate::use_tab::UseView::default();
+        let list = [Shortcut::new("Finder", "New", Trigger::combo(CMD, "N"), Scope::App, Origin::MenuFile)];
+
+        for size in [egui::vec2(1240.0, 620.0), egui::vec2(900.0, 560.0)] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut left_right_edge = 0.0f32;
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(20, 14)))
+                    .show(ui, |ui| {
+                        let w = ui.available_width();
+                        let gap = 14.0;
+                        let kb_w = (w * 0.56).clamp(450.0, 900.0).min(w - gap - 320.0);
+                        left_right_edge = ui.max_rect().left() + kb_w;
+                        map.show(ui, &list, &[], &mut use_view, &Default::default());
+                    });
+            });
+            out.textures_delta.clear();
+            let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+            for label in [
+                tr::free(),
+                tr::inside_app(),
+                tr::shared_description(),
+                tr::global_description(),
+                tr::clash_label(),
+            ] {
+                let (_, node) = nodes
+                    .iter()
+                    .find(|(_, n)| {
+                        n.role() == egui::Role::Label
+                            && (n.label() == Some(label) || n.value() == Some(label))
+                    })
+                    .unwrap_or_else(|| panic!("missing legend item {label:?} at {size:?}"));
+                let b = node.bounds().unwrap();
+                assert!(
+                    b.x0 >= 20.0 && b.x1 <= left_right_edge as f64 && b.x1 > b.x0,
+                    "legend item {label:?} clipped outside keyboard card ({left_right_edge}) at {size:?}: {b:?}"
+                );
+                let text = text_rect(&out, label);
+                assert!(
+                    text.left() >= b.x0 as f32 + 14.0
+                        && text.right() <= left_right_edge + 0.5
+                        && (text.center().y - ((b.y0 + b.y1) * 0.5) as f32).abs() <= 2.0,
+                    "legend item {label:?} swatch/text misaligned or clipped at {size:?}: node={b:?} text={text:?}"
+                );
+            }
+        }
     }
 }

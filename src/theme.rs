@@ -324,6 +324,7 @@ const SCRIPTS: &[Script] = &[
 
 fn system_fonts() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
+    let mut primary_metrics = None;
     // The macOS interface font first: it has weights and the ⌘ ⌥ ⇧ ⌃ symbols.
     for (name, path, fam) in [
         ("sf", "/System/Library/Fonts/SFNS.ttf", egui::FontFamily::Proportional),
@@ -336,6 +337,9 @@ fn system_fonts() -> egui::FontDefinitions {
         if let Ok(bytes) = std::fs::read(path)
             && renderable(&bytes, 0, "áñüßçé")
         {
+            if name == "sf" {
+                primary_metrics = font_metrics_ratio(&bytes, 0);
+            }
             let mut data = egui::FontData::from_owned(bytes);
             // Use the small-text optical size: the default of this file is drawn for headlines.
             if let Some(axis) = data.variation_axes().iter().find(|a| a.tag.to_string() == "opsz") {
@@ -348,7 +352,8 @@ fn system_fonts() -> egui::FontDefinitions {
         }
     }
     for script in SCRIPTS {
-        if let Some(data) = load_script(script) {
+        if let Some(mut data) = load_script(script) {
+            apply_baseline_tweak(&mut data, primary_metrics);
             fonts.font_data.insert(script.id.into(), Arc::new(data));
         }
     }
@@ -359,12 +364,55 @@ fn system_fonts() -> egui::FontDefinitions {
         if let Ok(bytes) = std::fs::read(format!("/System/Library/Fonts/{file}"))
             && renderable(&bytes, 0, "")
         {
-            fonts
-                .font_data
-                .insert(id.into(), Arc::new(egui::FontData::from_owned(bytes)));
+            let mut data = egui::FontData::from_owned(bytes);
+            if id == "symbols" {
+                apply_baseline_tweak(&mut data, primary_metrics);
+            }
+            fonts.font_data.insert(id.into(), Arc::new(data));
         }
     }
     fonts
+}
+
+/// Normalized vertical metrics (as fractions of `units_per_em`) matching `epaint` / `skrifa`.
+#[derive(Clone, Copy, Debug)]
+struct FontMetricsRatio {
+    ascender: f32,
+    row_height: f32,
+}
+
+fn font_metrics_ratio(bytes: &[u8], index: u32) -> Option<FontMetricsRatio> {
+    let face = ttf_parser::Face::parse(bytes, index).ok()?;
+    let upm = f32::from(face.units_per_em());
+    if upm <= 0.0 {
+        return None;
+    }
+    let asc = f32::from(face.ascender()) / upm;
+    let desc = f32::from(face.descender()) / upm;
+    let gap = f32::from(face.line_gap()) / upm;
+    let row = asc - desc + gap;
+    (asc.is_finite() && row.is_finite() && row > 0.0).then_some(FontMetricsRatio {
+        ascender: asc,
+        row_height: row,
+    })
+}
+
+/// Compute `FontTweak::y_offset_factor` so a fallback face shares the primary face's baseline.
+///
+/// In `epaint`, primary glyphs sit at `primary.ascender`, whereas fallback glyphs sit at
+/// `fallback.ascender + 0.5 * (primary.row_height - fallback.row_height) + y_offset_factor`.
+/// A positive `y_offset_factor` shifts glyphs downwards.
+fn baseline_y_offset_factor(primary: FontMetricsRatio, fallback: FontMetricsRatio) -> f32 {
+    let shift = (primary.ascender - fallback.ascender) - 0.5 * (primary.row_height - fallback.row_height);
+    if shift.is_finite() { shift.clamp(-0.35, 0.35) } else { 0.0 }
+}
+
+fn apply_baseline_tweak(data: &mut egui::FontData, primary: Option<FontMetricsRatio>) {
+    if let Some(primary) = primary
+        && let Some(fallback) = font_metrics_ratio((*data.font).as_ref(), data.index)
+    {
+        data.tweak.y_offset_factor = baseline_y_offset_factor(primary, fallback);
+    }
 }
 
 /// The same Han code point can have different outlines by region. Prefer the
@@ -644,6 +692,118 @@ pub fn focus_ring(ui: &egui::Ui, response: &egui::Response, radius: u8) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CheckboxColors {
+    pub fill: Color32,
+    pub stroke: Color32,
+    pub check: Color32,
+    pub text: Color32,
+}
+
+/// Colors for Keyclash's WCAG 1.4.11-compliant checkbox in Light and Dark mode.
+/// Unchecked borders keep >= 3:1 contrast against both `bg` and `card`;
+/// checked fills keep >= 3:1 against `bg`/`card` and >= 4.5:1 under the checkmark.
+pub(crate) fn checkbox_colors(t: &Theme, checked: bool, hovered: bool, active: bool) -> CheckboxColors {
+    let text = if hovered || active { t.text } else { t.text2 };
+    if checked {
+        let fill = if active {
+            mix(t.accent, t.text, 0.20)
+        } else if hovered {
+            mix(t.accent, t.text, 0.12)
+        } else {
+            t.accent
+        };
+        CheckboxColors { fill, stroke: fill, check: t.on_accent, text }
+    } else if active {
+        CheckboxColors { fill: mix(t.field, t.accent, 0.14), stroke: t.accent, check: t.on_accent, text }
+    } else if hovered {
+        CheckboxColors { fill: t.field, stroke: t.accent, check: t.on_accent, text }
+    } else {
+        CheckboxColors { fill: t.field, stroke: t.key_line, check: t.on_accent, text }
+    }
+}
+
+/// A checkbox with WCAG 1.4.11-compliant contrast in both Light and Dark themes.
+/// Preserves `egui::Checkbox` layout, keyboard activation, and AccessKit `Role::CheckBox` semantics.
+pub fn checkbox<'a>(ui: &mut egui::Ui, checked: &mut bool, text: impl egui::IntoAtoms<'a>) -> egui::Response {
+    let t = th();
+    let spacing = ui.spacing();
+    let box_size = spacing.icon_width;
+    let check_size = spacing.icon_width_inner;
+    let min_h = spacing.interact_size.y.max(box_size);
+    let gap = spacing.icon_spacing;
+    let corner_radius = CornerRadius::same((0.3 * box_size).round() as u8);
+
+    let mut atoms = text.into_atoms();
+    let rect_id = egui::IdSalt::new("checkbox_icon");
+    atoms.push_left(egui::Atom::custom(rect_id, egui::vec2(box_size, min_h)));
+    let label = atoms.text().map(String::from);
+
+    let layout = egui::WidgetAtom::new(atoms)
+        .sense(egui::Sense::click())
+        .fallback_gap(gap)
+        .fallback_font(egui::TextStyle::Body)
+        .fallback_text_color(t.text2)
+        .min_size(egui::vec2(min_h, min_h));
+    let mut prepared = layout.allocate(ui);
+
+    if prepared.response.clicked() {
+        *checked = !*checked;
+        prepared.response.mark_changed();
+    }
+    prepared.response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::CheckBox,
+            ui.is_enabled(),
+            *checked,
+            label.as_deref().unwrap_or(""),
+        )
+    });
+
+    if ui.is_rect_visible(prepared.response.rect) {
+        let hovered = prepared.response.hovered();
+        let active = prepared.response.is_pointer_button_down_on();
+        let colors = checkbox_colors(t, *checked, hovered, active);
+        let response = prepared.paint(ui);
+        if let Some(rect) = response.rect(rect_id) {
+            let box_rect = egui::Rect::from_center_size(
+                egui::pos2(rect.left() + box_size * 0.5, rect.center().y),
+                egui::vec2(box_size, box_size),
+            );
+            let stroke_w = if !*checked && (hovered || active) { 1.5 } else { 1.0 };
+            ui.painter().rect(
+                box_rect,
+                corner_radius,
+                colors.fill,
+                Stroke::new(stroke_w, colors.stroke),
+                StrokeKind::Inside,
+            );
+            if *checked {
+                let small = egui::Rect::from_center_size(box_rect.center(), egui::vec2(check_size, check_size));
+                ui.painter().add(egui::Shape::line(
+                    vec![
+                        egui::pos2(small.left(), small.center().y + 0.5),
+                        egui::pos2(small.left() + small.width() * 0.38, small.bottom() - 0.5),
+                        egui::pos2(small.right(), small.top() + 0.5),
+                    ],
+                    Stroke::new(1.8, colors.check),
+                ));
+            }
+            if response.response.has_focus() {
+                ui.painter().rect_stroke(
+                    box_rect.expand(2.0),
+                    CornerRadius::same(corner_radius.nw.saturating_add(1)),
+                    Stroke::new(2.0, t.accent),
+                    StrokeKind::Outside,
+                );
+            }
+        }
+        response.response
+    } else {
+        prepared.response
+    }
+}
+
 /// A filter chip with a colored dot. Returns true when clicked.
 pub fn chip(ui: &mut egui::Ui, on: bool, text: &str, color: Color32) -> egui::Response {
     let t = th();
@@ -890,6 +1050,71 @@ mod tests {
             std::fs::read("/System/Library/PrivateFrameworks/FontServices.framework/Resources/Reserved/PingFangUI.ttc")
         {
             assert!(!renderable(&bytes, 0, "設定"));
+        }
+    }
+
+    #[test]
+    fn checkbox_contrast_meets_wcag_in_both_themes() {
+        for t in [&DARK, &LIGHT] {
+            let unchecked_inactive = checkbox_colors(t, false, false, false);
+            for (name, bg) in [("bg", t.bg), ("card", t.card), ("field", t.field)] {
+                let c = contrast(unchecked_inactive.stroke, bg);
+                assert!(
+                    c >= 3.0,
+                    "unchecked inactive border on {name} (dark={}) has contrast {c:.2}, need >= 3.0",
+                    t.dark
+                );
+            }
+            for (state, hovered, active) in [("hovered", true, false), ("active", false, true)] {
+                let unchecked = checkbox_colors(t, false, hovered, active);
+                for (name, bg) in [("bg", t.bg), ("card", t.card)] {
+                    let c = contrast(unchecked.stroke, bg);
+                    assert!(
+                        c >= 3.0,
+                        "unchecked {state} border on {name} (dark={}) has contrast {c:.2}, need >= 3.0",
+                        t.dark
+                    );
+                }
+            }
+            for (state, hovered, active) in [("inactive", false, false), ("hovered", true, false), ("active", false, true)] {
+                let checked = checkbox_colors(t, true, hovered, active);
+                for (name, bg) in [("bg", t.bg), ("card", t.card)] {
+                    let box_c = contrast(checked.fill, bg);
+                    assert!(
+                        box_c >= 3.0,
+                        "checked {state} box on {name} (dark={}) has contrast {box_c:.2}, need >= 3.0",
+                        t.dark
+                    );
+                }
+                let mark_c = contrast(checked.check, checked.fill);
+                assert!(
+                    mark_c >= 4.5,
+                    "checked {state} checkmark (dark={}) has contrast {mark_c:.2}, need >= 4.5",
+                    t.dark
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fallback_font_baseline_tweaks_are_deterministic_and_bounded() {
+        let first = system_fonts();
+        let second = system_fonts();
+        for id in ["sf", "sf-mono"] {
+            let f1 = first.font_data.get(id).unwrap_or_else(|| panic!("missing {id}"));
+            assert_eq!(f1.tweak.y_offset_factor, 0.0, "{id} should keep zero y_offset_factor");
+        }
+        for id in ["sc", "tc", "ja", "ko", "symbols"] {
+            let f1 = first.font_data.get(id).unwrap_or_else(|| panic!("missing {id}"));
+            let f2 = second.font_data.get(id).unwrap_or_else(|| panic!("missing {id}"));
+            let y1 = f1.tweak.y_offset_factor;
+            let y2 = f2.tweak.y_offset_factor;
+            assert_eq!(y1, y2, "{id} y_offset_factor must be deterministic");
+            assert!(
+                y1.is_finite() && (0.0..=0.35).contains(&y1) && y1 > 0.0,
+                "{id} y_offset_factor out of expected positive bounds (0.0..=0.35): {y1}"
+            );
         }
     }
 }

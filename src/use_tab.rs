@@ -199,7 +199,7 @@ impl UseView {
                 if universal_presses > 0 {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let hide_label = tr::hide_common(&num(universal_presses as usize));
-                        ui.checkbox(&mut self.hide_universal, RichText::new(hide_label).size(12.5).color(t.text2))
+                        crate::theme::checkbox(ui, &mut self.hide_universal, RichText::new(hide_label).size(12.5).color(t.text2))
                             .on_hover_text(tr::common_hint());
                     });
                 }
