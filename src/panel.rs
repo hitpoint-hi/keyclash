@@ -1029,8 +1029,8 @@ impl Panel {
         p
     }
 
-    /// The live menu read finished: use it.
-    pub fn poll_live(&mut self) {
+    /// The live menu read finished: use it. Returns `true` when the panel contents or status changed.
+    pub fn poll_live(&mut self) -> bool {
         if let Some(rx) = &self.live_rx {
             match rx.try_recv() {
                 Ok((live, complete, titles)) => {
@@ -1044,7 +1044,7 @@ impl Panel {
                             crate::hotkey::log(&format!("peek live menu read incomplete with 0 shortcuts for {}", self.app.bundle));
                             self.source = PanelSource::Partial;
                         }
-                        return;
+                        return true;
                     }
                     let (bundle, copy) = (self.app.bundle.clone(), live.clone());
                     std::thread::spawn(move || crate::sources::remember_menus(&bundle, copy, complete));
@@ -1057,14 +1057,17 @@ impl Panel {
                     (self.size_hint, self.columns) = self.wanted_size();
                     self.selected = None;
                     self.selected_key = None;
+                    return true;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     crate::hotkey::log(&format!("peek live menu read disconnected for {}", self.app.bundle));
                     self.live_rx = None;
+                    return true;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        false
     }
 
     fn font(&self) -> f32 {

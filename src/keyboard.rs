@@ -67,8 +67,6 @@ struct AppMatchGroup {
     app: String,
     bundle: Option<String>,
     items: Vec<(usize, bool)>,
-    /// Last measured `(avail_w_px, height)` for exact off-screen culling when AccessKit is inactive.
-    measured_h: Option<(i32, f32)>,
 }
 
 struct KeyboardMatchesCache {
@@ -248,7 +246,54 @@ impl KeyboardMap {
     ) -> Option<KeyboardAction> {
         let t = th();
         let held = crate::hotkey::current_mods() | input_modifiers(ui.input(|i| i.modifiers));
-        let mods = self.locked | held;
+        let mut mods = self.locked | held;
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(tr::hold_modifiers()).color(t.text2))
+                .on_hover_text(tr::lock_modifiers());
+            ui.add_space(4.0);
+            for (bit, name, color) in [(CTRL, "⌃  control", t.ctrl), (OPT, "⌥  option", t.opt), (SHIFT, "⇧  shift", t.shift), (CMD, "⌘  command", t.cmd), (FN, "fn", t.fnk)] {
+                if chip(ui, mods & bit != 0, name, color).clicked() {
+                    self.locked ^= bit;
+                    self.selected = None;
+                }
+            }
+            if (self.locked != 0 || self.selected.is_some()) && ui.add(egui::Button::new(RichText::new(tr::clear()).size(12.5)).small()).clicked() {
+                self.locked = 0;
+                self.selected = None;
+            }
+            if let Some(layout) = crate::layout::active_name() {
+                ui.add_space(4.0);
+                let layout_label = tr::layout(&layout);
+                ui.label(RichText::new(layout_label).size(12.5).color(t.muted))
+                    .on_hover_text(tr::layout_hint());
+            }
+            ui.add_space(8.0);
+            let starred_label = tr::starred_only(&crate::favorites::count());
+            crate::theme::checkbox(ui, &mut self.starred_only, RichText::new(starred_label).size(12.5).color(t.text2));
+        });
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr::colors()).size(12.5).color(t.muted));
+            crate::theme::segmented(
+                ui,
+                &mut self.heat,
+                &[
+                    (false, tr::status(), tr::status_colors()),
+                    (true, tr::heat_usage(), tr::heat_colors()),
+                ],
+            );
+            if self.heat {
+                ui.add_space(10.0);
+                ui.label(RichText::new(tr::presses_from()).size(12.5).color(t.muted));
+                usev.range_switch(ui);
+            }
+        });
+        ui.add_space(4.0);
+
+        // Recompute derived masks after toolbar controls so `grid_cache` and `matches_cache`
+        // always see the exact same `(mods, starred_only, heat)` snapshot.
+        mods = self.locked | held;
         let heat = self.heat;
         let fav_gen = if self.starred_only { crate::favorites::generation() } else { 0 };
         let grid_key = KeyboardGridKey {
@@ -367,49 +412,6 @@ impl KeyboardMap {
         }
         let grid = self.grid_cache.take().unwrap();
         let most = grid.most_presses;
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(tr::hold_modifiers()).color(t.text2))
-                .on_hover_text(tr::lock_modifiers());
-            ui.add_space(4.0);
-            for (bit, name, color) in [(CTRL, "⌃  control", t.ctrl), (OPT, "⌥  option", t.opt), (SHIFT, "⇧  shift", t.shift), (CMD, "⌘  command", t.cmd), (FN, "fn", t.fnk)] {
-                if chip(ui, mods & bit != 0, name, color).clicked() {
-                    self.locked ^= bit;
-                    self.selected = None;
-                }
-            }
-            if (self.locked != 0 || self.selected.is_some()) && ui.add(egui::Button::new(RichText::new(tr::clear()).size(12.5)).small()).clicked() {
-                self.locked = 0;
-                self.selected = None;
-            }
-            if let Some(layout) = crate::layout::active_name() {
-                ui.add_space(4.0);
-                let layout_label = tr::layout(&layout);
-                ui.label(RichText::new(layout_label).size(12.5).color(t.muted))
-                    .on_hover_text(tr::layout_hint());
-            }
-            ui.add_space(8.0);
-            let starred_label = tr::starred_only(&crate::favorites::count());
-            crate::theme::checkbox(ui, &mut self.starred_only, RichText::new(starred_label).size(12.5).color(t.text2));
-        });
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(tr::colors()).size(12.5).color(t.muted));
-            crate::theme::segmented(
-                ui,
-                &mut self.heat,
-                &[
-                    (false, tr::status(), tr::status_colors()),
-                    (true, tr::heat_usage(), tr::heat_colors()),
-                ],
-            );
-            if self.heat {
-                ui.add_space(10.0);
-                ui.label(RichText::new(tr::presses_from()).size(12.5).color(t.muted));
-                usev.range_switch(ui);
-            }
-        });
-        ui.add_space(4.0);
 
         let width = ui.available_width();
         let height = ui.available_height();
@@ -730,7 +732,7 @@ impl KeyboardMap {
                         .map(|i| (i, crate::remap::writer_for(&list[i], &menus).is_ok()))
                         .collect();
                     total_count += items.len();
-                    AppMatchGroup { app, bundle, items, measured_h: None }
+                    AppMatchGroup { app, bundle, items }
                 })
                 .collect();
             self.matches_cache = Some(KeyboardMatchesCache {
@@ -739,8 +741,7 @@ impl KeyboardMap {
                 total_count,
             });
         }
-        let mut matches = self.matches_cache.take().unwrap();
-        let accesskit_enabled = ui.ctx().has_accesskit_node(egui::accesskit_root_id());
+        let matches = self.matches_cache.take().unwrap();
         let title = match &self.selected {
             Some(k) => {
                 tr::apps_using(&mod_symbols(mods).join(""), &key_symbol(k))
@@ -837,20 +838,7 @@ impl KeyboardMap {
                             );
                         }
                     }
-                    for group in &mut matches.groups {
-                        let avail_w = ui.available_width();
-                        let width_key = avail_w.round() as i32;
-                        let top = ui.cursor().top();
-                        let clip = ui.clip_rect();
-                        if !accesskit_enabled
-                            && let Some((w, h)) = group.measured_h
-                            && w == width_key
-                            && (top + h < clip.top() - 200.0 || top > clip.bottom() + 200.0)
-                        {
-                            ui.allocate_space(egui::vec2(avail_w, h));
-                            continue;
-                        }
-                        let before = top;
+                    for group in &matches.groups {
                         ui.horizontal(|ui| {
                             crate::icons::show(ui, group.bundle.as_deref(), &group.app, 16.0);
                             ui.label(overline(&group.app));
@@ -880,8 +868,6 @@ impl KeyboardMap {
                             });
                         }
                         ui.add_space(12.0);
-                        let total_h = (ui.cursor().top() - before - ui.spacing().item_spacing.y).max(0.0);
-                        group.measured_h = Some((width_key, total_h));
                     }
                 });
         });
@@ -1376,5 +1362,140 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn starred_only_toggle_refreshes_right_pane_on_same_frame() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1240.0, 620.0));
+        let item = Shortcut::new("Editor", "Jump To", Trigger::combo(CMD, "J"), Scope::App, Origin::MenuFile);
+        let list = [item];
+        let cache = RefCell::new(HashMap::new());
+        let mut map = KeyboardMap { locked: CMD, selected: Some("J".into()), ..Default::default() };
+
+        let draw = |map: &mut KeyboardMap, events| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = map.show_with_remap(ui, &list, &[], &[], &[], &cache, 1, &mut Default::default(), &Default::default());
+                });
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        // Initial render shows occupied unstarred ⌘J.
+        let initial = draw(&mut map, vec![]);
+        text_rect(&initial, "Jump To");
+        let nodes = initial.platform_output.accesskit_update.unwrap().nodes;
+        let (star_cb, _) = nodes
+            .iter()
+            .find(|(_, n)| n.label().is_some_and(|l| l.contains("Starred only")))
+            .expect("Starred only checkbox");
+        let click_cb = || vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: *star_cb,
+            data: None,
+        })];
+
+        // Toggle Starred only ON -> right pane hides unstarred Jump To.
+        let on_frame = draw(&mut map, click_cb());
+        assert!(map.starred_only);
+        assert!(
+            !on_frame.shapes.iter().any(|s| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text() == "Jump To")),
+            "Unstarred shortcut must not stay visible when Starred only is enabled"
+        );
+
+        // Toggle Starred only OFF -> right pane immediately shows Jump To, NOT "Free across all scanned apps".
+        let off_frame = draw(&mut map, click_cb());
+        assert!(!map.starred_only);
+        text_rect(&off_frame, "Jump To");
+        assert!(
+            !off_frame.shapes.iter().any(|s| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text().contains("Free across all scanned apps"))),
+            "Toggling Starred only back off must restore occupied shortcut, not show Free"
+        );
+    }
+
+    #[test]
+    fn tab_traversal_and_scroll_focus_work_across_26_groups_without_accesskit() {
+        let ctx = egui::Context::default();
+        // AccessKit intentionally stays disabled to ensure keyboard focus does not depend on it.
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 560.0));
+        let list: Vec<Shortcut> = (0..26)
+            .map(|i| {
+                let name = format!("App {:02}", i);
+                Shortcut::new(&name, &format!("Action {:02}", i), Trigger::combo(CMD, "K"), Scope::App, Origin::MenuFile)
+            })
+            .collect();
+        let cache = RefCell::new(HashMap::new());
+        let mut map = KeyboardMap { locked: CMD, ..Default::default() };
+
+        let mut time = 0.0;
+        let mut draw = |events| {
+            time += 0.05;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = map.show_with_remap(ui, &list, &[], &[], &[], &cache, 1, &mut Default::default(), &Default::default());
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+
+        // Warm up 2 frames.
+        draw(vec![]);
+        draw(vec![]);
+
+        let tab_event = || vec![egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+
+        // Traverse full focus ring with Tab; every one of the 26 groups' star buttons must be visited.
+        let mut visited: HashSet<egui::Id> = HashSet::new();
+        let mut first_id = None;
+        for _ in 0..200 {
+            draw(tab_event());
+            if let Some(id) = ctx.memory(|m| m.focused()) {
+                if first_id.is_none() {
+                    first_id = Some(id);
+                } else if Some(id) == first_id && visited.len() > 20 {
+                    break;
+                }
+                visited.insert(id);
+            }
+        }
+        // Toolbar controls (~9) + 78 keyboard keys + 26 group star buttons > 105 focusable widgets.
+        assert!(
+            visited.len() >= 105,
+            "Expected Tab traversal to reach all 26 right-pane groups plus keyboard/toolbar controls, got only {} focus targets",
+            visited.len()
+        );
+
+        // Focus a control in the right pane, scroll the pane, and verify focus is not dropped.
+        let before_scroll_focus = ctx.memory(|m| m.focused()).expect("a widget is focused");
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -600.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(vec![egui::Event::PointerMoved(egui::pos2(720.0, 320.0)), wheel]);
+        draw(vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(before_scroll_focus),
+            "Scrolling must not drop focus from a focused right-pane control"
+        );
     }
 }

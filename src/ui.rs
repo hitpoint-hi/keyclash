@@ -183,6 +183,7 @@ struct AllTabKey {
     sort_col: SortCol,
     sort_desc: bool,
     lang: crate::i18n::Lang,
+    layout_gen: u64,
     uses_month_gen: u64,
 }
 
@@ -214,8 +215,6 @@ struct PreparedConflictCard {
     /// `(free_trigger, Option<target_shortcut_idx>)`.
     free_keys: Vec<(Trigger, Option<usize>)>,
     any_clickable_free: bool,
-    /// Last measured `(avail_w_px, expanded, height)` for exact off-screen culling when AccessKit is inactive.
-    measured_h: Option<(i32, bool, f32)>,
 }
 
 struct ConflictsTabCache {
@@ -246,6 +245,7 @@ struct AppsOwnerKey {
     scan_gen: u64,
     owner: String,
     custom_only: bool,
+    lang: crate::i18n::Lang,
 }
 
 struct AppsOwnerCache {
@@ -999,14 +999,17 @@ impl AtlasApp {
         let ctx = ui.ctx().clone();
         // While the panel shows, check now and then whether permission was given.
         let focused = ui.input(|i| i.focused);
-        if self.screenshot.is_none() && self.last_trust_check.elapsed().as_secs_f32() > 2.0 {
-            self.last_trust_check = std::time::Instant::now();
-            if crate::ax::is_trusted() {
-                self.on_permission_granted(&ctx);
-                return;
+        if self.screenshot.is_none() {
+            if self.last_trust_check.elapsed().as_secs_f32() > 2.0 {
+                self.last_trust_check = std::time::Instant::now();
+                if crate::ax::is_trusted() {
+                    self.on_permission_granted(&ctx);
+                    return;
+                }
             }
-            if focused && crate::hotkey::listener_state() == crate::hotkey::ListenerState::Off {
-                ctx.request_repaint_after(std::time::Duration::from_secs(2));
+            if focused {
+                let left = (2.0 - self.last_trust_check.elapsed().as_secs_f32()).max(0.05);
+                ctx.request_repaint_after(std::time::Duration::from_secs_f32(left));
             }
         }
         let as_app = crate::bundle::running_as_app();
@@ -1183,7 +1186,6 @@ impl AtlasApp {
                     remappable_indices,
                     free_keys,
                     any_clickable_free,
-                    measured_h: None,
                 }
             })
             .collect();
@@ -1225,8 +1227,7 @@ impl AtlasApp {
         ui.add_space(8.0);
         self.refresh_conflict_filters();
         self.ensure_conflicts_cache();
-        let mut cache = self.conflicts_cache.take().unwrap();
-        let accesskit_enabled = ui.ctx().has_accesskit_node(egui::accesskit_root_id());
+        let cache = self.conflicts_cache.take().unwrap();
         let mut remap_event = crate::remap_ui::RemapEvent::None;
         let mut toggle = None;
         let mut action = None;
@@ -1268,25 +1269,11 @@ impl AtlasApp {
                 }
                 return;
             }
-            for prepared in &mut cache.cards {
+            for prepared in &cache.cards {
                 let c = &self.filtered_conflicts[prepared.conflict_idx];
                 let color = t.kind(c.kind);
                 let blocker = prepared.blocker_idx.map(|i| &list[i]);
                 let open = self.expanded.contains(&prepared.grid_key);
-                let avail_w = ui.available_width();
-                let width_key = avail_w.round() as i32;
-                let top = ui.cursor().top();
-                let clip = ui.clip_rect();
-                if !accesskit_enabled
-                    && let Some((w, was_open, h)) = prepared.measured_h
-                    && w == width_key
-                    && was_open == open
-                    && (top + h < clip.top() - 200.0 || top > clip.bottom() + 200.0)
-                {
-                    ui.allocate_space(egui::vec2(avail_w, h));
-                    continue;
-                }
-                let before = top;
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let action_w = (ui.available_width() - MEMBER_FIXED).clamp(100.0, 520.0);
@@ -1378,8 +1365,6 @@ impl AtlasApp {
                     }
                 });
                 ui.add_space(4.0);
-                let total_h = (ui.cursor().top() - before - ui.spacing().item_spacing.y).max(0.0);
-                prepared.measured_h = Some((width_key, open, total_h));
             }
         });
         self.conflicts_cache = Some(cache);
@@ -1713,6 +1698,7 @@ impl AtlasApp {
             sort_col: self.sort_col,
             sort_desc: self.sort_desc,
             lang: crate::i18n::lang(),
+            layout_gen: crate::layout::generation(),
             uses_month_gen: if self.only_mine { self.uses_month_gen } else { 0 },
         };
         if self.all_cache.as_ref().is_some_and(|c| c.key == key) {
@@ -1916,6 +1902,7 @@ impl AtlasApp {
             scan_gen: self.scan_gen,
             owner: owner.to_owned(),
             custom_only: self.custom_only,
+            lang: crate::i18n::lang(),
         };
         if self.apps_owner_cache.as_ref().is_some_and(|c| c.key == key) {
             return;
@@ -2646,34 +2633,6 @@ fn sort_row_indices(list: &[Shortcut], rows: &mut Vec<usize>, col: SortCol, desc
     *rows = keyed.into_iter().map(|k| k.3).collect();
 }
 
-#[cfg(test)]
-fn sort_rows(rows: &mut Vec<&Shortcut>, col: SortCol, desc: bool) {
-    let works = |s: &Shortcut| match s.scope {
-        Scope::Global => "0",
-        Scope::App => "1",
-        Scope::Mode => "2",
-    };
-    let mut keyed: Vec<(String, KeyRank, String, &Shortcut)> = rows
-        .iter()
-        .map(|s| {
-            let primary = match col {
-                SortCol::Keys => String::new(),
-                SortCol::App => s.app.to_lowercase(),
-                SortCol::Action => s.action.to_lowercase(),
-                SortCol::Works => works(s).to_string(),
-                SortCol::Found => s.source_label().to_string(),
-            };
-            (primary, key_rank(s), s.app.to_lowercase(), *s)
-        })
-        .collect();
-    keyed.sort_by(|a, b| {
-        let o = if col == SortCol::Keys { a.1.cmp(&b.1) } else { a.0.cmp(&b.0) };
-        let o = if desc { o.reverse() } else { o };
-        o.then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2))
-    });
-    *rows = keyed.into_iter().map(|k| k.3).collect();
-}
-
 fn works_word(s: &Shortcut) -> &'static str {
     match (s.scope, &s.app_context) {
         (Scope::Global, Some(AppContext::Except(_))) => tr::global_except(),
@@ -3277,8 +3236,12 @@ impl AtlasApp {
                     }
                 }
                 crate::hotkey::HotkeyMsg::ReleasedAll => {
-                    if self.panel.as_ref().is_some_and(|p| p.held && !p.pinned && p.flash.is_none()) {
-                        self.close_panel("released all keys");
+                    if let Some(p) = self.panel.as_mut() {
+                        let was_held = p.held;
+                        p.held = false;
+                        if was_held && !p.pinned && p.flash.is_none() {
+                            self.close_panel("released all keys");
+                        }
                     }
                 }
                 crate::hotkey::HotkeyMsg::KeyPressed(keys) => {
@@ -3298,8 +3261,10 @@ impl AtlasApp {
             }
         }
         // Close after the flash, unless pinned.
+        let mut panel_changed = had_msgs;
         if let Some(p) = self.panel.as_mut() {
             if p.flash.as_ref().is_some_and(|f| f.1.elapsed().as_millis() > crate::panel::FLASH_MS) {
+                panel_changed = true;
                 if p.pinned {
                     p.flash = None;
                 } else {
@@ -3319,13 +3284,14 @@ impl AtlasApp {
                 np.pinned = true;
                 np.first_frame = false;
                 self.panel = Some(np);
+                panel_changed = true;
             }
         }
         if let Some(p) = self.panel.as_mut() {
-            p.poll_live();
+            panel_changed |= p.poll_live();
             let waiting_live = p.live_rx.is_some();
             let active_hold = p.held || crate::hotkey::current_mods() != 0;
-            if p.first_frame || had_msgs || waiting_live || active_hold {
+            if p.first_frame || panel_changed || waiting_live || active_hold {
                 // Draw the panel even when the main window is minimised or covered.
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
             }
@@ -3333,9 +3299,15 @@ impl AtlasApp {
                 ctx.request_repaint_after(std::time::Duration::from_millis(40));
             } else if let Some((_, at)) = &p.flash {
                 let left = crate::panel::FLASH_MS.saturating_sub(at.elapsed().as_millis()) as u64;
-                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
                 ctx.request_repaint_after(std::time::Duration::from_millis(left.max(16)));
+            } else if p.pinned {
+                // Pinned Peek checks for mouse-switched foreground apps at 2 Hz instead of 25 Hz.
+                // `RequestPaintWhileHidden` is sent only when the foreground app actually changes.
+                ctx.request_repaint_after(std::time::Duration::from_millis(500));
             }
+        } else if panel_changed {
+            // Ensure a panel that just closed while the main window is hidden tears down its viewport.
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
         }
     }
 
@@ -4040,13 +4012,13 @@ mod tests {
             sc("macOS", "F11", Trigger::combo(0, "F11"), Scope::Global),
             sc("A", "opt", Trigger::combo(OPT, "B"), Scope::App),
         ];
-        let mut rows: Vec<&Shortcut> = all.iter().collect();
-        sort_rows(&mut rows, SortCol::Keys, false);
-        let order: Vec<&str> = rows.iter().map(|s| s.action.as_str()).collect();
+        let mut rows: Vec<usize> = (0..all.len()).collect();
+        sort_row_indices(&all, &mut rows, SortCol::Keys, false);
+        let order: Vec<&str> = rows.iter().map(|&i| all[i].action.as_str()).collect();
         assert_eq!(order, ["F11", "ctrl", "opt", "cmd", "both", "resize"]);
         // A click on App sorts by app; a second click turns it around.
-        sort_rows(&mut rows, SortCol::App, true);
-        assert_eq!(rows[0].app, "macOS");
+        sort_row_indices(&all, &mut rows, SortCol::App, true);
+        assert_eq!(all[rows[0]].app, "macOS");
     }
 
     #[test]
@@ -5439,10 +5411,10 @@ mod tests {
             }
         }
 
-        // Pinned, completely idle Peek must not spin at 40ms.
+        // Unpinned, idle Peek must not spin at 40ms.
         let front = crate::hotkey::FrontApp { bundle: "test.alpha".into(), name: "Alpha".into(), path: None, pid: 0 };
         let mut panel = crate::panel::Panel::open(front, &app.data.shortcuts, false, &app.not_running);
-        panel.pinned = true;
+        panel.pinned = false;
         panel.first_frame = false;
         app.set_panel(Some(panel));
 
@@ -5466,8 +5438,88 @@ mod tests {
         assert_eq!(
             last_delay,
             Duration::MAX,
-            "Idle pinned Peek must not schedule periodic repaints"
+            "Idle unpinned Peek must not schedule periodic repaints"
         );
+
+        // Pinned, idle Peek polls at 500ms (2 Hz, 12.5x slower than 40ms) so it still follows mouse-switched apps.
+        app.panel.as_mut().unwrap().pinned = true;
+        let mut pinned_delay = Duration::ZERO;
+        for _ in 0..3 {
+            time += 0.1;
+            let mut out_pinned = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() },
+                |ui| {
+                    app.poll_hotkey(ui.ctx());
+                    if let Some(p) = app.panel.as_mut() {
+                        p.draw(ui);
+                    }
+                },
+            );
+            out_pinned.textures_delta.clear();
+            pinned_delay = out_pinned.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        assert_eq!(
+            pinned_delay,
+            Duration::from_millis(500),
+            "Idle pinned Peek must schedule 500ms foreground-app follow poll"
+        );
+
+        // A held-opened Peek that is later pinned must clear `held` on ReleasedAll and drop to 500ms.
+        let (hk_tx, hk_rx) = mpsc::channel();
+        app.hk_rx = Some(hk_rx);
+        app.panel.as_mut().unwrap().held = true;
+        hk_tx.send(crate::hotkey::HotkeyMsg::ReleasedAll).unwrap();
+        let mut rel_delay = Duration::ZERO;
+        for _ in 0..3 {
+            time += 0.1;
+            let mut out_rel = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() },
+                |ui| {
+                    app.poll_hotkey(ui.ctx());
+                    if let Some(p) = app.panel.as_mut() {
+                        p.draw(ui);
+                    }
+                },
+            );
+            out_rel.textures_delta.clear();
+            rel_delay = out_rel.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        assert!(!app.panel.as_ref().unwrap().held, "ReleasedAll must clear held on a pinned Peek");
+        assert_eq!(rel_delay, Duration::from_millis(500));
+        app.hk_rx = None;
+
+        // Untrusted Accessibility polls at <=2s while focused, and stays idle when unfocused.
+        app.set_panel(None);
+        app.quick.ax_trusted = false;
+        app.apply();
+        app.tab = Tab::Sources;
+        let ctx_perm = egui::Context::default();
+        let mut out_unfocused = Duration::ZERO;
+        for i in 0..3 {
+            let mut out = ctx_perm.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(i as f64 * 0.1), focused: false, ..Default::default() },
+                |ui| app.draw_main_ui(ui),
+            );
+            out.textures_delta.clear();
+            out_unfocused = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        assert_eq!(out_unfocused, Duration::MAX, "Unfocused untrusted window must not spin");
+        let mut out_focused = ctx_perm.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(0.4), focused: true, ..Default::default() },
+            |ui| app.draw_main_ui(ui),
+        );
+        out_focused.textures_delta.clear();
+        assert!(
+            out_focused.viewport_output[&egui::ViewportId::ROOT].repaint_delay <= Duration::from_secs(2),
+            "Focused untrusted window must keep 2s permission poll active"
+        );
+        app.quick.ax_trusted = true;
+        app.apply();
+        let front = crate::hotkey::FrontApp { bundle: "test.alpha".into(), name: "Alpha".into(), path: None, pid: 0 };
+        let mut panel = crate::panel::Panel::open(front, &app.data.shortcuts, false, &app.not_running);
+        panel.pinned = true;
+        panel.first_frame = false;
+        app.set_panel(Some(panel));
 
         // Active Peek states (flash, live AX read, held mode) MUST still schedule repaints.
         app.panel.as_mut().unwrap().flash = Some((Trigger::combo(CMD, "S"), std::time::Instant::now()));
@@ -5533,9 +5585,15 @@ mod tests {
             .bundle(Some("com.example.other"));
         let editor_save = sc("Editor", "Save Document", Trigger::combo(CMD, "S"), Scope::App);
         let editor_find = sc("Editor", "Find Next", Trigger::combo(CMD, "G"), Scope::App);
+        let editor_desktop = sc("Editor", "Custom F11", Trigger::combo(0, "F11"), Scope::App);
+        let macos_desktop = Shortcut::new("macOS", "Show Desktop", Trigger::combo(0, "F11"), Scope::Global, Origin::SystemSettings)
+            .bundle(Some(crate::sources::MACOS));
 
         let storage = dir.path().join("agent");
-        let mut app = test_app(vec![aero.clone(), other.clone(), editor_save.clone(), editor_find.clone()], storage.clone());
+        let mut app = test_app(
+            vec![aero.clone(), other.clone(), editor_save.clone(), editor_find.clone(), editor_desktop, macos_desktop],
+            storage.clone(),
+        );
         app.quick.ax_trusted = true;
         app.apply();
 
@@ -5599,11 +5657,26 @@ mod tests {
         assert!(has_text(&draw_tab(&mut app, Tab::Apps), "Brand New Command"));
         assert!(has_text(&draw_tab(&mut app, Tab::Keyboard), "Brand New Command"));
 
-        // 3. Language switch immediately invalidates cached localized text.
+        // 3. Language switch immediately invalidates cached localized text (including Apps tab blocker text).
+        assert_eq!(
+            app.apps_owner_cache
+                .as_ref()
+                .and_then(|c| c.taken.get(&Trigger::combo(0, "F11")))
+                .map(|v| v[0].text.as_str()),
+            Some("macOS: Show Desktop")
+        );
         {
             let _zh = crate::i18n::with_test_lang(crate::i18n::Lang::ZhHans);
             assert!(has_text(&draw_tab(&mut app, Tab::Conflicts), "冲突"));
             assert!(has_text(&draw_tab(&mut app, Tab::All), "仅自定义"));
+            let _ = draw_tab(&mut app, Tab::Apps);
+            assert_eq!(
+                app.apps_owner_cache
+                    .as_ref()
+                    .and_then(|c| c.taken.get(&Trigger::combo(0, "F11")))
+                    .map(|v| v[0].text.as_str()),
+                Some("macOS: 显示桌面")
+            );
             assert!(has_text(&draw_tab(&mut app, Tab::Keyboard), "空格"));
             assert!(has_text(&draw_panel(&mut panel), "菜单"));
         }
@@ -5632,7 +5705,7 @@ mod tests {
         crate::favorites::toggle_hidden(&editor_find);
         app.keyboard.starred_only = false;
 
-        // 5. Layout change bumps layout::generation() and updates Keyboard key labels immediately.
+        // 5. Layout change bumps layout::generation() and updates Keyboard key labels & All search cache immediately.
         let layout_before = crate::layout::generation();
         let colemak = crate::layout::Layout {
             id: "test.colemak".into(),
@@ -5640,8 +5713,14 @@ mod tests {
             keys: [(14, "F".into()), (3, "T".into())].into_iter().collect(),
             shifted: HashMap::new(),
         };
+        app.search = "cmd s".into();
+        let _ = draw_tab(&mut app, Tab::All);
+        let all_layout_before = app.all_cache.as_ref().unwrap().key.layout_gen;
         crate::layout::set(Some(colemak));
         assert!(crate::layout::generation() > layout_before);
+        let _ = draw_tab(&mut app, Tab::All);
+        assert!(app.all_cache.as_ref().unwrap().key.layout_gen > all_layout_before);
+        app.search.clear();
         let out_kb_colemak = draw_tab(&mut app, Tab::Keyboard);
         assert!(has_text(&out_kb_colemak, "Layout: Colemak"));
         crate::layout::set(None);
@@ -5664,5 +5743,68 @@ mod tests {
         app.apply();
         let out_undone = draw_tab(&mut app, Tab::Conflicts);
         assert!(has_text(&out_undone, "focus left"));
+    }
+
+    #[test]
+    fn conflicts_tab_traversal_reaches_all_26_cards_without_accesskit() {
+        let dir = tempfile::tempdir().unwrap();
+        let letters = ["A","B","C","D","E","F","G","H","I","J","K","L","M","N","O","P","Q","R","S","T","U","V","W","X","Y","Z"];
+        let mut shortcuts = Vec::new();
+        for (i, k) in letters.iter().enumerate() {
+            shortcuts.push(
+                Shortcut::new("ToolA", &format!("ActA {i:02}"), Trigger::combo(OPT, *k), Scope::Global, Origin::AppSettings)
+                    .bundle(Some("com.example.toola")),
+            );
+            shortcuts.push(
+                Shortcut::new("ToolB", &format!("ActB {i:02}"), Trigger::combo(OPT, *k), Scope::Global, Origin::AppSettings)
+                    .bundle(Some("com.example.toolb")),
+            );
+        }
+        let mut app = test_app(shortcuts, dir.path().join("agent"));
+        app.quick.ax_trusted = true;
+        app.apply();
+        app.tab = Tab::Conflicts;
+
+        let ctx = egui::Context::default();
+        // AccessKit intentionally stays disabled.
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 560.0));
+        let mut time = 0.0;
+        let mut draw = |events| {
+            time += 0.05;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() },
+                |ui| app.draw_main_ui(ui),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        draw(vec![]);
+        draw(vec![]);
+
+        let mut visited: HashSet<egui::Id> = HashSet::new();
+        let mut first_id = None;
+        for _ in 0..300 {
+            draw(vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            if let Some(id) = ctx.memory(|m| m.focused()) {
+                if first_id.is_none() {
+                    first_id = Some(id);
+                } else if Some(id) == first_id && visited.len() > 30 {
+                    break;
+                }
+                visited.insert(id);
+            }
+        }
+        // 26 conflict cards × 2 fix links = 52 card links + header/toolbar controls (~18).
+        assert!(
+            visited.len() >= 65,
+            "Expected Tab traversal at 900x560 without AccessKit to reach all 26 conflict cards, got only {} focus targets",
+            visited.len()
+        );
     }
 }

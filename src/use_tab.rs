@@ -71,6 +71,8 @@ pub struct UseView {
     cache: Option<(u64, Range, u64, Arc<Report>, String)>,
     /// Cached grouped "Most used" and "Starred, not used" rows.
     groups_cache: Option<UseGroupsCache>,
+    #[cfg(test)]
+    test_snapshot: Option<Box<dyn Fn(Range) -> (String, Vec<usage::Row>)>>,
 }
 
 impl Default for UseView {
@@ -85,6 +87,8 @@ impl Default for UseView {
             clear_armed: None,
             cache: None,
             groups_cache: None,
+            #[cfg(test)]
+            test_snapshot: None,
         }
     }
 }
@@ -99,6 +103,12 @@ impl UseView {
                 return (rep.clone(), since.clone());
             }
         }
+        #[cfg(test)]
+        let (since, rows) = match &self.test_snapshot {
+            Some(f) => f(self.range),
+            None => usage::snapshot(self.range),
+        };
+        #[cfg(not(test))]
         let (since, rows) = usage::snapshot(self.range);
         let rep = Arc::new(usage::attribute(list, &rows));
         self.cache = Some((count_gen, self.range, scan_gen, rep.clone(), since.clone()));
@@ -121,7 +131,9 @@ impl UseView {
 
     pub fn show(&mut self, ui: &mut egui::Ui, list: &[Shortcut], apps: &[AppInfo], scan_gen: u64) {
         let t = th();
-        let (rep, since) = self.report(list, scan_gen);
+        let mut rep_range = self.range;
+        let mut rep_count_gen = usage::generation();
+        let (mut rep, since) = self.report(list, scan_gen);
 
         // What the counter does now.
         ui.horizontal_wrapped(|ui| {
@@ -196,6 +208,15 @@ impl UseView {
         );
         ui.add_space(8.0);
 
+        // If the range switch or clear button mutated state this frame, refresh the report
+        // before building `groups_cache` so the cache key always matches the exact report snapshot.
+        let now_gen = usage::generation();
+        if self.range != rep_range || now_gen != rep_count_gen {
+            rep_range = self.range;
+            rep_count_gen = now_gen;
+            rep = self.report(list, scan_gen).0;
+        }
+
         if rep.total == 0 {
             ui.add_space(48.0);
             ui.vertical_centered(|ui| {
@@ -210,8 +231,7 @@ impl UseView {
             return;
         }
 
-        let count_gen = usage::generation();
-        self.ensure_groups_cache(list, &rep, count_gen, scan_gen);
+        self.ensure_groups_cache(list, &rep, rep_count_gen, rep_range, scan_gen);
 
         egui::ScrollArea::vertical().id_salt("use-page").auto_shrink([false, false]).show(ui, |ui| {
             self.most_used(ui, list);
@@ -225,10 +245,10 @@ impl UseView {
         });
     }
 
-    fn ensure_groups_cache(&mut self, list: &[Shortcut], rep: &Report, count_gen: u64, scan_gen: u64) {
+    fn ensure_groups_cache(&mut self, list: &[Shortcut], rep: &Report, count_gen: u64, range: Range, scan_gen: u64) {
         let key = UseGroupsKey {
             count_gen,
-            range: self.range,
+            range,
             scan_gen,
             fav_gen: crate::favorites::generation(),
             hide_universal: self.hide_universal,
@@ -632,20 +652,89 @@ mod tests {
             ..Default::default()
         };
         let mut view = UseView::default();
-        view.ensure_groups_cache(&list, &rep, 1, 1);
+        view.ensure_groups_cache(&list, &rep, 1, Range::All, 1);
         assert_eq!(view.groups_cache.as_ref().unwrap().groups.len(), 2);
         assert_eq!(view.groups_cache.as_ref().unwrap().universal_presses, 10);
         assert!(view.groups_cache.as_ref().unwrap().starred_not_used.is_empty());
 
         view.hide_universal = true;
-        view.ensure_groups_cache(&list, &rep, 1, 1);
+        view.ensure_groups_cache(&list, &rep, 1, Range::All, 1);
         assert_eq!(view.groups_cache.as_ref().unwrap().groups.len(), 1);
 
         crate::favorites::toggle(&unused);
-        view.ensure_groups_cache(&list, &rep, 1, 1);
+        view.ensure_groups_cache(&list, &rep, 1, Range::All, 1);
         assert_eq!(view.groups_cache.as_ref().unwrap().starred_not_used, vec![2]);
         crate::favorites::toggle(&unused);
-        view.ensure_groups_cache(&list, &rep, 1, 1);
+        view.ensure_groups_cache(&list, &rep, 1, Range::All, 1);
         assert!(view.groups_cache.as_ref().unwrap().starred_not_used.is_empty());
+    }
+
+    #[test]
+    fn switching_range_refreshes_groups_cache_for_new_range() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+
+        let trigger = Trigger::combo(CMD, "T");
+        let list = [
+            Shortcut::new("Safari", "New Tab", trigger.clone(), Scope::App, Origin::MenuFile)
+                .bundle(Some("com.apple.Safari")),
+        ];
+        let mut view = UseView {
+            range: Range::All,
+            test_snapshot: Some(Box::new(move |r| match r {
+                // 5 historical presses + 1 today = 6 in All; 1 in Today.
+                Range::Today => ("2026-01-01".into(), vec![(trigger.clone(), "com.apple.Safari".into(), 1)]),
+                _ => ("2026-01-01".into(), vec![(trigger.clone(), "com.apple.Safari".into(), 6)]),
+            })),
+            ..Default::default()
+        };
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1240.0, 820.0));
+        let draw = |view: &mut UseView, events| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    view.show(ui, &list, &[], 1);
+                });
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        // Frame 1: Range::All shows 6 presses in both header and Most used table.
+        let out_all = draw(&mut view, vec![]);
+        assert_eq!(view.groups_cache.as_ref().unwrap().groups[0].total, 6);
+        let nodes = out_all.platform_output.accesskit_update.unwrap().nodes;
+        let (today_id, _) = nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Today"))
+            .expect("Today range button");
+
+        // Click Today -> BOTH the header total and cached table rows must show 1 (not 6).
+        let click_today = vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: *today_id,
+            data: None,
+        })];
+        let _ = draw(&mut view, click_today);
+        assert_eq!(view.range, Range::Today);
+        assert_eq!(
+            view.groups_cache.as_ref().unwrap().groups[0].total,
+            1,
+            "Most used row count must refresh for Range::Today instead of keeping Range::All's 6"
+        );
+        let out_today = draw(&mut view, vec![]);
+        assert_eq!(view.groups_cache.as_ref().unwrap().groups[0].total, 1);
+        let texts: Vec<String> = out_today
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t.contains("1 presses")), "Expected header total 1, got: {texts:?}");
+        assert!(texts.iter().any(|t| t == "1") && !texts.iter().any(|t| t == "6"), "Expected row count 1 (not 6), got: {texts:?}");
     }
 }
