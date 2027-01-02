@@ -923,4 +923,41 @@ mod tests {
         d.flags(NS_COMMAND, at(t0, 200));
         assert!(d.flags(0, at(t0, 260)).is_empty());
     }
+
+    #[test]
+    fn releasing_another_modifier_while_holding_panel_key_does_not_open_peek() {
+        let t0 = Instant::now();
+        // Releasing Shift while still holding Command, then tapping Command once, is not a double-tap.
+        let mut d = Detector::default();
+        assert!(d.flags(NS_COMMAND | NS_SHIFT, at(t0, 0)).is_empty());
+        assert!(d.flags(NS_COMMAND, at(t0, 60)).is_empty());
+        assert!(d.flags(0, at(t0, 120)).is_empty());
+        assert!(d.flags(NS_COMMAND, at(t0, 220)).is_empty());
+        assert!(d.flags(0, at(t0, 280)).is_empty());
+
+        // Doing ⌘+⇧ -> release ⇧ -> release ⌘ twice in quick succession must not toggle Peek.
+        let mut d = Detector::default();
+        assert!(d.flags(NS_COMMAND | NS_SHIFT, at(t0, 0)).is_empty());
+        assert!(d.flags(NS_COMMAND, at(t0, 50)).is_empty());
+        assert!(d.flags(0, at(t0, 100)).is_empty());
+        assert!(d.flags(NS_COMMAND | NS_SHIFT, at(t0, 160)).is_empty());
+        assert!(d.flags(NS_COMMAND, at(t0, 210)).is_empty());
+        assert!(d.flags(0, at(t0, 260)).is_empty());
+
+        // Holding ⌘ after releasing ⇧ from ⌘+⇧ must not trigger ShowHeld either.
+        let mut d = Detector::default();
+        assert!(d.flags(NS_COMMAND | NS_SHIFT, at(t0, 0)).is_empty());
+        assert!(d.flags(NS_COMMAND, at(t0, 50)).is_empty());
+        assert!(d.flags(0, at(t0, 100)).is_empty());
+        assert!(d.flags(NS_COMMAND | NS_SHIFT, at(t0, 160)).is_empty());
+        assert!(d.flags(NS_COMMAND, at(t0, 210)).is_empty());
+        assert_eq!(d.tick(at(t0, 800)), None);
+        assert!(d.flags(0, at(t0, 850)).is_empty());
+
+        // A genuine clean double-tap after that still toggles Peek.
+        assert!(d.flags(NS_COMMAND, at(t0, 1000)).is_empty());
+        assert!(d.flags(0, at(t0, 1060)).is_empty());
+        assert!(d.flags(NS_COMMAND, at(t0, 1180)).is_empty());
+        assert_eq!(d.flags(0, at(t0, 1240)), vec![Action::Toggle]);
+    }
 }

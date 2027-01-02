@@ -606,4 +606,25 @@ mod tests {
         let k = day_key(1_794_225_600);
         assert!(["2026-11-08", "2026-11-09", "2026-11-10"].contains(&k.as_str()), "{k}");
     }
+
+    #[test]
+    fn range_start_day_is_inclusive_including_today() {
+        let mut s = Store::default();
+        let t = Trigger::combo(CMD, "T");
+        let now = 1_794_225_600;
+        let today = day_key(now);
+        let yesterday = day_key(now - 86_400);
+
+        s.add(&yesterday, "com.apple.Safari", &t);
+        s.add(&today, "com.apple.Safari", &t);
+        s.add(&today, "com.apple.Safari", &t);
+
+        // Range::Today sets from_day to today's key and must include today's presses.
+        let today_rows = s.rows(Range::Today.from_day(now).as_deref());
+        assert_eq!(today_rows, vec![(t.clone(), "com.apple.Safari".to_string(), 2)]);
+
+        // Querying with from_day equal to the earliest recorded day must include that boundary day.
+        let two_day_rows = s.rows(Some(&yesterday));
+        assert_eq!(two_day_rows, vec![(t, "com.apple.Safari".to_string(), 3)]);
+    }
 }

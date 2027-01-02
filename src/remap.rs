@@ -1397,4 +1397,33 @@ mod tests {
         assert!(edit_skhd("alt - h : left\nalt - j -> : down\n", &old, Default::default(), "left", "alt - j").unwrap_err().contains("already uses"));
         assert!(edit_skhd("alt - h : left \\\n next\n", &old, Default::default(), "left", "alt - j").unwrap_err().contains("continuations"));
     }
+
+    #[test]
+    fn undo_expected_rejects_a_reapplied_plan_with_a_newer_timestamp() {
+        let (_dir, storage, cfg, plan) = fixture();
+        let first = storage.apply(&plan).unwrap();
+        let first_at = first.applied_at;
+        storage.undo_last().unwrap();
+
+        let mut second = storage.apply(&plan).unwrap();
+        assert_eq!(second.plan.plan_id, first.plan.plan_id);
+        second.applied_at = first_at.saturating_add(10);
+        let lock = storage.lock().unwrap();
+        storage.store("applied.json", std::slice::from_ref(&second)).unwrap();
+        drop(lock);
+
+        let after_second = read_text(&cfg).unwrap();
+        assert!(after_second.contains("cmd-alt-j = 'focus left'"));
+
+        // A stale UI undo targeting the earlier apply of the same deterministic plan_id must fail.
+        assert!(storage.undo_expected(&first.plan.plan_id, first_at).is_err());
+        assert_eq!(read_text(&cfg).unwrap(), after_second);
+        assert_eq!(storage.history().unwrap().len(), 1);
+
+        // Matching both plan_id and the current applied_at succeeds and restores the config.
+        let (undone, restored) = storage.undo_expected(&second.plan.plan_id, second.applied_at).unwrap();
+        assert!(restored);
+        assert_eq!(undone.applied_at, second.applied_at);
+        assert_eq!(read_text(&cfg).unwrap(), AERO);
+    }
 }
