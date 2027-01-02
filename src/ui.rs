@@ -226,6 +226,8 @@ pub struct AtlasApp {
     lookup_recorder: LookupRecorder,
     #[cfg(target_os = "macos")]
     lookup_modifier_events: Option<crate::window::LookupModifierEvents>,
+    #[cfg(target_os = "macos")]
+    workspace_observer: Option<crate::hotkey::WorkspaceObserver>,
     scope_filter: ScopeFilter,
     sort_col: SortCol,
     sort_desc: bool,
@@ -344,6 +346,8 @@ impl AtlasApp {
             lookup_recorder: LookupRecorder::default(),
             #[cfg(target_os = "macos")]
             lookup_modifier_events: None,
+            #[cfg(target_os = "macos")]
+            workspace_observer: None,
             scope_filter: ScopeFilter::All,
             sort_col: SortCol::Keys,
             sort_desc: false,
@@ -410,6 +414,10 @@ impl AtlasApp {
         }
         if app.screenshot.is_none() {
             app.start_scan(&cc.egui_ctx);
+            #[cfg(target_os = "macos")]
+            {
+                app.workspace_observer = crate::hotkey::WorkspaceObserver::start();
+            }
             let (tx, rx) = mpsc::channel();
             crate::hotkey::start(tx, cc.egui_ctx.clone(), app.panel_open.clone());
             app.hk_rx = Some(rx);
@@ -3777,6 +3785,8 @@ mod tests {
             lookup_recorder: LookupRecorder::default(),
             #[cfg(target_os = "macos")]
             lookup_modifier_events: None,
+            #[cfg(target_os = "macos")]
+            workspace_observer: None,
             scope_filter: ScopeFilter::All,
             sort_col: SortCol::Keys,
             sort_desc: false,

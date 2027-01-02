@@ -82,10 +82,100 @@ impl<'a> MenuAccess<'a> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn sandbox_entitlement(path: &str) -> bool {
-    let Ok(output) = Command::new("/usr/bin/codesign").args(["--display", "--entitlements", "-", "--xml", path]).output() else { return false };
-    output.status.success() && plist::Value::from_reader(std::io::Cursor::new(output.stdout)).ok()
-        .and_then(|v| v.as_dictionary()?.get("com.apple.security.app-sandbox")?.as_boolean()) == Some(true)
+    use std::ffi::c_void;
+
+    const K_SEC_CS_DEFAULT_FLAGS: u32 = 0;
+    const K_SEC_CS_SIGNING_INFORMATION: u32 = 1 << 1;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const SANDBOX_KEY: &[u8] = b"com.apple.security.app-sandbox";
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        static kSecCodeInfoEntitlementsDict: *const c_void;
+        fn SecStaticCodeCreateWithPath(path: *const c_void, flags: u32, static_code: *mut *const c_void) -> i32;
+        fn SecCodeCopySigningInformation(code: *const c_void, flags: u32, information: *mut *const c_void) -> i32;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFURLCreateFromFileSystemRepresentation(
+            allocator: *const c_void,
+            buffer: *const u8,
+            buf_len: isize,
+            is_directory: bool,
+        ) -> *const c_void;
+        fn CFStringCreateWithBytes(
+            alloc: *const c_void,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external_representation: bool,
+        ) -> *const c_void;
+        fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFGetTypeID(cf: *const c_void) -> usize;
+        fn CFDictionaryGetTypeID() -> usize;
+        fn CFBooleanGetTypeID() -> usize;
+        fn CFBooleanGetValue(boolean: *const c_void) -> bool;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    struct CfRef(*const c_void);
+    impl Drop for CfRef {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    if path.is_empty() {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    let is_dir = Path::new(path).is_dir();
+    let url = CfRef(unsafe {
+        CFURLCreateFromFileSystemRepresentation(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize, is_dir)
+    });
+    if url.0.is_null() {
+        return false;
+    }
+    let mut code_ptr: *const c_void = std::ptr::null();
+    if unsafe { SecStaticCodeCreateWithPath(url.0, K_SEC_CS_DEFAULT_FLAGS, &mut code_ptr) } != 0 || code_ptr.is_null() {
+        return false;
+    }
+    let code = CfRef(code_ptr);
+
+    let mut info_ptr: *const c_void = std::ptr::null();
+    if unsafe { SecCodeCopySigningInformation(code.0, K_SEC_CS_SIGNING_INFORMATION, &mut info_ptr) } != 0 || info_ptr.is_null() {
+        return false;
+    }
+    let info = CfRef(info_ptr);
+
+    let ent = unsafe { CFDictionaryGetValue(info.0, kSecCodeInfoEntitlementsDict) };
+    if ent.is_null() || unsafe { CFGetTypeID(ent) != CFDictionaryGetTypeID() } {
+        return false;
+    }
+    let key = CfRef(unsafe {
+        CFStringCreateWithBytes(
+            std::ptr::null(),
+            SANDBOX_KEY.as_ptr(),
+            SANDBOX_KEY.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+            false,
+        )
+    });
+    if key.0.is_null() {
+        return false;
+    }
+    let val = unsafe { CFDictionaryGetValue(ent, key.0) };
+    !val.is_null() && unsafe { CFGetTypeID(val) == CFBooleanGetTypeID() && CFBooleanGetValue(val) }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sandbox_entitlement(_path: &str) -> bool {
+    false
 }
 
 pub(crate) fn check_omniwm_toml(path: &Path) -> Result<(), String> {
@@ -1425,5 +1515,33 @@ mod tests {
         assert!(restored);
         assert_eq!(undone.applied_at, second.applied_at);
         assert_eq!(read_text(&cfg).unwrap(), AERO);
+    }
+
+    #[test]
+    fn security_framework_sandbox_entitlement_handles_missing_unsigned_and_entitled_paths() {
+        assert!(!sandbox_entitlement(""));
+        assert!(!sandbox_entitlement("/nonexistent/KeyclashMissingApp.app"));
+        assert!(!sandbox_entitlement("/usr/bin/true"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_signed = |name: &str, sandbox: Option<bool>| -> String {
+            let bin = dir.path().join(name);
+            std::fs::write(&bin, std::fs::read("/usr/bin/true").unwrap()).unwrap();
+            let mut cmd = Command::new("/usr/bin/codesign");
+            cmd.args(["--force", "--sign", "-"]);
+            if let Some(flag) = sandbox {
+                let ent = dir.path().join(format!("{name}.plist"));
+                let flags = plist::Dictionary::from_iter([("com.apple.security.app-sandbox", flag)]);
+                plist::Value::Dictionary(flags).to_file_xml(&ent).unwrap();
+                cmd.arg("--entitlements").arg(&ent);
+            }
+            let out = cmd.arg(&bin).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            bin.display().to_string()
+        };
+
+        assert!(!sandbox_entitlement(&make_signed("no_entitlements", None)));
+        assert!(!sandbox_entitlement(&make_signed("sandbox_false", Some(false))));
+        assert!(sandbox_entitlement(&make_signed("sandbox_true", Some(true))));
     }
 }

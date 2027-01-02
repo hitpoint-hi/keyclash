@@ -729,16 +729,22 @@ fn high_contrast() -> bool {
     HIGH_CONTRAST.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Read "Increase contrast" again in the background (it can change while the app runs).
+/// Read macOS Accessibility › Display › Increase contrast directly from `NSWorkspace`.
+#[cfg(target_os = "macos")]
+fn read_high_contrast() -> bool {
+    objc2::rc::autoreleasepool(|_| {
+        objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldIncreaseContrast()
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_high_contrast() -> bool {
+    false
+}
+
+/// Read "Increase contrast" synchronously so the first frame of Peek is never stale.
 fn refresh_high_contrast() {
-    std::thread::spawn(|| {
-        let on = std::process::Command::new("/usr/bin/defaults")
-            .args(["read", "com.apple.universalaccess", "increaseContrast"])
-            .output()
-            .ok()
-            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "1");
-        HIGH_CONTRAST.store(on, std::sync::atomic::Ordering::Relaxed);
-    });
+    HIGH_CONTRAST.store(read_high_contrast(), std::sync::atomic::Ordering::Relaxed);
 }
 
 // ------------------------------------------------------------ free keys
@@ -987,8 +993,15 @@ impl Panel {
                         }
                         return;
                     }
-                    let (bundle, copy) = (self.app.bundle.clone(), live.clone());
-                    std::thread::spawn(move || crate::sources::remember_menus(&bundle, copy, complete));
+                    let (bundle, path, copy) = (self.app.bundle.clone(), self.app.path.clone(), live.clone());
+                    std::thread::spawn(move || match path {
+                        Some(path) => {
+                            if let Some(app) = crate::sources::installed_app_at(&bundle, &path) {
+                                crate::sources::remember_menus_for_app(&app, copy, complete);
+                            }
+                        }
+                        None => crate::sources::remember_menus(&bundle, copy, complete),
+                    });
                     let observed = crate::scan::MenuObservations::new(live.iter());
                     crate::scan::reconcile_menus(&mut self.items, &observed, complete, crate::scan::is_app_menu);
                     self.used.extend(live.iter().map(|s| s.trigger.clone()));
@@ -1781,5 +1794,13 @@ mod tests {
         assert_eq!(starred_hits[0].group, STARRED);
         assert_eq!(hidden_hits.len(), 1);
         assert_eq!(hidden_hits[0].group, HIDDEN);
+    }
+
+    #[test]
+    fn refresh_high_contrast_updates_synchronously() {
+        let expected = read_high_contrast();
+        HIGH_CONTRAST.store(!expected, std::sync::atomic::Ordering::Relaxed);
+        refresh_high_contrast();
+        assert_eq!(high_contrast(), expected);
     }
 }

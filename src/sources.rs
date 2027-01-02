@@ -863,47 +863,66 @@ pub(super) fn settings_shortcuts_at(apps: &[AppInfo], dir: &Path) -> (Vec<Shortc
 /// apps"). `defaults export` does not ask. For an app without that permission it gives back an
 /// empty list with no error, so the file is read first.
 pub(super) fn container_settings_at(apps: &[AppInfo], already: &HashSet<String>, dir: &Path) -> (Vec<Shortcut>, SourceNote) {
+    let mut domains: Vec<String> = apps.iter().filter_map(|a| a.bundle.clone()).collect();
+    domains.sort();
+    domains.dedup();
+    let candidates: Vec<String> = domains
+        .into_iter()
+        .filter(|domain| {
+            !domain.starts_with("com.apple.")
+                && !already.contains(&domain.to_ascii_lowercase())
+                && dir.join(domain).exists()
+        })
+        .collect();
+    let per_domain = par_map(&candidates, 6, |domain| {
+        let file = dir.join(domain).join(format!("Data/Library/Preferences/{domain}.plist"));
+        let mut was_blocked = false;
+        let mut blocked_app: Option<(bool, String)> = None;
+        let direct = match std::fs::read(&file) {
+            Ok(bytes) => plist::Value::from_reader(std::io::Cursor::new(bytes)).ok(),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                was_blocked = true;
+                if let Some(a) = apps.iter().find(|a| a.bundle.as_deref() == Some(domain.as_str())) {
+                    blocked_app = Some((!a.running, a.name.clone()));
+                }
+                None
+            }
+            // A missing file needs no defaults subprocess.
+            Err(_) => return (false, None, false, Vec::new()),
+        };
+        let v = match direct {
+            Some(v) => v,
+            None => {
+                let Ok(o) = Command::new("/usr/bin/defaults").args(["export", domain, "-"]).output() else {
+                    return (was_blocked, blocked_app, false, Vec::new());
+                };
+                if !o.status.success() {
+                    return (was_blocked, blocked_app, false, Vec::new());
+                }
+                let Ok(v) = plist::Value::from_reader(std::io::Cursor::new(o.stdout)) else {
+                    return (was_blocked, blocked_app, false, Vec::new());
+                };
+                v
+            }
+        };
+        (was_blocked, blocked_app, true, shortcuts_in_domain(apps, domain, &v, "app container settings"))
+    });
     let mut out = Vec::new();
     let mut read = 0;
     let mut blocked = 0;
     // Installed apps among the blocked ones, to name them: (not open now, name).
     let mut blocked_apps: Vec<(bool, String)> = Vec::new();
-    let mut domains: Vec<String> = apps.iter().filter_map(|a| a.bundle.clone()).collect();
-    domains.sort();
-    domains.dedup();
-    for domain in domains {
-        if domain.starts_with("com.apple.") || already.contains(&domain.to_ascii_lowercase()) {
-            continue;
-        }
-        if !dir.join(&domain).exists() {
-            continue;
-        }
-        let file = dir.join(&domain).join(format!("Data/Library/Preferences/{domain}.plist"));
-        let direct = match std::fs::read(&file) {
-            Ok(bytes) => plist::Value::from_reader(std::io::Cursor::new(bytes)).ok(),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                blocked += 1;
-                if let Some(a) = apps.iter().find(|a| a.bundle.as_deref() == Some(domain.as_str())) {
-                    blocked_apps.push((!a.running, a.name.clone()));
-                }
-                None
+    for (was_blocked, blocked_app, did_read, rows) in per_domain {
+        if was_blocked {
+            blocked += 1;
+            if let Some(app) = blocked_app {
+                blocked_apps.push(app);
             }
-            // A missing file needs no defaults subprocess.
-            Err(_) => continue,
-        };
-        let v = match direct {
-            Some(v) => v,
-            None => {
-                let Ok(o) = Command::new("/usr/bin/defaults").args(["export", &domain, "-"]).output() else { continue };
-                if !o.status.success() {
-                    continue;
-                }
-                let Ok(v) = plist::Value::from_reader(std::io::Cursor::new(o.stdout)) else { continue };
-                v
-            }
-        };
-        read += 1;
-        out.extend(shortcuts_in_domain(apps, &domain, &v, "app container settings"));
+        }
+        if did_read {
+            read += 1;
+            out.extend(rows);
+        }
     }
     let n = out.len();
     let (status, ok) = if blocked > 0 {
@@ -1832,32 +1851,54 @@ pub fn menu_file_shortcuts(apps: &[AppInfo]) -> (Vec<Shortcut>, SourceNote) {
     (out, SourceNote { name: "Menu files inside apps".into(), count: n, status: format!("{with} apps ship readable menu files"), ok: true })
 }
 
-/// Run `f` over `items` on a few threads, keeping the order.
+/// Run `f` over `items` on up to `threads` worker threads, keeping the original order.
 fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     if items.is_empty() {
         return Vec::new();
     }
-    let size = items.len().div_ceil(threads.max(1));
-    std::thread::scope(|sc| {
-        let handles: Vec<_> = items.chunks(size).map(|chunk| sc.spawn(|| chunk.iter().map(&f).collect::<Vec<R>>())).collect();
+    let workers = threads.max(1).min(items.len());
+    if workers == 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut indexed: Vec<(usize, R)> = std::thread::scope(|sc| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                sc.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= items.len() {
+                            break;
+                        }
+                        local.push((i, f(&items[i])));
+                    }
+                    local
+                })
+            })
+            .collect();
         handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-    })
+    });
+    indexed.sort_unstable_by_key(|(i, _)| *i);
+    indexed.into_iter().map(|(_, r)| r).collect()
 }
 
 pub fn electron_shortcuts(apps: &[AppInfo]) -> (Vec<Shortcut>, SourceNote) {
-    let mut out = Vec::new();
-    let mut scanned = 0;
-    for a in apps.iter().filter(|a| a.has_electron) {
+    let electron_apps: Vec<&AppInfo> = apps.iter().filter(|a| a.has_electron).collect();
+    let per_app = par_map(&electron_apps, 4, |a| {
         let p = Path::new(&a.path).join("Contents/Resources/app.asar");
-        let Ok(found) = electron::scan_asar(&p) else { continue };
-        scanned += 1;
+        let Ok(found) = electron::scan_asar(&p) else { return None };
+        let mut rows = Vec::new();
         for (label, t) in found.menu {
-            out.push(Shortcut::new(&a.name, &label, t, Scope::App, Origin::ElectronBundle).bundle(a.bundle.as_deref()).detail("accelerator in app.asar").estimated(true));
+            rows.push(Shortcut::new(&a.name, &label, t, Scope::App, Origin::ElectronBundle).bundle(a.bundle.as_deref()).detail("accelerator in app.asar").estimated(true));
         }
         for (label, t) in found.global {
-            out.push(Shortcut::new(&a.name, &label, t, Scope::Global, Origin::ElectronBundle).bundle(a.bundle.as_deref()).detail("globalShortcut.register in app.asar").estimated(true));
+            rows.push(Shortcut::new(&a.name, &label, t, Scope::Global, Origin::ElectronBundle).bundle(a.bundle.as_deref()).detail("globalShortcut.register in app.asar").estimated(true));
         }
-    }
+        Some(rows)
+    });
+    let scanned = per_app.iter().filter(|x| x.is_some()).count();
+    let out: Vec<Shortcut> = per_app.into_iter().flatten().flatten().collect();
     let n = out.len();
     (out, SourceNote { name: "Electron app code".into(), count: n, status: format!("{scanned} Electron apps scanned"), ok: true })
 }
@@ -1887,18 +1928,46 @@ pub const MAX_LIVE_ITEMS: usize = 4000;
 /// Menu items per top-level menu in browsers.
 pub const BROWSER_MENU_LIMIT: usize = 200;
 
+// The process list, straight from libproc (avoids spawning /bin/ps).
+unsafe extern "C" {
+    /// Fills `buffer` with process ids; returns how many there are.
+    fn proc_listallpids(buffer: *mut std::ffi::c_void, buffersize: i32) -> i32;
+    /// Writes the program path of `pid` into `buffer`; returns its length, or 0.
+    fn proc_pidpath(pid: i32, buffer: *mut std::ffi::c_void, buffersize: u32) -> i32;
+}
+
+/// The ids of all processes: one system call.
+pub fn all_pids() -> Vec<i32> {
+    let n = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+    if n <= 0 {
+        return Vec::new();
+    }
+    // Room for processes that start between the two calls.
+    let mut buf = vec![0i32; n as usize + 64];
+    let byte_len = i32::try_from(buf.len().saturating_mul(std::mem::size_of::<i32>())).unwrap_or(i32::MAX);
+    let got = unsafe { proc_listallpids(buf.as_mut_ptr().cast(), byte_len) };
+    buf.truncate(got.clamp(0, buf.len() as i32) as usize);
+    buf
+}
+
+/// The program file of a process, or None when it exited or cannot be queried.
+pub fn program_of(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    // PROC_PIDPATHINFO_MAXSIZE is 4 * MAXPATHLEN.
+    let mut buf = [0u8; 4096];
+    let n = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).to_string())
+}
+
 /// All processes with their executable paths, including standalone hotkey daemons.
 pub fn running_programs() -> Vec<(i32, String)> {
-    let Ok(o) = Command::new("/bin/ps").args(["-axo", "pid=,comm="]).output() else { return vec![] };
-    let text = String::from_utf8_lossy(&o.stdout);
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        let Some((pid, path)) = line.split_once(' ') else { continue };
-        let Ok(pid) = pid.parse::<i32>() else { continue };
-        out.push((pid, path.trim().to_owned()));
-    }
-    out
+    let mut pids = all_pids();
+    pids.sort_unstable();
+    pids.into_iter()
+        .filter_map(|pid| Some((pid, program_of(pid)?)))
+        .collect()
 }
 
 fn running_apps() -> Vec<(i32, String)> {
@@ -1971,26 +2040,35 @@ pub fn live_menu_shortcuts(apps: &[AppInfo]) -> (LiveMenus, SourceNote) {
             ok: false,
         });
     }
-    let mut out = Vec::new();
-    let mut titles = HashMap::new();
-    let mut read_bundles = Vec::new();
-    let mut incomplete = HashSet::new();
     let mut done = HashSet::new();
+    let mut targets: Vec<(i32, &AppInfo, String)> = Vec::new();
     for (pid, path) in running_apps() {
-        let canon = std::fs::canonicalize(&path).map(|p| p.to_string_lossy().to_string()).unwrap_or(path.clone());
+        let canon = std::fs::canonicalize(&path).map(|p| p.to_string_lossy().to_string()).unwrap_or(path);
         let Some(app) = apps.iter().find(|a| a.path == canon) else { continue };
         let Some(bundle) = app.bundle.clone() else { continue };
         if IGNORED.contains(&bundle.as_str()) || app.background_only || !done.insert(bundle.clone()) {
             continue;
         }
+        targets.push((pid, app, bundle));
+    }
+    let results = par_map(&targets, 8, |(pid, app, bundle)| {
         let limit = BROWSERS.contains(&bundle.as_str()).then_some(BROWSER_MENU_LIMIT);
-        let Some(read) = ax::read_app_menus(pid, MAX_LIVE_ITEMS, limit) else {
-            incomplete.insert(bundle);
-            continue;
+        let Some(read) = ax::read_app_menus(*pid, MAX_LIVE_ITEMS, limit) else {
+            return (bundle.clone(), None, Vec::new(), false);
         };
-        if let Some(paths) = read.titles { titles.insert(bundle.to_ascii_lowercase(), paths); }
-        let shortcuts = live_items_to_shortcuts(&app.name, &bundle, read.items);
-        if read.complete && !shortcuts.is_empty() {
+        let shortcuts = live_items_to_shortcuts(&app.name, bundle, read.items);
+        let ok = read.complete && !shortcuts.is_empty();
+        (bundle.clone(), read.titles, shortcuts, ok)
+    });
+    let mut out = Vec::new();
+    let mut titles = HashMap::new();
+    let mut read_bundles = Vec::new();
+    let mut incomplete = HashSet::new();
+    for (bundle, item_titles, shortcuts, ok) in results {
+        if let Some(paths) = item_titles {
+            titles.insert(bundle.to_ascii_lowercase(), paths);
+        }
+        if ok {
             read_bundles.push(bundle);
         } else {
             incomplete.insert(bundle);
@@ -2119,13 +2197,36 @@ fn load_cache_at(path: &Path) -> std::io::Result<MenuCache> {
     }
 }
 
-/// Keep one app's live menus so the app stays listed after it quits.
-pub fn remember_menus(bundle: &str, list: Vec<Shortcut>, complete: bool) {
-    let apps = installed_apps();
-    let Some(app) = apps.iter().find(|a| a.bundle.as_deref() == Some(bundle)) else {
-        crate::hotkey::log(&format!("remember_menus: skipped unmatched bundle {bundle}"));
-        return;
-    };
+/// Resolve a single non-transient installed `AppInfo` from its bundle id and path without
+/// scanning every application folder.
+pub fn installed_app_at(bundle: &str, path: &str) -> Option<AppInfo> {
+    let canon = std::fs::canonicalize(path).ok()?;
+    if transient_bundle(&canon, Path::new("/Volumes")) {
+        return None;
+    }
+    let info = read_plist(&canon.join("Contents/Info.plist"))?;
+    let d = info.as_dictionary()?;
+    let id = d.get("CFBundleIdentifier").and_then(plist::Value::as_string)?;
+    if id != bundle {
+        return None;
+    }
+    let name = d
+        .get("CFBundleDisplayName")
+        .or_else(|| d.get("CFBundleName"))
+        .and_then(plist::Value::as_string)
+        .filter(|n| !n.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| canon.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
+    Some(AppInfo {
+        name,
+        bundle: Some(bundle.to_owned()),
+        path: canon.to_string_lossy().into_owned(),
+        ..Default::default()
+    })
+}
+
+/// Keep one app's live menus using a known `AppInfo` without rescanning `installed_apps()`.
+pub fn remember_menus_for_app(app: &AppInfo, list: Vec<Shortcut>, complete: bool) {
     update_menu_cache(|cache| {
         if complete {
             cache.remember(app, now_secs(), list);
@@ -2133,6 +2234,16 @@ pub fn remember_menus(bundle: &str, list: Vec<Shortcut>, complete: bool) {
             cache.remember_partial(app, now_secs(), list);
         }
     });
+}
+
+/// Keep one app's live menus so the app stays listed after it quits.
+pub fn remember_menus(bundle: &str, list: Vec<Shortcut>, complete: bool) {
+    let apps = installed_apps();
+    let Some(app) = apps.iter().find(|a| a.bundle.as_deref() == Some(bundle)) else {
+        crate::hotkey::log(&format!("remember_menus: skipped unmatched bundle {bundle}"));
+        return;
+    };
+    remember_menus_for_app(app, list, complete);
 }
 
 pub fn update_menu_cache(change: impl FnOnce(&mut MenuCache)) {
@@ -3282,5 +3393,81 @@ mod tests {
     fn menu_equiv() {
         assert_eq!(trigger_from_menu_equiv("Z", Some(1048576)), Some(Trigger::combo(CMD | SHIFT, "Z")));
         assert_eq!(trigger_from_menu_equiv("h", Some(1572864)), Some(Trigger::combo(CMD | OPT, "H")));
+    }
+
+    #[test]
+    fn par_map_preserves_order_across_workers_and_edge_sizes() {
+        assert!(par_map::<i32, i32>(&[], 4, |x| *x).is_empty());
+        assert_eq!(par_map(&[42], 4, |x| x * 2), vec![84]);
+        let input: Vec<usize> = (0..32).collect();
+        let out = par_map(&input, 6, |&i| {
+            // Vary work slightly so threads finish out of order.
+            if i % 5 == 0 {
+                std::thread::yield_now();
+            }
+            i * 3 + 1
+        });
+        assert_eq!(out, input.iter().map(|&i| i * 3 + 1).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn running_programs_finds_current_process_via_libproc() {
+        let me = std::process::id() as i32;
+        let exe = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        let programs = running_programs();
+        let found = programs.iter().find(|(pid, _)| *pid == me).map(|(_, p)| p.as_str());
+        assert_eq!(found.and_then(|p| std::fs::canonicalize(p).ok()), Some(exe));
+        assert!(program_of(0).is_none());
+        assert!(program_of(-1).is_none());
+    }
+
+    #[test]
+    fn installed_app_at_resolves_valid_bundle_and_rejects_mismatched_or_transient() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("Sample.app");
+        std::fs::create_dir_all(app_dir.join("Contents")).unwrap();
+        let mut d = plist::Dictionary::new();
+        d.insert("CFBundleIdentifier".into(), plist::Value::String("com.example.sample".into()));
+        d.insert("CFBundleDisplayName".into(), plist::Value::String("Sample App".into()));
+        plist::Value::Dictionary(d).to_file_xml(app_dir.join("Contents/Info.plist")).unwrap();
+
+        let resolved = installed_app_at("com.example.sample", &app_dir.to_string_lossy()).unwrap();
+        assert_eq!(resolved.name, "Sample App");
+        assert_eq!(resolved.bundle.as_deref(), Some("com.example.sample"));
+        assert_eq!(PathBuf::from(&resolved.path), std::fs::canonicalize(&app_dir).unwrap());
+
+        assert!(installed_app_at("com.example.other", &app_dir.to_string_lossy()).is_none());
+        assert!(installed_app_at("com.example.sample", "/nonexistent/Missing.app").is_none());
+
+        let trash_app = dir.path().join(".Trash/Trashed.app");
+        std::fs::create_dir_all(trash_app.join("Contents")).unwrap();
+        let mut td = plist::Dictionary::new();
+        td.insert("CFBundleIdentifier".into(), plist::Value::String("com.example.trashed".into()));
+        plist::Value::Dictionary(td).to_file_xml(trash_app.join("Contents/Info.plist")).unwrap();
+        assert!(installed_app_at("com.example.trashed", &trash_app.to_string_lossy()).is_none());
+    }
+
+    #[test]
+    fn container_settings_at_reads_multiple_containers_in_sorted_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut apps = Vec::new();
+        for (bundle, name, keycode) in [
+            ("com.example.zeta", "Zeta", 6i64),
+            ("com.example.alpha", "Alpha", 0i64),
+            ("com.example.beta", "Beta", 11i64),
+        ] {
+            apps.push(AppInfo { name: name.into(), bundle: Some(bundle.into()), ..Default::default() });
+            let prefs = dir.path().join(format!("{bundle}/Data/Library/Preferences"));
+            std::fs::create_dir_all(&prefs).unwrap();
+            let mut values = plist::Dictionary::new();
+            values.insert("hotkeyKeyCode".into(), keycode.into());
+            values.insert("hotkeyModifiers".into(), 768i64.into());
+            plist::Value::Dictionary(values).to_file_xml(prefs.join(format!("{bundle}.plist"))).unwrap();
+        }
+        let (rows, note) = container_settings_at(&apps, &HashSet::new(), dir.path());
+        let owners: Vec<String> = rows.iter().map(|s| s.owner()).collect();
+        assert_eq!(owners, vec!["com.example.alpha", "com.example.beta", "com.example.zeta"]);
+        assert!(note.ok);
+        assert_eq!(note.status, "3 app containers read");
     }
 }
