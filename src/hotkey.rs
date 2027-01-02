@@ -18,16 +18,21 @@ const KEY_HOLDING_DELAY: f64 = 0.5;
 const POLL: Duration = Duration::from_millis(12);
 /// Wait between checks while the event tap runs and no double press is in progress.
 const IDLE_WAIT: Duration = Duration::from_millis(250);
-/// How often the app in front is recorded as the fallback target.
-const FRONT_APP_CHECK: Duration = Duration::from_secs(2);
 
 const COMBINED_SESSION_STATE: i32 = 0;
 const EVENT_KEY_DOWN: u32 = 10;
+const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
+const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
+const K_CG_NULL_WINDOW_ID: u32 = 0;
+const K_CF_NUMBER_SINT32_TYPE: isize = 3;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGEventSourceFlagsState(state: i32) -> u64;
     fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+    fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const std::ffi::c_void;
+    static kCGWindowLayer: *const std::ffi::c_void;
+    static kCGWindowOwnerPID: *const std::ffi::c_void;
 }
 
 fn modifier_flags() -> i64 {
@@ -68,35 +73,203 @@ pub enum HotkeyMsg {
     KeyPressed(Option<crate::model::Trigger>),
 }
 
-/// The app in front, from `lsappinfo` (no permission needed).
-pub fn front_app() -> Option<FrontApp> {
-    let asn = Command::new("/usr/bin/lsappinfo").arg("front").output().ok()?;
-    let asn = String::from_utf8_lossy(&asn.stdout).trim().to_string();
-    if asn.is_empty() {
+/// RAII guard for owned CoreFoundation objects.
+struct CfRef(*const std::ffi::c_void);
+
+impl Drop for CfRef {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct FrontState {
+    current: Option<FrontApp>,
+    last_other: Option<FrontApp>,
+    seq: u64,
+}
+
+fn front_state() -> &'static std::sync::Mutex<FrontState> {
+    static S: std::sync::OnceLock<std::sync::Mutex<FrontState>> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+static WORKSPACE_OBSERVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn record_front(app: Option<FrontApp>) {
+    let mut state = front_state().lock().unwrap_or_else(|e| e.into_inner());
+    state.seq = state.seq.wrapping_add(1);
+    if let Some(ref f) = app {
+        if counts_as_target(f) {
+            state.last_other = Some(f.clone());
+        }
+    }
+    state.current = app;
+}
+
+#[cfg(target_os = "macos")]
+fn front_app_from_ns(app: &objc2_app_kit::NSRunningApplication) -> Option<FrontApp> {
+    let pid: i32 = unsafe { objc2::msg_send![app, processIdentifier] };
+    if pid <= 0 {
         return None;
     }
-    let info = Command::new("/usr/bin/lsappinfo")
-        .args(["info", &asn])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&info.stdout);
-    parse_lsappinfo(&text)
+    let bundle = app.bundleIdentifier()?.to_string();
+    if bundle.is_empty() {
+        return None;
+    }
+    let name = app.localizedName().map(|n| n.to_string()).unwrap_or_default();
+    let path = app
+        .bundleURL()
+        .and_then(|u| u.path())
+        .map(|p| p.to_string())
+        .filter(|p| p.ends_with(".app"));
+    Some(FrontApp { bundle, pid, name, path })
 }
 
-/// An open app by its id, from `lsappinfo` (no permission needed). None when it is not open.
+#[cfg(target_os = "macos")]
+fn running_app_by_pid(pid: i32) -> Option<objc2::rc::Retained<objc2_app_kit::NSRunningApplication>> {
+    if pid <= 0 {
+        return None;
+    }
+    unsafe {
+        objc2::msg_send![
+            <objc2_app_kit::NSRunningApplication as objc2::ClassType>::class(),
+            runningApplicationWithProcessIdentifier: pid
+        ]
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn front_app_live() -> Option<FrontApp> {
+    objc2::rc::autoreleasepool(|_| {
+        let app = objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication()?;
+        front_app_from_ns(&app)
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn front_app_live() -> Option<FrontApp> {
+    None
+}
+
+/// Main-thread observer for `NSWorkspaceDidActivateApplicationNotification`.
+/// Keeps `current_front` and `last_other` up to date on every app switch without polling.
+#[cfg(target_os = "macos")]
+pub struct WorkspaceObserver {
+    observer: objc2::rc::Retained<objc2::runtime::AnyObject>,
+}
+
+#[cfg(target_os = "macos")]
+impl WorkspaceObserver {
+    pub fn start() -> Option<Self> {
+        use objc2_app_kit::{
+            NSRunningApplication, NSWorkspace, NSWorkspaceApplicationKey,
+            NSWorkspaceDidActivateApplicationNotification,
+        };
+        use objc2_foundation::NSNotification;
+        use std::ptr::NonNull;
+
+        objc2::MainThreadMarker::new()?;
+        objc2::rc::autoreleasepool(|_| {
+            let workspace = NSWorkspace::sharedWorkspace();
+            let initial = workspace.frontmostApplication().and_then(|a| front_app_from_ns(&a));
+            record_front(initial);
+            let block = block2::RcBlock::new(move |note: NonNull<NSNotification>| {
+                objc2::rc::autoreleasepool(|_| {
+                    let note = unsafe { note.as_ref() };
+                    let front = match note
+                        .userInfo()
+                        .and_then(|info| unsafe { info.objectForKey(NSWorkspaceApplicationKey) })
+                        .and_then(|obj| obj.downcast::<NSRunningApplication>().ok())
+                    {
+                        Some(app) => front_app_from_ns(&app),
+                        None => front_app_live(),
+                    };
+                    record_front(front);
+                });
+            });
+            let center = workspace.notificationCenter();
+            let raw = unsafe {
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(NSWorkspaceDidActivateApplicationNotification),
+                    None,
+                    None,
+                    &block,
+                )
+            };
+            let observer = unsafe { objc2::rc::Retained::cast_unchecked::<objc2::runtime::AnyObject>(raw) };
+            WORKSPACE_OBSERVING.store(true, std::sync::atomic::Ordering::Release);
+            Some(Self { observer })
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for WorkspaceObserver {
+    fn drop(&mut self) {
+        WORKSPACE_OBSERVING.store(false, std::sync::atomic::Ordering::Release);
+        {
+            let mut state = front_state().lock().unwrap_or_else(|e| e.into_inner());
+            state.seq = state.seq.wrapping_add(1);
+            state.current = None;
+        }
+        objc2::rc::autoreleasepool(|_| {
+            let center = objc2_app_kit::NSWorkspace::sharedWorkspace().notificationCenter();
+            unsafe { center.removeObserver(&self.observer) };
+        });
+    }
+}
+
+/// The app in front, from the `NSWorkspace` activation observer (with live `NSWorkspace` fallback).
+pub fn front_app() -> Option<FrontApp> {
+    if WORKSPACE_OBSERVING.load(std::sync::atomic::Ordering::Acquire) {
+        let state = front_state().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(app) = state.current.clone() {
+            return Some(app);
+        }
+    }
+    front_app_live()
+}
+
+/// An open app by its bundle id, from `NSRunningApplication`. None when it is not open.
 pub fn running_app(bundle: &str) -> Option<FrontApp> {
-    let info = Command::new("/usr/bin/lsappinfo").args(["info", bundle]).output().ok()?;
-    parse_lsappinfo(&String::from_utf8_lossy(&info.stdout))
+    if bundle.is_empty() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        objc2::rc::autoreleasepool(|_| {
+            let id = objc2_foundation::NSString::from_str(bundle);
+            let list = objc2_app_kit::NSRunningApplication::runningApplicationsWithBundleIdentifier(&id);
+            list.iter().find_map(|app| front_app_from_ns(&app))
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
-/// `lsappinfo info` text: `"Safari" ASN:… (in front)`, `bundleID="com.apple.Safari"`, `pid = 69062 …`.
-fn parse_lsappinfo(text: &str) -> Option<FrontApp> {
-    let after = |key: &str| text.find(key).map(|i| &text[i + key.len()..]);
-    let bundle = after("bundleID=\"").and_then(|r| r.split('"').next()).map(String::from);
-    let pid = after("pid = ").and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).and_then(|d| d.parse().ok());
-    let name = text.trim_start().strip_prefix('"').and_then(|r| r.split('"').next()).map(String::from);
-    let path = after("bundle path=\"").and_then(|r| r.split('"').next()).filter(|p| p.ends_with(".app")).map(String::from);
-    Some(FrontApp { bundle: bundle?, pid: pid?, name: name.unwrap_or_default(), path })
+/// The bundle identifier of a running process via `NSRunningApplication`, or None.
+pub(crate) fn bundle_of_pid(pid: i32) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        if pid <= 0 {
+            return None;
+        }
+        objc2::rc::autoreleasepool(|_| {
+            let app = running_app_by_pid(pid)?;
+            let bundle = app.bundleIdentifier()?.to_string();
+            (!bundle.is_empty()).then_some(bundle)
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 fn is_self(app: &FrontApp) -> bool {
@@ -116,7 +289,7 @@ fn counts_as_target(app: &FrontApp) -> bool {
 
 /// When this app becomes active itself, it gives focus back to the other active app.
 pub fn give_focus_back(app: &FrontApp) {
-    if front_app().is_some_and(|f| is_self(&f)) {
+    if front_app_live().is_some_and(|f| is_self(&f)) {
         if let Err(e) = Command::new("/usr/bin/open").args(["-b", &app.bundle]).spawn() {
             log(&format!("give_focus_back: could not activate {}: {e}", app.bundle));
         }
@@ -324,6 +497,13 @@ unsafe extern "C" {
     fn CFRunLoopRunInMode(mode: *const std::ffi::c_void, seconds: f64, return_after_source: bool) -> i32;
     fn CFMachPortInvalidate(port: *const std::ffi::c_void);
     fn CFRelease(cf: *const std::ffi::c_void);
+    fn CFArrayGetCount(array: *const std::ffi::c_void) -> isize;
+    fn CFArrayGetValueAtIndex(array: *const std::ffi::c_void, idx: isize) -> *const std::ffi::c_void;
+    fn CFDictionaryGetValue(dict: *const std::ffi::c_void, key: *const std::ffi::c_void) -> *const std::ffi::c_void;
+    fn CFNumberGetValue(number: *const std::ffi::c_void, the_type: isize, value_ptr: *mut std::ffi::c_void) -> bool;
+    fn CFGetTypeID(cf: *const std::ffi::c_void) -> usize;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFDictionaryGetTypeID() -> usize;
 }
 
 /// Modifier changes are relevant to Peek gestures.
@@ -484,67 +664,141 @@ unsafe fn run_tap(tap: &mut TapContext, mask: u64, ctx: &eframe::egui::Context) 
     }
 }
 
-fn last_other() -> &'static std::sync::Mutex<Option<FrontApp>> {
-    static L: std::sync::OnceLock<std::sync::Mutex<Option<FrontApp>>> = std::sync::OnceLock::new();
-    L.get_or_init(Default::default)
-}
-
 /// The last app in front that is not Keyclash.
 pub fn last_other_app() -> Option<FrontApp> {
-    last_other().lock().unwrap_or_else(|e| e.into_inner()).clone()
+    front_state().lock().unwrap_or_else(|e| e.into_inner()).last_other.clone()
+}
+
+fn target_app_with(
+    observing: bool,
+    live_front: impl FnOnce() -> Option<FrontApp>,
+    visible_fallback: impl FnOnce() -> Option<FrontApp>,
+) -> Option<FrontApp> {
+    let before_seq = {
+        let state = front_state().lock().unwrap_or_else(|e| e.into_inner());
+        if observing {
+            if let Some(ref cur) = state.current {
+                if counts_as_target(cur) {
+                    return Some(cur.clone());
+                }
+                if let Some(ref last) = state.last_other {
+                    return Some(last.clone());
+                }
+            }
+        }
+        state.seq
+    };
+    if let Some(f) = live_front().filter(counts_as_target) {
+        let mut state = front_state().lock().unwrap_or_else(|e| e.into_inner());
+        if state.seq == before_seq {
+            state.last_other = Some(f.clone());
+            state.current = Some(f.clone());
+            state.seq = state.seq.wrapping_add(1);
+            return Some(f);
+        }
+        if let Some(ref cur) = state.current {
+            if counts_as_target(cur) {
+                return Some(cur.clone());
+            }
+        }
+        if let Some(ref last) = state.last_other {
+            return Some(last.clone());
+        }
+        return Some(f);
+    }
+    let fallback_seq = {
+        let state = front_state().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref last) = state.last_other {
+            return Some(last.clone());
+        }
+        state.seq
+    };
+    // Nothing recorded yet (Keyclash was in front since it started): take the app behind it.
+    let f = visible_fallback()?;
+    let mut state = front_state().lock().unwrap_or_else(|e| e.into_inner());
+    if state.seq == fallback_seq && state.last_other.is_none() {
+        state.last_other = Some(f.clone());
+        state.seq = state.seq.wrapping_add(1);
+        return Some(f);
+    }
+    state.last_other.clone().or(Some(f))
 }
 
 /// The app the panel is for: the app in front now,
 /// or the last app that counted when Keyclash or an ignored app is in front.
 pub fn target_app() -> Option<FrontApp> {
-    match front_app() {
-        Some(f) if counts_as_target(&f) => {
-            *last_other().lock().unwrap_or_else(|e| e.into_inner()) = Some(f.clone());
-            Some(f)
-        }
-        _ => last_other_app().or_else(|| {
-            // Nothing recorded yet (Keyclash was in front since it started): take the app behind it.
-            let f = first_visible_target()?;
-            *last_other().lock().unwrap_or_else(|e| e.into_inner()) = Some(f.clone());
-            Some(f)
-        }),
+    target_app_with(
+        WORKSPACE_OBSERVING.load(std::sync::atomic::Ordering::Acquire),
+        front_app_live,
+        first_visible_target,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn cf_dict_i32(dict: *const std::ffi::c_void, key: *const std::ffi::c_void) -> Option<i32> {
+    if dict.is_null() || key.is_null() {
+        return None;
     }
+    let val = unsafe { CFDictionaryGetValue(dict, key) };
+    if val.is_null() || unsafe { CFGetTypeID(val) != CFNumberGetTypeID() } {
+        return None;
+    }
+    let mut out: i32 = 0;
+    let ok = unsafe { CFNumberGetValue(val, K_CF_NUMBER_SINT32_TYPE, (&mut out as *mut i32).cast()) };
+    ok.then_some(out)
 }
 
-/// `lsappinfo visibleProcessList` text, front to back: `ASN:0x0-0x19019-"Google_Chrome": ASN:…`.
-fn visible_asns(text: &str) -> Vec<String> {
-    text.split_whitespace()
-        .filter(|t| t.starts_with("ASN:"))
-        .filter_map(|t| t.split("-\"").next())
-        .map(|a| format!("{a}:"))
-        .collect()
-}
-
-/// The frontmost visible app that counts as a target. It walks the running
-/// apps in the same way when the app in front is ignored.
+/// The frontmost visible app that counts as a target, using on-screen layer-0 windows
+/// from CoreGraphics with a regular unhidden `NSWorkspace` running-apps fallback.
 fn first_visible_target() -> Option<FrontApp> {
-    let out = Command::new("/usr/bin/lsappinfo").arg("visibleProcessList").output().ok()?;
-    for asn in visible_asns(&String::from_utf8_lossy(&out.stdout)).into_iter().take(8) {
-        let Ok(info) = Command::new("/usr/bin/lsappinfo").args(["info", &asn]).output() else { continue };
-        if let Some(f) = parse_lsappinfo(&String::from_utf8_lossy(&info.stdout)).filter(counts_as_target) {
-            return Some(f);
-        }
+    #[cfg(target_os = "macos")]
+    {
+        objc2::rc::autoreleasepool(|_| {
+            let list = CfRef(unsafe {
+                CGWindowListCopyWindowInfo(
+                    K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+                    K_CG_NULL_WINDOW_ID,
+                )
+            });
+            if !list.0.is_null() {
+                let count = unsafe { CFArrayGetCount(list.0) };
+                let dict_type = unsafe { CFDictionaryGetTypeID() };
+                let mut seen_pids = std::collections::HashSet::new();
+                for i in 0..count {
+                    let entry = unsafe { CFArrayGetValueAtIndex(list.0, i) };
+                    if entry.is_null() || unsafe { CFGetTypeID(entry) != dict_type } {
+                        continue;
+                    }
+                    let layer = cf_dict_i32(entry, unsafe { kCGWindowLayer });
+                    if layer != Some(0) {
+                        continue;
+                    }
+                    let Some(pid) = cf_dict_i32(entry, unsafe { kCGWindowOwnerPID }) else { continue };
+                    if pid <= 0 || !seen_pids.insert(pid) {
+                        continue;
+                    }
+                    if let Some(app) = running_app_by_pid(pid).and_then(|a| front_app_from_ns(&a)).filter(counts_as_target) {
+                        return Some(app);
+                    }
+                }
+            }
+            let running = objc2_app_kit::NSWorkspace::sharedWorkspace().runningApplications();
+            running.iter().find_map(|app| {
+                if app.activationPolicy() != objc2_app_kit::NSApplicationActivationPolicy::Regular || app.isHidden() {
+                    return None;
+                }
+                front_app_from_ns(&app).filter(counts_as_target)
+            })
+        })
     }
-    None
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 /// Start the watcher. `panel_open` tells it to also report key presses.
 pub fn start(tx: Sender<HotkeyMsg>, ctx: eframe::egui::Context, panel_open: std::sync::Arc<std::sync::atomic::AtomicBool>) {
-    // The last app in front that counts, kept for when Keyclash itself (or Spotlight…) is in front.
-    // The app in front is also read at the moment of ⌘ ⌘ (`target_app`), so this slow check is only the fallback.
-    std::thread::spawn(move || loop {
-        if let Some(f) = front_app() {
-            if counts_as_target(&f) {
-                *last_other().lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
-            }
-        }
-        std::thread::sleep(FRONT_APP_CHECK);
-    });
     DEBUG_KEYS.store(
         crate::sources::data_dir().join("debug-keys").exists(),
         std::sync::atomic::Ordering::Relaxed,
@@ -824,15 +1078,238 @@ mod tests {
     }
 
     #[test]
-    fn reads_lsappinfo() {
-        let t = "\"Safari\" ASN:0x0-0x38e58e2: (in front) \n    bundleID=\"com.apple.Safari\"\n    bundle path=\"/Applications/Safari.app\"\n    pid = 69062 type=\"Foreground\"\n";
-        let f = parse_lsappinfo(t).unwrap();
-        assert_eq!((f.bundle.as_str(), f.pid, f.name.as_str()), ("com.apple.Safari", 69062, "Safari"));
+    fn native_running_app_and_pid_lookups_guard_invalid_inputs() {
+        assert!(running_app("").is_none());
+        assert!(running_app("com.example.definitely-not-running-keyclash-test").is_none());
+        assert!(bundle_of_pid(0).is_none());
+        assert!(bundle_of_pid(-1).is_none());
+        assert!(running_app_by_pid(0).is_none());
+        assert!(running_app_by_pid(-42).is_none());
     }
+
+    struct FrontStateTestGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        saved_state: FrontState,
+        saved_observing: bool,
+    }
+
+    impl FrontStateTestGuard {
+        fn lock() -> Self {
+            static TEST_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+            let lock = TEST_LOCK
+                .get_or_init(|| std::sync::Mutex::new(()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let saved_state = front_state().lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let saved_observing = WORKSPACE_OBSERVING.load(std::sync::atomic::Ordering::Acquire);
+            Self { _lock: lock, saved_state, saved_observing }
+        }
+    }
+
+    impl Drop for FrontStateTestGuard {
+        fn drop(&mut self) {
+            WORKSPACE_OBSERVING.store(self.saved_observing, std::sync::atomic::Ordering::Release);
+            *front_state().lock().unwrap_or_else(|e| e.into_inner()) = self.saved_state.clone();
+        }
+    }
+
     #[test]
-    fn reads_visible_process_list() {
-        let t = "ASN:0x0-0x19019-\"Google_Chrome\": ASN:0x0-0x3f12f0f-\"Shortcut_Atlas\": ASN:0x0-0x2589587-\"T3_Code_(Nightly)\": ";
-        assert_eq!(visible_asns(t), vec!["ASN:0x0-0x19019:", "ASN:0x0-0x3f12f0f:", "ASN:0x0-0x2589587:"]);
+    fn record_front_tracks_current_front_and_skips_ignored_for_last_other() {
+        let _guard = FrontStateTestGuard::lock();
+        let target = FrontApp {
+            bundle: "com.apple.Safari".into(),
+            pid: std::process::id() as i32 + 100,
+            name: "Safari".into(),
+            path: Some("/Applications/Safari.app".into()),
+        };
+        let ignored = FrontApp {
+            bundle: crate::sources::IGNORED[0].into(),
+            pid: std::process::id() as i32 + 101,
+            name: "SystemUIServer".into(),
+            path: None,
+        };
+        let own = FrontApp {
+            bundle: crate::bundle::BUNDLE_ID.into(),
+            pid: std::process::id() as i32,
+            name: "Keyclash".into(),
+            path: None,
+        };
+
+        record_front(Some(target.clone()));
+        assert_eq!(front_state().lock().unwrap_or_else(|e| e.into_inner()).current.as_ref().map(|a| a.bundle.as_str()), Some("com.apple.Safari"));
+        assert_eq!(last_other_app().as_ref().map(|a| a.bundle.as_str()), Some("com.apple.Safari"));
+
+        record_front(Some(ignored));
+        assert_eq!(front_state().lock().unwrap_or_else(|e| e.into_inner()).current.as_ref().map(|a| a.bundle.as_str()), Some(crate::sources::IGNORED[0]));
+        assert_eq!(last_other_app().as_ref().map(|a| a.bundle.as_str()), Some("com.apple.Safari"));
+
+        record_front(Some(own));
+        assert_eq!(front_state().lock().unwrap_or_else(|e| e.into_inner()).current.as_ref().map(|a| a.bundle.as_str()), Some(crate::bundle::BUNDLE_ID));
+        assert_eq!(last_other_app().as_ref().map(|a| a.bundle.as_str()), Some("com.apple.Safari"));
+
+        // Unrepresentable activation (e.g., an unbundled binary) clears `current` while preserving `last_other`.
+        record_front(None);
+        assert!(front_state().lock().unwrap_or_else(|e| e.into_inner()).current.is_none());
+        assert_eq!(last_other_app().as_ref().map(|a| a.bundle.as_str()), Some("com.apple.Safari"));
+        assert_eq!(target_app_with(true, || None, || None).as_ref().map(|a| a.bundle.as_str()), Some("com.apple.Safari"));
+    }
+
+    #[test]
+    fn front_state_never_overwrites_newer_activation_under_concurrency() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let _guard = FrontStateTestGuard::lock();
+        WORKSPACE_OBSERVING.store(true, Ordering::Release);
+        let mk = |n: u32| FrontApp {
+            bundle: format!("com.example.app.{n}"),
+            pid: std::process::id() as i32 + 1000 + n as i32,
+            name: format!("App {n}"),
+            path: None,
+        };
+
+        // 1. Deterministic seq-guard test: a slow fallback lookup started before a newer activation
+        //    must not overwrite the newer `last_other` or `current`.
+        record_front(Some(mk(1)));
+        let chosen = target_app_with(
+            false,
+            || {
+                // Newer activation arrives while the live lookup is in flight.
+                record_front(Some(mk(2)));
+                Some(mk(1))
+            },
+            || None,
+        );
+        assert_eq!(chosen.as_ref().map(|a| a.bundle.as_str()), Some("com.example.app.2"));
+        assert_eq!(last_other_app().as_ref().map(|a| a.bundle.as_str()), Some("com.example.app.2"));
+        assert_eq!(
+            front_state().lock().unwrap_or_else(|e| e.into_inner()).current.as_ref().map(|a| a.bundle.as_str()),
+            Some("com.example.app.2"),
+        );
+
+        // 1b. Deterministic seq-guard test for `visible_fallback`: if a real activation arrives
+        //     while `first_visible_target()` is running, the fallback must not overwrite it.
+        {
+            let mut st = front_state().lock().unwrap_or_else(|e| e.into_inner());
+            st.current = None;
+            st.last_other = None;
+            st.seq = st.seq.wrapping_add(1);
+        }
+        let chosen_vis = target_app_with(
+            false,
+            || None,
+            || {
+                record_front(Some(mk(3)));
+                Some(mk(1))
+            },
+        );
+        assert_eq!(chosen_vis.as_ref().map(|a| a.bundle.as_str()), Some("com.example.app.3"));
+        assert_eq!(last_other_app().as_ref().map(|a| a.bundle.as_str()), Some("com.example.app.3"));
+
+        // 2. Concurrent stress test: writer advances monotonic app ids while concurrent readers call
+        //    `target_app_with` (both observing and non-observing fallback) and `front_app`.
+        //    `last_other` must remain monotonically non-decreasing (never reverted to an older app).
+        record_front(Some(mk(0)));
+        let done = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(4));
+        let parse_id = |b: &str| b.strip_prefix("com.example.app.").and_then(|s| s.parse::<u32>().ok());
+
+        std::thread::scope(|sc| {
+            let done_w = Arc::clone(&done);
+            let start_w = Arc::clone(&start);
+            sc.spawn(move || {
+                start_w.wait();
+                for i in 1..=5_000u32 {
+                    if i % 7 == 0 {
+                        record_front(None);
+                    } else if i % 5 == 0 {
+                        record_front(Some(FrontApp {
+                            bundle: crate::bundle::BUNDLE_ID.into(),
+                            pid: std::process::id() as i32,
+                            name: "Keyclash".into(),
+                            path: None,
+                        }));
+                    } else {
+                        record_front(Some(mk(i)));
+                    }
+                }
+                done_w.store(true, Ordering::Release);
+            });
+
+            // Observing reader verifying monotonic `last_other` and atomic `target_app_with`.
+            let done_r1 = Arc::clone(&done);
+            let start_r1 = Arc::clone(&start);
+            sc.spawn(move || {
+                start_r1.wait();
+                let mut max_seen = 0u32;
+                while !done_r1.load(Ordering::Acquire) {
+                    if let Some(t) = target_app_with(true, || None, || None) {
+                        if let Some(id) = parse_id(&t.bundle) {
+                            assert!(id >= max_seen, "target_app regressed from {max_seen} to {id}");
+                            max_seen = id;
+                        }
+                    }
+                    if let Some(f) = front_app() {
+                        let _ = f.bundle;
+                    }
+                }
+            });
+
+            // Slow live-fallback contender: captures current snapshot, yields so newer activations
+            // race ahead, then tries to return the older snapshot through `target_app_with(false)`.
+            let done_r2 = Arc::clone(&done);
+            let start_r2 = Arc::clone(&start);
+            sc.spawn(move || {
+                start_r2.wait();
+                while !done_r2.load(Ordering::Acquire) {
+                    let _ = target_app_with(
+                        false,
+                        || {
+                            let snap = front_state().lock().unwrap_or_else(|e| e.into_inner()).current.clone();
+                            std::thread::yield_now();
+                            snap
+                        },
+                        || None,
+                    );
+                }
+            });
+
+            // Monotonic `last_other_app` observer.
+            let done_r3 = Arc::clone(&done);
+            let start_r3 = Arc::clone(&start);
+            sc.spawn(move || {
+                start_r3.wait();
+                let mut max_seen = 0u32;
+                while !done_r3.load(Ordering::Acquire) {
+                    if let Some(last) = last_other_app() {
+                        let id = parse_id(&last.bundle).expect("last_other should be a target app");
+                        assert!(id >= max_seen, "last_other regressed from {max_seen} to {id}");
+                        max_seen = id;
+                    }
+                }
+            });
+        });
+
+        // Final `last_other` must be the last monotonic target written (4999).
+        assert_eq!(last_other_app().as_ref().map(|a| a.bundle.as_str()), Some("com.example.app.4999"));
+    }
+
+    #[test]
+    fn native_macos_queries_succeed_without_panicking() {
+        let _guard = FrontStateTestGuard::lock();
+        // Finder is normally running in a macOS GUI session; in headless CI it may not be.
+        if let Some(finder) = running_app("com.apple.finder") {
+            assert_eq!(finder.bundle, "com.apple.finder");
+            assert!(finder.pid > 0);
+            assert_eq!(bundle_of_pid(finder.pid).as_deref(), Some("com.apple.finder"));
+        }
+        // Exercise front_app() and first_visible_target() live paths cleanly.
+        let _ = front_app();
+        if let Some(vis) = first_visible_target() {
+            assert!(vis.pid > 0);
+            assert!(!vis.bundle.is_empty());
+            assert!(counts_as_target(&vis));
+        }
     }
 
     fn at(t0: Instant, ms: u64) -> Instant {

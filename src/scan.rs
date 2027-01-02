@@ -176,13 +176,22 @@ pub fn quick_scan() -> ScanResult {
 /// Slow sources: Electron bundles and live menus. Runs in the background.
 pub fn deep_scan(base: &ScanResult) -> ScanResult {
     let mut r = ScanResult { apps: base.apps.clone(), ax_trusted: crate::ax::is_trusted(), ..Default::default() };
-    let (el, n) = electron_shortcuts(&r.apps);
+    let apps = &r.apps;
+    let ((el, el_note), (LiveMenus { rows: live, complete: bundles, incomplete, titles }, live_note)) =
+        std::thread::scope(|sc| {
+            let h_el = sc.spawn(|| electron_shortcuts(apps));
+            let live = live_menu_shortcuts(apps);
+            let el = h_el.join().unwrap_or_else(|_| {
+                crate::hotkey::log("deep_scan: electron_shortcuts worker panicked");
+                (Vec::new(), SourceNote { name: "Electron app code".into(), count: 0, status: "Electron scan failed".into(), ok: false })
+            });
+            (el, live)
+        });
     r.shortcuts.extend(el);
-    r.notes.push(n);
+    r.notes.push(el_note);
 
-    let (LiveMenus { rows: live, complete: bundles, incomplete, titles }, n) = live_menu_shortcuts(&r.apps);
     r.menu_titles = titles;
-    r.notes.push(n);
+    r.notes.push(live_note);
     if !bundles.is_empty() || !live.is_empty() {
         let now = now_secs();
         let mut by_bundle: HashMap<&str, Vec<Shortcut>> = HashMap::new();

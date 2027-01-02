@@ -3,7 +3,7 @@
 //! bar a few seconds later and remembers the result, so the list fills while you work.
 
 use crate::model::*;
-use crate::sources;
+use crate::sources::{self, all_pids, program_of};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -29,40 +29,11 @@ fn due(elapsed: u64, tries: usize) -> bool {
 
 /// An app that started while the watcher runs.
 struct Fresh {
+    app: AppInfo,
     bundle: String,
     name: String,
     seen: Instant,
     tries: usize,
-}
-
-// The process list, straight from the system. The watcher runs for as long as the app does,
-// so it must not start a `ps` program every few seconds (about 50 ms of CPU each time).
-unsafe extern "C" {
-    /// Fills `buffer` with process ids; returns how many there are.
-    fn proc_listallpids(buffer: *mut std::ffi::c_void, buffersize: i32) -> i32;
-    /// Writes the program path of `pid` into `buffer`; returns its length, or 0.
-    fn proc_pidpath(pid: i32, buffer: *mut std::ffi::c_void, buffersize: u32) -> i32;
-}
-
-/// The ids of all processes: one system call.
-fn all_pids() -> Vec<i32> {
-    let n = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
-    if n <= 0 {
-        return Vec::new();
-    }
-    // Room for processes that start between the two calls.
-    let mut buf = vec![0i32; n as usize + 64];
-    let got = unsafe { proc_listallpids(buf.as_mut_ptr().cast(), (buf.len() * 4) as i32) };
-    buf.truncate(got.clamp(0, buf.len() as i32) as usize);
-    buf
-}
-
-/// The program file of a process. None for a process of another user.
-fn program_of(pid: i32) -> Option<String> {
-    // PROC_PIDPATHINFO_MAXSIZE is 4 * MAXPATHLEN.
-    let mut buf = [0u8; 4096];
-    let n = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
-    (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).to_string())
 }
 
 /// The installed app at a bundle path.
@@ -135,7 +106,7 @@ pub fn start(tx: mpsc::Sender<LearnMsg>, ctx: eframe::egui::Context) {
                 if let (Some(a), Some(b), false) = (app, &bundle, first_pass) {
                     if readable(a) {
                         crate::hotkey::log(&format!("learn: {} started", a.name));
-                        fresh.insert(pid, Fresh { bundle: b.clone(), name: a.name.clone(), seen: Instant::now(), tries: 0 });
+                        fresh.insert(pid, Fresh { app: a.clone(), bundle: b.clone(), name: a.name.clone(), seen: Instant::now(), tries: 0 });
                     }
                 }
                 if bundle.is_none() && !first_pass {
@@ -182,7 +153,7 @@ pub fn start(tx: mpsc::Sender<LearnMsg>, ctx: eframe::egui::Context) {
                 if list.is_empty() && titles.is_none() { continue; }
                 if !list.is_empty() {
                     crate::hotkey::log(&format!("learn: read {} shortcuts from {} (read {})", list.len(), f.name, f.tries));
-                    sources::remember_menus(&f.bundle, list.clone(), complete);
+                    sources::remember_menus_for_app(&f.app, list.clone(), complete);
                 }
                 changed |= tx.send(LearnMsg::Learned { name: f.name.clone(), bundle: f.bundle.clone(), shortcuts: list, complete, titles }).is_ok();
             }

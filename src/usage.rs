@@ -437,12 +437,9 @@ pub fn trigger_pressed(t: Trigger, bundle: Option<String>) {
     send_usage(Msg::Trigger(t, bundle));
 }
 
-/// The app that owns a process: `lsappinfo info -only bundleid <pid>` prints `bundleID="com.apple.Safari"`.
+/// The app that owns a process, via `NSRunningApplication`.
 fn bundle_of_pid(pid: i32) -> Option<String> {
-    let out = std::process::Command::new("/usr/bin/lsappinfo").args(["info", "-only", "bundleid", &pid.to_string()]).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let b = text.split("bundleID=\"").nth(1)?.split('"').next()?.to_string();
-    (!b.is_empty()).then_some(b)
+    crate::hotkey::bundle_of_pid(pid)
 }
 
 /// Start the counter. Only the installed app counts, so a test copy does not count each press twice.
