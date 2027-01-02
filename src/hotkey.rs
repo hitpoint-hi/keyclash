@@ -84,18 +84,29 @@ impl Drop for CfRef {
     }
 }
 
-fn current_front() -> &'static std::sync::Mutex<Option<FrontApp>> {
-    static F: std::sync::OnceLock<std::sync::Mutex<Option<FrontApp>>> = std::sync::OnceLock::new();
-    F.get_or_init(Default::default)
+#[derive(Clone, Default)]
+struct FrontState {
+    current: Option<FrontApp>,
+    last_other: Option<FrontApp>,
+    seq: u64,
+}
+
+fn front_state() -> &'static std::sync::Mutex<FrontState> {
+    static S: std::sync::OnceLock<std::sync::Mutex<FrontState>> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default)
 }
 
 static WORKSPACE_OBSERVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn record_front(app: FrontApp) {
-    if counts_as_target(&app) {
-        *last_other().lock().unwrap_or_else(|e| e.into_inner()) = Some(app.clone());
+fn record_front(app: Option<FrontApp>) {
+    let mut state = front_state().lock().unwrap_or_else(|e| e.into_inner());
+    state.seq = state.seq.wrapping_add(1);
+    if let Some(ref f) = app {
+        if counts_as_target(f) {
+            state.last_other = Some(f.clone());
+        }
     }
-    *current_front().lock().unwrap_or_else(|e| e.into_inner()) = Some(app);
+    state.current = app;
 }
 
 #[cfg(target_os = "macos")]
@@ -163,21 +174,20 @@ impl WorkspaceObserver {
         objc2::MainThreadMarker::new()?;
         objc2::rc::autoreleasepool(|_| {
             let workspace = NSWorkspace::sharedWorkspace();
-            if let Some(app) = workspace.frontmostApplication().and_then(|a| front_app_from_ns(&a)) {
-                record_front(app);
-            }
+            let initial = workspace.frontmostApplication().and_then(|a| front_app_from_ns(&a));
+            record_front(initial);
             let block = block2::RcBlock::new(move |note: NonNull<NSNotification>| {
                 objc2::rc::autoreleasepool(|_| {
                     let note = unsafe { note.as_ref() };
-                    let front = note
+                    let front = match note
                         .userInfo()
                         .and_then(|info| unsafe { info.objectForKey(NSWorkspaceApplicationKey) })
                         .and_then(|obj| obj.downcast::<NSRunningApplication>().ok())
-                        .and_then(|app| front_app_from_ns(&app))
-                        .or_else(front_app_live);
-                    if let Some(app) = front {
-                        record_front(app);
-                    }
+                    {
+                        Some(app) => front_app_from_ns(&app),
+                        None => front_app_live(),
+                    };
+                    record_front(front);
                 });
             });
             let center = workspace.notificationCenter();
@@ -200,7 +210,11 @@ impl WorkspaceObserver {
 impl Drop for WorkspaceObserver {
     fn drop(&mut self) {
         WORKSPACE_OBSERVING.store(false, std::sync::atomic::Ordering::Release);
-        *current_front().lock().unwrap_or_else(|e| e.into_inner()) = None;
+        {
+            let mut state = front_state().lock().unwrap_or_else(|e| e.into_inner());
+            state.seq = state.seq.wrapping_add(1);
+            state.current = None;
+        }
         objc2::rc::autoreleasepool(|_| {
             let center = objc2_app_kit::NSWorkspace::sharedWorkspace().notificationCenter();
             unsafe { center.removeObserver(&self.observer) };
@@ -211,7 +225,8 @@ impl Drop for WorkspaceObserver {
 /// The app in front, from the `NSWorkspace` activation observer (with live `NSWorkspace` fallback).
 pub fn front_app() -> Option<FrontApp> {
     if WORKSPACE_OBSERVING.load(std::sync::atomic::Ordering::Acquire) {
-        if let Some(app) = current_front().lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        let state = front_state().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(app) = state.current.clone() {
             return Some(app);
         }
     }
@@ -274,7 +289,7 @@ fn counts_as_target(app: &FrontApp) -> bool {
 
 /// When this app becomes active itself, it gives focus back to the other active app.
 pub fn give_focus_back(app: &FrontApp) {
-    if front_app().is_some_and(|f| is_self(&f)) {
+    if front_app_live().is_some_and(|f| is_self(&f)) {
         if let Err(e) = Command::new("/usr/bin/open").args(["-b", &app.bundle]).spawn() {
             log(&format!("give_focus_back: could not activate {}: {e}", app.bundle));
         }
@@ -649,31 +664,74 @@ unsafe fn run_tap(tap: &mut TapContext, mask: u64, ctx: &eframe::egui::Context) 
     }
 }
 
-fn last_other() -> &'static std::sync::Mutex<Option<FrontApp>> {
-    static L: std::sync::OnceLock<std::sync::Mutex<Option<FrontApp>>> = std::sync::OnceLock::new();
-    L.get_or_init(Default::default)
-}
-
 /// The last app in front that is not Keyclash.
 pub fn last_other_app() -> Option<FrontApp> {
-    last_other().lock().unwrap_or_else(|e| e.into_inner()).clone()
+    front_state().lock().unwrap_or_else(|e| e.into_inner()).last_other.clone()
+}
+
+fn target_app_with(
+    observing: bool,
+    live_front: impl FnOnce() -> Option<FrontApp>,
+    visible_fallback: impl FnOnce() -> Option<FrontApp>,
+) -> Option<FrontApp> {
+    let before_seq = {
+        let state = front_state().lock().unwrap_or_else(|e| e.into_inner());
+        if observing {
+            if let Some(ref cur) = state.current {
+                if counts_as_target(cur) {
+                    return Some(cur.clone());
+                }
+                if let Some(ref last) = state.last_other {
+                    return Some(last.clone());
+                }
+            }
+        }
+        state.seq
+    };
+    if let Some(f) = live_front().filter(counts_as_target) {
+        let mut state = front_state().lock().unwrap_or_else(|e| e.into_inner());
+        if state.seq == before_seq {
+            state.last_other = Some(f.clone());
+            state.current = Some(f.clone());
+            state.seq = state.seq.wrapping_add(1);
+            return Some(f);
+        }
+        if let Some(ref cur) = state.current {
+            if counts_as_target(cur) {
+                return Some(cur.clone());
+            }
+        }
+        if let Some(ref last) = state.last_other {
+            return Some(last.clone());
+        }
+        return Some(f);
+    }
+    let fallback_seq = {
+        let state = front_state().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref last) = state.last_other {
+            return Some(last.clone());
+        }
+        state.seq
+    };
+    // Nothing recorded yet (Keyclash was in front since it started): take the app behind it.
+    let f = visible_fallback()?;
+    let mut state = front_state().lock().unwrap_or_else(|e| e.into_inner());
+    if state.seq == fallback_seq && state.last_other.is_none() {
+        state.last_other = Some(f.clone());
+        state.seq = state.seq.wrapping_add(1);
+        return Some(f);
+    }
+    state.last_other.clone().or(Some(f))
 }
 
 /// The app the panel is for: the app in front now,
 /// or the last app that counted when Keyclash or an ignored app is in front.
 pub fn target_app() -> Option<FrontApp> {
-    match front_app() {
-        Some(f) if counts_as_target(&f) => {
-            *last_other().lock().unwrap_or_else(|e| e.into_inner()) = Some(f.clone());
-            Some(f)
-        }
-        _ => last_other_app().or_else(|| {
-            // Nothing recorded yet (Keyclash was in front since it started): take the app behind it.
-            let f = first_visible_target()?;
-            *last_other().lock().unwrap_or_else(|e| e.into_inner()) = Some(f.clone());
-            Some(f)
-        }),
-    }
+    target_app_with(
+        WORKSPACE_OBSERVING.load(std::sync::atomic::Ordering::Acquire),
+        front_app_live,
+        first_visible_target,
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -1031,8 +1089,7 @@ mod tests {
 
     #[test]
     fn record_front_tracks_current_front_and_skips_ignored_for_last_other() {
-        let saved_front = current_front().lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let saved_other = last_other().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let saved = front_state().lock().unwrap_or_else(|e| e.into_inner()).clone();
         let target = FrontApp {
             bundle: "com.apple.Safari".into(),
             pid: std::process::id() as i32 + 100,
@@ -1052,20 +1109,168 @@ mod tests {
             path: None,
         };
 
-        record_front(target.clone());
-        assert_eq!(current_front().lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|a| a.bundle.as_str()), Some("com.apple.Safari"));
+        record_front(Some(target.clone()));
+        assert_eq!(front_state().lock().unwrap_or_else(|e| e.into_inner()).current.as_ref().map(|a| a.bundle.as_str()), Some("com.apple.Safari"));
         assert_eq!(last_other_app().as_ref().map(|a| a.bundle.as_str()), Some("com.apple.Safari"));
 
-        record_front(ignored);
-        assert_eq!(current_front().lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|a| a.bundle.as_str()), Some(crate::sources::IGNORED[0]));
+        record_front(Some(ignored));
+        assert_eq!(front_state().lock().unwrap_or_else(|e| e.into_inner()).current.as_ref().map(|a| a.bundle.as_str()), Some(crate::sources::IGNORED[0]));
         assert_eq!(last_other_app().as_ref().map(|a| a.bundle.as_str()), Some("com.apple.Safari"));
 
-        record_front(own);
-        assert_eq!(current_front().lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|a| a.bundle.as_str()), Some(crate::bundle::BUNDLE_ID));
+        record_front(Some(own));
+        assert_eq!(front_state().lock().unwrap_or_else(|e| e.into_inner()).current.as_ref().map(|a| a.bundle.as_str()), Some(crate::bundle::BUNDLE_ID));
         assert_eq!(last_other_app().as_ref().map(|a| a.bundle.as_str()), Some("com.apple.Safari"));
 
-        *current_front().lock().unwrap_or_else(|e| e.into_inner()) = saved_front;
-        *last_other().lock().unwrap_or_else(|e| e.into_inner()) = saved_other;
+        // Unrepresentable activation (e.g., an unbundled binary) clears `current` while preserving `last_other`.
+        record_front(None);
+        assert!(front_state().lock().unwrap_or_else(|e| e.into_inner()).current.is_none());
+        assert_eq!(last_other_app().as_ref().map(|a| a.bundle.as_str()), Some("com.apple.Safari"));
+        assert_eq!(target_app_with(true, || None, || None).as_ref().map(|a| a.bundle.as_str()), Some("com.apple.Safari"));
+
+        *front_state().lock().unwrap_or_else(|e| e.into_inner()) = saved;
+    }
+
+    #[test]
+    fn front_state_never_overwrites_newer_activation_under_concurrency() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let saved = front_state().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let saved_obs = WORKSPACE_OBSERVING.swap(true, Ordering::AcqRel);
+        let mk = |n: u32| FrontApp {
+            bundle: format!("com.example.app.{n}"),
+            pid: std::process::id() as i32 + 1000 + n as i32,
+            name: format!("App {n}"),
+            path: None,
+        };
+
+        // 1. Deterministic seq-guard test: a slow fallback lookup started before a newer activation
+        //    must not overwrite the newer `last_other` or `current`.
+        record_front(Some(mk(1)));
+        let chosen = target_app_with(
+            false,
+            || {
+                // Newer activation arrives while the live lookup is in flight.
+                record_front(Some(mk(2)));
+                Some(mk(1))
+            },
+            || None,
+        );
+        assert_eq!(chosen.as_ref().map(|a| a.bundle.as_str()), Some("com.example.app.2"));
+        assert_eq!(last_other_app().as_ref().map(|a| a.bundle.as_str()), Some("com.example.app.2"));
+        assert_eq!(
+            front_state().lock().unwrap_or_else(|e| e.into_inner()).current.as_ref().map(|a| a.bundle.as_str()),
+            Some("com.example.app.2"),
+        );
+
+        // 1b. Deterministic seq-guard test for `visible_fallback`: if a real activation arrives
+        //     while `first_visible_target()` is running, the fallback must not overwrite it.
+        {
+            let mut st = front_state().lock().unwrap_or_else(|e| e.into_inner());
+            st.current = None;
+            st.last_other = None;
+            st.seq = st.seq.wrapping_add(1);
+        }
+        let chosen_vis = target_app_with(
+            false,
+            || None,
+            || {
+                record_front(Some(mk(3)));
+                Some(mk(1))
+            },
+        );
+        assert_eq!(chosen_vis.as_ref().map(|a| a.bundle.as_str()), Some("com.example.app.3"));
+        assert_eq!(last_other_app().as_ref().map(|a| a.bundle.as_str()), Some("com.example.app.3"));
+
+        // 2. Concurrent stress test: writer advances monotonic app ids while concurrent readers call
+        //    `target_app_with` (both observing and non-observing fallback) and `front_app`.
+        //    `last_other` must remain monotonically non-decreasing (never reverted to an older app).
+        record_front(Some(mk(0)));
+        let done = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(4));
+        let parse_id = |b: &str| b.strip_prefix("com.example.app.").and_then(|s| s.parse::<u32>().ok());
+
+        std::thread::scope(|sc| {
+            let done_w = Arc::clone(&done);
+            let start_w = Arc::clone(&start);
+            sc.spawn(move || {
+                start_w.wait();
+                for i in 1..=5_000u32 {
+                    if i % 7 == 0 {
+                        record_front(None);
+                    } else if i % 5 == 0 {
+                        record_front(Some(FrontApp {
+                            bundle: crate::bundle::BUNDLE_ID.into(),
+                            pid: std::process::id() as i32,
+                            name: "Keyclash".into(),
+                            path: None,
+                        }));
+                    } else {
+                        record_front(Some(mk(i)));
+                    }
+                }
+                done_w.store(true, Ordering::Release);
+            });
+
+            // Observing reader verifying monotonic `last_other` and atomic `target_app_with`.
+            let done_r1 = Arc::clone(&done);
+            let start_r1 = Arc::clone(&start);
+            sc.spawn(move || {
+                start_r1.wait();
+                let mut max_seen = 0u32;
+                while !done_r1.load(Ordering::Acquire) {
+                    if let Some(t) = target_app_with(true, || None, || None) {
+                        if let Some(id) = parse_id(&t.bundle) {
+                            assert!(id >= max_seen, "target_app regressed from {max_seen} to {id}");
+                            max_seen = id;
+                        }
+                    }
+                    if let Some(f) = front_app() {
+                        let _ = f.bundle;
+                    }
+                }
+            });
+
+            // Slow live-fallback contender: captures current snapshot, yields so newer activations
+            // race ahead, then tries to return the older snapshot through `target_app_with(false)`.
+            let done_r2 = Arc::clone(&done);
+            let start_r2 = Arc::clone(&start);
+            sc.spawn(move || {
+                start_r2.wait();
+                while !done_r2.load(Ordering::Acquire) {
+                    let _ = target_app_with(
+                        false,
+                        || {
+                            let snap = front_state().lock().unwrap_or_else(|e| e.into_inner()).current.clone();
+                            std::thread::yield_now();
+                            snap
+                        },
+                        || None,
+                    );
+                }
+            });
+
+            // Monotonic `last_other_app` observer.
+            let done_r3 = Arc::clone(&done);
+            let start_r3 = Arc::clone(&start);
+            sc.spawn(move || {
+                start_r3.wait();
+                let mut max_seen = 0u32;
+                while !done_r3.load(Ordering::Acquire) {
+                    if let Some(last) = last_other_app() {
+                        let id = parse_id(&last.bundle).expect("last_other should be a target app");
+                        assert!(id >= max_seen, "last_other regressed from {max_seen} to {id}");
+                        max_seen = id;
+                    }
+                }
+            });
+        });
+
+        // Final `last_other` must be the last monotonic target written (4999).
+        assert_eq!(last_other_app().as_ref().map(|a| a.bundle.as_str()), Some("com.example.app.4999"));
+
+        WORKSPACE_OBSERVING.store(saved_obs, Ordering::Release);
+        *front_state().lock().unwrap_or_else(|e| e.into_inner()) = saved;
     }
 
     #[test]

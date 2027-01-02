@@ -1851,17 +1851,21 @@ pub fn menu_file_shortcuts(apps: &[AppInfo]) -> (Vec<Shortcut>, SourceNote) {
     (out, SourceNote { name: "Menu files inside apps".into(), count: n, status: format!("{with} apps ship readable menu files"), ok: true })
 }
 
-/// Run `f` over `items` on up to `threads` worker threads, keeping the original order.
-fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+/// Run `f` over `items` on up to `threads` worker threads, keeping the original order and
+/// isolating per-item panics so a failing item never discards sibling results on the same worker.
+fn par_map_results<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<Result<R, ()>> {
     if items.is_empty() {
         return Vec::new();
     }
+    let run_one = |item: &T| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(item))).map_err(|_| ())
+    };
     let workers = threads.max(1).min(items.len());
     if workers == 1 {
-        return items.iter().map(f).collect();
+        return items.iter().map(run_one).collect();
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut indexed: Vec<(usize, R)> = std::thread::scope(|sc| {
+    let mut indexed: Vec<(usize, Result<R, ()>)> = std::thread::scope(|sc| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 sc.spawn(|| {
@@ -1871,7 +1875,7 @@ fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + 
                         if i >= items.len() {
                             break;
                         }
-                        local.push((i, f(&items[i])));
+                        local.push((i, run_one(&items[i])));
                     }
                     local
                 })
@@ -1881,6 +1885,12 @@ fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + 
     });
     indexed.sort_unstable_by_key(|(i, _)| *i);
     indexed.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Run `f` over `items` on up to `threads` worker threads, keeping the original order and
+/// dropping only individual items that panic.
+fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    par_map_results(items, threads, f).into_iter().flatten().collect()
 }
 
 pub fn electron_shortcuts(apps: &[AppInfo]) -> (Vec<Shortcut>, SourceNote) {
@@ -2051,20 +2061,25 @@ pub fn live_menu_shortcuts(apps: &[AppInfo]) -> (LiveMenus, SourceNote) {
         }
         targets.push((pid, app, bundle));
     }
-    let results = par_map(&targets, 8, |(pid, app, bundle)| {
+    let results = par_map_results(&targets, 8, |(pid, app, bundle)| {
         let limit = BROWSERS.contains(&bundle.as_str()).then_some(BROWSER_MENU_LIMIT);
         let Some(read) = ax::read_app_menus(*pid, MAX_LIVE_ITEMS, limit) else {
-            return (bundle.clone(), None, Vec::new(), false);
+            return (None, Vec::new(), false);
         };
         let shortcuts = live_items_to_shortcuts(&app.name, bundle, read.items);
         let ok = read.complete && !shortcuts.is_empty();
-        (bundle.clone(), read.titles, shortcuts, ok)
+        (read.titles, shortcuts, ok)
     });
     let mut out = Vec::new();
     let mut titles = HashMap::new();
     let mut read_bundles = Vec::new();
     let mut incomplete = HashSet::new();
-    for (bundle, item_titles, shortcuts, ok) in results {
+    for ((_, _, bundle), res) in targets.into_iter().zip(results) {
+        let Ok((item_titles, shortcuts, ok)) = res else {
+            crate::hotkey::log(&format!("live_menu_shortcuts: AX read panicked for {bundle}"));
+            incomplete.insert(bundle);
+            continue;
+        };
         if let Some(paths) = item_titles {
             titles.insert(bundle.to_ascii_lowercase(), paths);
         }
@@ -3408,6 +3423,41 @@ mod tests {
             i * 3 + 1
         });
         assert_eq!(out, input.iter().map(|&i| i * 3 + 1).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn par_map_isolates_single_item_panic_and_keeps_sibling_results() {
+        let input: Vec<usize> = (0..16).collect();
+        let results = par_map_results(&input, 3, |&i| {
+            if i == 5 {
+                panic!("simulated worker item panic");
+            }
+            i * 10
+        });
+        assert_eq!(results.len(), 16);
+        for (i, res) in results.into_iter().enumerate() {
+            if i == 5 {
+                assert!(res.is_err());
+            } else {
+                assert_eq!(res, Ok(i * 10));
+            }
+        }
+        let surviving = par_map(&input, 3, |&i| {
+            if i == 5 {
+                panic!("simulated worker item panic");
+            }
+            i * 10
+        });
+        let expected: Vec<usize> = input.iter().copied().filter(|&i| i != 5).map(|i| i * 10).collect();
+        assert_eq!(surviving, expected);
+        // Single-worker path isolates panics identically.
+        let single = par_map(&[1usize, 2, 3, 4], 1, |&i| {
+            if i == 2 {
+                panic!("simulated single-worker panic");
+            }
+            i * 2
+        });
+        assert_eq!(single, vec![2, 6, 8]);
     }
 
     #[test]

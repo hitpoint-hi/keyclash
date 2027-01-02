@@ -182,7 +182,8 @@ pub fn deep_scan(base: &ScanResult) -> ScanResult {
             let h_el = sc.spawn(|| electron_shortcuts(apps));
             let live = live_menu_shortcuts(apps);
             let el = h_el.join().unwrap_or_else(|_| {
-                (Vec::new(), SourceNote { name: "Electron app code".into(), count: 0, status: "0 Electron apps scanned".into(), ok: true })
+                crate::hotkey::log("deep_scan: electron_shortcuts worker panicked");
+                (Vec::new(), SourceNote { name: "Electron app code".into(), count: 0, status: "Electron scan failed".into(), ok: false })
             });
             (el, live)
         });

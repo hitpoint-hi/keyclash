@@ -133,44 +133,46 @@ fn sandbox_entitlement(path: &str) -> bool {
     if path.is_empty() {
         return false;
     }
-    let bytes = path.as_bytes();
-    let is_dir = Path::new(path).is_dir();
-    let url = CfRef(unsafe {
-        CFURLCreateFromFileSystemRepresentation(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize, is_dir)
-    });
-    if url.0.is_null() {
-        return false;
-    }
-    let mut code_ptr: *const c_void = std::ptr::null();
-    if unsafe { SecStaticCodeCreateWithPath(url.0, K_SEC_CS_DEFAULT_FLAGS, &mut code_ptr) } != 0 || code_ptr.is_null() {
-        return false;
-    }
-    let code = CfRef(code_ptr);
+    objc2::rc::autoreleasepool(|_| {
+        let bytes = path.as_bytes();
+        let is_dir = Path::new(path).is_dir();
+        let url = CfRef(unsafe {
+            CFURLCreateFromFileSystemRepresentation(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize, is_dir)
+        });
+        if url.0.is_null() {
+            return false;
+        }
+        let mut code_ptr: *const c_void = std::ptr::null();
+        if unsafe { SecStaticCodeCreateWithPath(url.0, K_SEC_CS_DEFAULT_FLAGS, &mut code_ptr) } != 0 || code_ptr.is_null() {
+            return false;
+        }
+        let code = CfRef(code_ptr);
 
-    let mut info_ptr: *const c_void = std::ptr::null();
-    if unsafe { SecCodeCopySigningInformation(code.0, K_SEC_CS_SIGNING_INFORMATION, &mut info_ptr) } != 0 || info_ptr.is_null() {
-        return false;
-    }
-    let info = CfRef(info_ptr);
+        let mut info_ptr: *const c_void = std::ptr::null();
+        if unsafe { SecCodeCopySigningInformation(code.0, K_SEC_CS_SIGNING_INFORMATION, &mut info_ptr) } != 0 || info_ptr.is_null() {
+            return false;
+        }
+        let info = CfRef(info_ptr);
 
-    let ent = unsafe { CFDictionaryGetValue(info.0, kSecCodeInfoEntitlementsDict) };
-    if ent.is_null() || unsafe { CFGetTypeID(ent) != CFDictionaryGetTypeID() } {
-        return false;
-    }
-    let key = CfRef(unsafe {
-        CFStringCreateWithBytes(
-            std::ptr::null(),
-            SANDBOX_KEY.as_ptr(),
-            SANDBOX_KEY.len() as isize,
-            K_CF_STRING_ENCODING_UTF8,
-            false,
-        )
-    });
-    if key.0.is_null() {
-        return false;
-    }
-    let val = unsafe { CFDictionaryGetValue(ent, key.0) };
-    !val.is_null() && unsafe { CFGetTypeID(val) == CFBooleanGetTypeID() && CFBooleanGetValue(val) }
+        let ent = unsafe { CFDictionaryGetValue(info.0, kSecCodeInfoEntitlementsDict) };
+        if ent.is_null() || unsafe { CFGetTypeID(ent) != CFDictionaryGetTypeID() } {
+            return false;
+        }
+        let key = CfRef(unsafe {
+            CFStringCreateWithBytes(
+                std::ptr::null(),
+                SANDBOX_KEY.as_ptr(),
+                SANDBOX_KEY.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+                false,
+            )
+        });
+        if key.0.is_null() {
+            return false;
+        }
+        let val = unsafe { CFDictionaryGetValue(ent, key.0) };
+        !val.is_null() && unsafe { CFGetTypeID(val) == CFBooleanGetTypeID() && CFBooleanGetValue(val) }
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
