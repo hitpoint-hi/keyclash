@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
 type CFTypeRef = *const c_void;
@@ -190,12 +191,19 @@ pub fn read_named(text: &str) -> Option<Layout> {
 // ------------------------------------------------------------ the layout in use
 
 static ACTIVE: RwLock<Option<Layout>> = RwLock::new(None);
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic counter bumped whenever the active keyboard layout changes.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
 
 /// Use this layout for key names from now on. None means US, the layout of the key-code table.
 pub fn set(layout: Option<Layout>) {
     if let Ok(mut a) = ACTIVE.write() {
         *a = layout;
     }
+    GENERATION.fetch_add(1, Ordering::Release);
 }
 
 pub fn active_id() -> Option<String> {

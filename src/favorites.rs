@@ -5,9 +5,18 @@
 use crate::keys::trigger_text;
 use crate::model::Shortcut;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic counter bumped whenever any shortcut is starred, unstarred, hidden, or shown.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
+
 struct KeySet {
+    #[cfg_attr(test, allow(dead_code))]
     file: &'static str,
     store: OnceLock<Mutex<HashSet<String>>>,
 }
@@ -17,12 +26,16 @@ impl KeySet {
         Self { file, store: OnceLock::new() }
     }
 
+    #[cfg(not(test))]
     fn path(&self) -> std::path::PathBuf {
         crate::sources::data_dir().join(self.file)
     }
 
     fn store(&self) -> &Mutex<HashSet<String>> {
         self.store.get_or_init(|| {
+            #[cfg(test)]
+            let set = HashSet::new();
+            #[cfg(not(test))]
             let set = crate::sources::read_json(&self.path()).unwrap_or_default();
             Mutex::new(set)
         })
@@ -38,15 +51,19 @@ impl KeySet {
             if !g.remove(&k) {
                 g.insert(k);
             }
-            let path = self.path();
-            match serde_json::to_vec_pretty(&*g) {
-                Ok(b) => {
-                    if let Err(e) = crate::sources::write_atomic(&path, &b) {
-                        crate::hotkey::log(&format!("could not save {}: {e}", path.display()));
+            GENERATION.fetch_add(1, Ordering::Release);
+            #[cfg(not(test))]
+            {
+                let path = self.path();
+                match serde_json::to_vec_pretty(&*g) {
+                    Ok(b) => {
+                        if let Err(e) = crate::sources::write_atomic(&path, &b) {
+                            crate::hotkey::log(&format!("could not save {}: {e}", path.display()));
+                        }
                     }
-                }
-                Err(e) => {
-                    crate::hotkey::log(&format!("could not encode {}: {e}", path.display()));
+                    Err(e) => {
+                        crate::hotkey::log(&format!("could not encode {}: {e}", path.display()));
+                    }
                 }
             }
         }

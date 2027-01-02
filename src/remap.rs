@@ -187,6 +187,30 @@ pub(crate) fn check_omniwm_toml(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Deduplicated `(settings.luau path, exists)` snapshots for OmniWM config-file shortcuts.
+/// Used to invalidate cached remap eligibility if `settings.luau` appears or disappears on disk.
+pub(crate) fn omniwm_luau_states<'a>(shortcuts: impl IntoIterator<Item = &'a Shortcut>) -> Vec<(PathBuf, bool)> {
+    let mut out: Vec<(PathBuf, bool)> = Vec::new();
+    for s in shortcuts {
+        if s.origin == Origin::ConfigFile && s.bundle.as_deref() == Some(OMNIWM) {
+            let file = s.detail.split_once(" · ").map_or(s.detail.as_str(), |(f, _)| f);
+            if file.starts_with('/') {
+                let luau = Path::new(file).with_file_name("settings.luau");
+                if !out.iter().any(|(p, _)| p == &luau) {
+                    let exists = luau.exists();
+                    out.push((luau, exists));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// True when every recorded OmniWM `settings.luau` path still has the same existence on disk.
+pub(crate) fn omniwm_luau_states_fresh(states: &[(PathBuf, bool)]) -> bool {
+    states.iter().all(|(p, existed)| p.exists() == *existed)
+}
+
 /// The writer for a shortcut, or the reason that Keyclash cannot change it.
 pub fn writer_for(s: &Shortcut, menus: &MenuAccess<'_>) -> Result<Writer, String> {
     if s.retained_menu {
