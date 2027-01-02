@@ -365,8 +365,12 @@ pub struct AtlasApp {
     pane_for: Option<String>,
     /// Presses in the last 30 days, by app id and keys, and the usage generation they came from.
     uses_month: HashMap<String, HashMap<Trigger, u32>>,
-    uses_gen: Option<u64>,
+    uses_key: Option<(u64, Option<(i32, i32, i32)>)>,
     uses_month_gen: u64,
+    #[cfg(test)]
+    test_now_secs: Option<u64>,
+    #[cfg(test)]
+    test_usage_store: Option<crate::usage::Store>,
     // Double-tap ⌘ panel.
     hk_rx: Option<mpsc::Receiver<crate::hotkey::HotkeyMsg>>,
     panel_open: Arc<std::sync::atomic::AtomicBool>,
@@ -484,8 +488,12 @@ impl AtlasApp {
             pane_filter: String::new(),
             pane_for: None,
             uses_month: HashMap::new(),
-            uses_gen: None,
+            uses_key: None,
             uses_month_gen: 0,
+            #[cfg(test)]
+            test_now_secs: None,
+            #[cfg(test)]
+            test_usage_store: None,
             hk_rx: None,
             panel_open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             panel: None,
@@ -1663,18 +1671,32 @@ impl AtlasApp {
         }
     }
 
-    /// Presses in the last 30 days, by app id and keys. Refreshed only when usage counts change.
+    /// Presses in the last 30 days, by app id and keys. Refreshed when usage counts
+    /// or the local 30-day rolling cutoff date change.
     fn refresh_uses(&mut self) {
+        #[cfg(test)]
+        let now_secs = self.test_now_secs.unwrap_or_else(crate::sources::now_secs);
+        #[cfg(not(test))]
+        let now_secs = crate::sources::now_secs();
         let usage_gen = crate::usage::generation();
-        if self.uses_gen == Some(usage_gen) {
+        let cutoff_day = crate::usage::cutoff_day_key(crate::usage::Range::Month, now_secs);
+        let key = (usage_gen, cutoff_day);
+        if self.uses_key == Some(key) {
             return;
         }
+        #[cfg(test)]
+        let rows = match &self.test_usage_store {
+            Some(store) => store.rows(crate::usage::Range::Month.from_day(now_secs).as_deref()),
+            None => crate::usage::snapshot_at(crate::usage::Range::Month, now_secs).1,
+        };
+        #[cfg(not(test))]
+        let rows = crate::usage::snapshot_at(crate::usage::Range::Month, now_secs).1;
         let mut m: HashMap<String, HashMap<Trigger, u32>> = HashMap::new();
-        for (tr, b, n) in crate::usage::snapshot(crate::usage::Range::Month).1 {
+        for (tr, b, n) in rows {
             *m.entry(b).or_default().entry(tr).or_default() += n;
         }
         self.uses_month = m;
-        self.uses_gen = Some(usage_gen);
+        self.uses_key = Some(key);
         self.uses_month_gen += 1;
     }
 
@@ -4268,8 +4290,12 @@ mod tests {
             pane_filter: String::new(),
             pane_for: None,
             uses_month: HashMap::new(),
-            uses_gen: None,
+            uses_key: None,
             uses_month_gen: 0,
+            #[cfg(test)]
+            test_now_secs: None,
+            #[cfg(test)]
+            test_usage_store: None,
             hk_rx: None,
             panel_open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             panel: None,
@@ -5806,5 +5832,87 @@ mod tests {
             "Expected Tab traversal at 900x560 without AccessKit to reach all 26 conflict cards, got only {} focus targets",
             visited.len()
         );
+    }
+
+    #[test]
+    fn monthly_usage_cache_evicts_expired_apps_across_30_day_cutoff_when_paused() {
+        let dir = tempfile::tempdir().unwrap();
+        let closed_sc = Shortcut::new("ClosedEditor", "Export PDF", Trigger::combo(CMD | SHIFT, "E"), Scope::App, Origin::MenuFile)
+            .bundle(Some("com.example.closededitor"));
+        let open_sc = Shortcut::new("OpenApp", "New Document", Trigger::combo(CMD, "N"), Scope::App, Origin::MenuFile)
+            .bundle(Some("com.example.openapp"));
+        let mut app = test_app(vec![closed_sc.clone(), open_sc], dir.path().join("agent"));
+        app.quick.ax_trusted = true;
+        app.quick.apps = vec![
+            AppInfo {
+                name: "ClosedEditor".into(),
+                bundle: Some("com.example.closededitor".into()),
+                path: "/Applications/ClosedEditor.app".into(),
+                running: false,
+                has_electron: false,
+                background_only: false,
+            },
+            AppInfo {
+                name: "OpenApp".into(),
+                bundle: Some("com.example.openapp".into()),
+                path: "/Applications/OpenApp.app".into(),
+                running: true,
+                has_electron: false,
+                background_only: false,
+            },
+        ];
+        app.apply();
+
+        // Noon UTC avoids midnight boundary shifts across timezones.
+        let t0: u64 = 1_794_225_600;
+        let recorded_day = crate::usage::Range::Today.from_day(t0).unwrap();
+        let mut store = crate::usage::Store { version: 1, since: t0, days: Default::default() };
+        store.add(&recorded_day, "com.example.closededitor", &closed_sc.trigger);
+        app.test_usage_store = Some(store);
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1240.0, 820.0));
+        let draw_all = |app: &mut AtlasApp| {
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| app.draw_main_ui(ui),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let has_text = |out: &egui::FullOutput, needle: &str| {
+            let mut found = false;
+            fn visit(shape: &egui::Shape, needle: &str, found: &mut bool) {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text().contains(needle) => *found = true,
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| visit(s, needle, found)),
+                    _ => {}
+                }
+            }
+            for cs in &out.shapes {
+                visit(&cs.shape, needle, &mut found);
+            }
+            found
+        };
+
+        assert!(!crate::usage::counting(), "counting must be paused/inactive in test");
+        let gen_before = crate::usage::generation();
+
+        app.tab = Tab::All;
+        app.only_mine = true;
+        // 29 days later: recorded_day equals the inclusive 30-day cutoff, so ClosedEditor stays in "Only my apps".
+        app.test_now_secs = Some(t0 + 29 * 86_400);
+        let out_day_29 = draw_all(&mut app);
+        assert!(app.uses_month.contains_key("com.example.closededitor"));
+        assert!(has_text(&out_day_29, "ClosedEditor"));
+        assert!(has_text(&out_day_29, "OpenApp"));
+
+        // Advance clock by 1 day across the 30-day cutoff with counting paused (usage::generation unchanged).
+        app.test_now_secs = Some(t0 + 30 * 86_400);
+        assert_eq!(crate::usage::generation(), gen_before);
+        let out_day_30 = draw_all(&mut app);
+        assert!(!app.uses_month.contains_key("com.example.closededitor"), "Expired app must be evicted from uses_month");
+        assert!(!has_text(&out_day_30, "ClosedEditor"), "Expired app must be removed from Only my apps");
+        assert!(has_text(&out_day_30, "OpenApp"), "Running app must remain in Only my apps");
     }
 }

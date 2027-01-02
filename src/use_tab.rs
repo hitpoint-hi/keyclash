@@ -208,10 +208,15 @@ impl UseView {
         );
         ui.add_space(8.0);
 
-        // If the range switch or clear button mutated state this frame, refresh the report
-        // before building `groups_cache` so the cache key always matches the exact report snapshot.
+        // If the range switch or clear/pause button mutated state this frame, discard this pass
+        // so the header summary and table rows both render from the same updated report on the
+        // exact click frame. Fall back to refreshing in place if egui declines the discard.
         let now_gen = usage::generation();
         if self.range != rep_range || now_gen != rep_count_gen {
+            ui.ctx().request_discard("usage range or counts changed");
+            if ui.ctx().will_discard() {
+                return;
+            }
             rep_range = self.range;
             rep_count_gen = now_gen;
             rep = self.report(list, scan_gen).0;
@@ -710,23 +715,22 @@ mod tests {
             .find(|(_, n)| n.label() == Some("Today"))
             .expect("Today range button");
 
-        // Click Today -> BOTH the header total and cached table rows must show 1 (not 6).
+        // Click Today -> BOTH the header summary and table rows must show 1 (not 6)
+        // on the exact click frame itself.
         let click_today = vec![egui::Event::AccessKitActionRequest(ActionRequest {
             action: Action::Click,
             target_tree: TreeId::ROOT,
             target_node: *today_id,
             data: None,
         })];
-        let _ = draw(&mut view, click_today);
+        let out_click = draw(&mut view, click_today);
         assert_eq!(view.range, Range::Today);
         assert_eq!(
             view.groups_cache.as_ref().unwrap().groups[0].total,
             1,
             "Most used row count must refresh for Range::Today instead of keeping Range::All's 6"
         );
-        let out_today = draw(&mut view, vec![]);
-        assert_eq!(view.groups_cache.as_ref().unwrap().groups[0].total, 1);
-        let texts: Vec<String> = out_today
+        let texts: Vec<String> = out_click
             .shapes
             .iter()
             .filter_map(|s| match &s.shape {
@@ -734,7 +738,13 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(texts.iter().any(|t| t.contains("1 presses")), "Expected header total 1, got: {texts:?}");
-        assert!(texts.iter().any(|t| t == "1") && !texts.iter().any(|t| t == "6"), "Expected row count 1 (not 6), got: {texts:?}");
+        assert!(
+            texts.iter().any(|t| t.contains("1 presses")) && !texts.iter().any(|t| t.contains("6 presses")),
+            "Expected header summary on click frame to show 1 presses (not 6), got: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "1") && !texts.iter().any(|t| t == "6"),
+            "Expected row count on click frame to show 1 (not 6), got: {texts:?}"
+        );
     }
 }
